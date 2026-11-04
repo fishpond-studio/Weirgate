@@ -1,10 +1,37 @@
-# Liwai
+# Weirgate
 
-Liwai, A lightweight AI gateway.
+**Weirgate** — a lightweight AI gateway. Fishpond Studio.
 
-> 项目名待定 —— 见 [命名建议](docs/project-naming.md)，欢迎在讨论中提出意见。
+> 仓库原名为 `Liwai`，已改名 `Weirgate`（鱼梁 —— 引导鱼群通过的通道，与 Fishpond 同一水域意象）。
 
-## Documents
+## ⚠️ 两份方案并存，待团队统一
 
-- [轻量 AI 网关技术方案](docs/lightweight-ai-gateway-design.md) — 架构分析、两套实现方案、核心模块设计、实施顺序
-- [项目命名建议](docs/project-naming.md) — 候选名字、方向对比、推荐方案
+仓库中目前有**两套设计文档**，基于不同的需求假设，**尚未合并**：
+
+| | [方案 A：工程设计版](docs/README.md) | [方案 B：会议决策版](docs/Plan.md) |
+|---|---|---|
+| 团队规模 | 5 人 | 1–2 人 |
+| 工期 | 6 周 | 不赶时间 |
+| 入口协议 | OpenAI + Claude | OpenAI + Claude（含流式） |
+| 协议互转 | **不做**（同协议进出） | **完整互转** OpenAI ⇄ Claude ⇄ Gemini |
+| 上游类型 | 2 类 | 3 类（加 Gemini） |
+| 用户体系 | 无（仅 Token 管理） | OIDC / OAuth2 登录 |
+| 渠道池 | 单分组，admin 管理 | 完全共享池，user 可加渠道 |
+| 熔断 | 简单阈值（连续失败 5 次） | 可配置规则引擎（分时段/用量%/并发/上下文/冷却） |
+| 管理前端 | **不做**（仅 REST API） | 独立 Vue3 前端 |
+| 模型映射 | 不做 | 需要 |
+
+**方案 A** 是完整的工程落地文档（14 章：架构、API 契约、数据模型、调度、适配器、流式、用量、通知、配置、安全、部署、测试、规范、路线）。
+
+**方案 B** 是需求会议的决策记录与项目规划，规模更大，接近中型产品。
+
+**需要团队决定采用哪一个，再统一收敛。** 在此之前两份都保留，避免丢失任何一方的决策信息。
+
+## Background
+
+- [技术方案分析](docs/lightweight-ai-gateway-design.md) — 从 new-api 提炼的设计思路与方案对比（历史存档）
+- [项目命名建议](docs/project-naming.md) — 命名决策过程
+
+## 共同边界（两份方案都认同）
+
+不做计费 / 额度 / 余额，不做多副本集群，不做插件系统，不做多数据库方言兼容。
