@@ -2,11 +2,28 @@
 
 ## 1. 构建
 
-### 1.1 本地构建
+### 1.1 前端
+
+前端是独立的 Vue3 项目，位于 `web/`：
+
+```bash
+cd web
+npm ci
+npm run build          # 产物输出到 web/dist
+```
+
+构建产物在最终 Go 构建时复制到 `internal/httpapi/webdist/`，通过 `go:embed` 嵌入二进制。
+
+- 仓库保留 `internal/httpapi/webdist/.gitkeep`，保证 `go:embed all:webdist` 在没构建前端时也能编译
+- `web/dist` 和 `internal/httpapi/webdist/*` 中的构建产物加入 `.gitignore`
+- 本地只写后端时，前端页面返回 404；不影响 API
+
+### 1.2 后端
 
 ```bash
 # 主程序
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(git describe --tags --always)" \
+CGO_ENABLED=0 go build -trimpath \
+  -ldflags "-s -w -X main.version=$(git describe --tags --always)" \
   -o bin/weirgate ./cmd/weirgate
 
 # 交叉编译（Linux AMD64）
@@ -14,92 +31,103 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
   -ldflags "-s -w" -o bin/weirgate-linux-amd64 ./cmd/weirgate
 ```
 
-**为什么 `CGO_ENABLED=0`**
+**为什么 `CGO_ENABLED=0`**：静态链接，不依赖 glibc；镜像可基于 `distroless`；避免目标机器缺库。本期用 `pgx`（纯 Go），不需要 CGO。
 
-- 静态链接，不依赖 glibc 版本
-- 镜像可以基于 `scratch` 或 `distroless`
-- 避免目标机器缺库
+### 1.3 Makefile
 
-**注意**：如果用了需要 CGO 的库（如某些 SQLite 驱动），不能关。本期用 `pgx`（纯 Go），不需要 CGO。
+```makefile
+.PHONY: build build-backend web test test-short test-integration lint vet fmt clean
 
-### 1.2 Dockerfile
+web:
+	cd web && npm ci && npm run build
+	rm -rf internal/httpapi/webdist/*
+	touch internal/httpapi/webdist/.gitkeep
+	cp -r web/dist/* internal/httpapi/webdist/
+
+build-backend:
+	CGO_ENABLED=0 go build -trimpath -o bin/weirgate ./cmd/weirgate
+
+build: web build-backend
+
+test:
+	go test -race ./...
+	cd protocol && go test -race ./...
+
+test-short:
+	go test -short -race ./...
+	cd protocol && go test -short -race ./...
+
+test-integration:
+	WEIRGATE_TEST_DB_DSN=$${WEIRGATE_TEST_DB_DSN:?} \
+	WEIRGATE_TEST_REDIS_ADDR=$${WEIRGATE_TEST_REDIS_ADDR:?} \
+	go test -race ./...
+
+vet:
+	go vet ./...
+	cd protocol && go vet ./...
+
+lint:
+	golangci-lint run
+
+fmt:
+	gofmt -w .
+	go mod tidy
+	cd protocol && go mod tidy
+
+clean:
+	rm -rf bin/ web/dist
+```
+
+### 1.4 Dockerfile
 
 ```dockerfile
-FROM golang:1.25-alpine AS builder
+FROM node:20-alpine AS web-builder
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
 
+FROM golang:1.25-alpine AS builder
 WORKDIR /build
 COPY go.mod go.sum ./
 COPY protocol/go.mod protocol/go.sum ./protocol/
 RUN go mod download
-
 COPY . .
+# 用前端构建产物覆盖占位目录
+COPY --from=web-builder /web/dist/ ./internal/httpapi/webdist/
 RUN CGO_ENABLED=0 GOOS=linux go build \
     -trimpath \
     -ldflags "-s -w -X main.version=${VERSION}" \
     -o /out/weirgate ./cmd/weirgate
 
 FROM gcr.io/distroless/static-debian12:nonroot
-
 COPY --from=builder /out/weirgate /weirgate
 COPY --from=builder /build/migrations /migrations
-
 USER nonroot:nonroot
 EXPOSE 8080
-
 ENTRYPOINT ["/weirgate"]
 ```
 
-**为什么用 distroless**
-
-- 无 shell、无包管理器 → 攻击面最小
-- 体积小（约 20MB）
-- 但**调试困难**（没有 shell 进不去）
-
-**如果团队需要调试**：改用 `alpine` 基础镜像，装 `curl`、`bash`。
-
-### 1.3 构建脚本
-
-```bash
-#!/usr/bin/env bash
-# scripts/build.sh
-set -euo pipefail
-
-VERSION="${VERSION:-$(git describe --tags --always --dirty)}"
-LDFLAGS="-s -w -X main.version=${VERSION}"
-
-echo "Building weirgate ${VERSION}"
-
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
-  -trimpath -ldflags "${LDFLAGS}" \
-  -o bin/weirgate-linux-amd64 ./cmd/weirgate
-
-echo "Done: bin/weirgate-linux-amd64"
-ls -lh bin/weirgate-linux-amd64
-```
+**为什么用 distroless**：无 shell、无包管理器，攻击面最小，体积约 20MB。调试困难时可临时改用 `alpine` 基础镜像。
 
 ## 2. 部署形态
 
 ### 2.1 单实例（推荐）
 
 ```
-┌──────────────────────────────────┐
-│  nginx / Caddy（TLS 终止）        │
-│         ↓                        │
-│  weirgate (单实例)                │
-│         ↓                        │
-│  PostgreSQL + Redis              │
-└──────────────────────────────────┘
+┌──────────────────────────────────────────┐
+│  nginx / Caddy（TLS 终止、限流、访问日志） │
+│         ↓                                │
+│  weirgate（单二进制，内含 Vue3 前端）      │
+│         ↓                                │
+│  PostgreSQL + Redis                      │
+└──────────────────────────────────────────┘
 ```
 
-**为什么单实例**
+**为什么单实例**：3–4 人团队，运维成本优先；单实例可支撑数千 QPS；无分布式一致性问题。结构上已预留扩展点（`atomic.Pointer` 缓存、无状态请求处理）。
 
-- 5 人团队，运维成本优先
-- 单实例可支撑数千 QPS
-- 无分布式一致性问题
-
-**扩容路径**（如果需要）：见 [01-architecture.md](01-architecture.md#5-并发模型)。结构上已经预留了扩展点（`atomic.Pointer` 缓存、无状态请求处理），加副本时只需改 3 处。
-
-### 2.2 docker-compose（开发/小规模）
+### 2.2 docker-compose
 
 ```yaml
 # deploy/docker-compose.yml
@@ -111,10 +139,19 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     environment:
+      WEIRGATE_HTTP_ADDR: ":8080"
+      WEIRGATE_PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
+      WEIRGATE_TRUST_PROXY: "true"
       WEIRGATE_DB_DSN: postgres://weirgate:${PG_PASSWORD}@postgres:5432/weirgate?sslmode=disable
       WEIRGATE_REDIS_ADDR: redis:6379
-      WEIRGATE_ADMIN_TOKEN: ${ADMIN_TOKEN}
+      WEIRGATE_REDIS_PASSWORD: ${REDIS_PASSWORD}
       WEIRGATE_ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      WEIRGATE_SESSION_SECRET: ${SESSION_SECRET}
+      WEIRGATE_OIDC_ISSUER_URL: ${OIDC_ISSUER_URL}
+      WEIRGATE_OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
+      WEIRGATE_OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
+      WEIRGATE_OIDC_REDIRECT_URL: ${PUBLIC_BASE_URL}/api/auth/callback
+      WEIRGATE_BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL}
       WEIRGATE_LOG_LEVEL: info
     depends_on:
       postgres:
@@ -158,9 +195,10 @@ volumes:
 
 **注意**：
 
-- `127.0.0.1:8080` 只绑本地，由 nginx 转发（不直接暴露）
+- `127.0.0.1:8080` 只绑本地，由 nginx 转发，不直接暴露
 - `stop_grace_period: 30s` 配合优雅关闭
 - `sslmode=disable` 仅因为同一 docker 网络内
+- 没有独立前端容器：前端已经嵌入 Go 二进制
 
 ### 2.3 systemd（裸机）
 
@@ -183,7 +221,6 @@ RestartSec=5s
 KillSignal=SIGTERM
 TimeoutStopSec=35
 
-# 安全加固
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -195,18 +232,28 @@ LimitNOFILE=65535
 WantedBy=multi-user.target
 ```
 
-## 3. 优雅关闭
+## 3. 前端开发与联调
+
+**开发模式**：
+
+```bash
+# 终端 1：后端
+go run ./cmd/weirgate
+
+# 终端 2：前端
+cd web && npm run dev
+```
+
+Vite 配置代理，把 `/api` 和 `/v1` 转发到 `http://localhost:8080`。前端与后端同源部署，**不需要 CORS**。
+
+**生产构建**：`make build` 会先构建前端再编译 Go 二进制。
+
+## 4. 优雅关闭
 
 ```go
 func main() {
-    // ... 初始化 ...
+    srv := &http.Server{Addr: env.HTTPAddr, Handler: router}
 
-    srv := &http.Server{
-        Addr:    env.HTTPAddr,
-        Handler: router,
-    }
-
-    // 启动 HTTP 服务
     go func() {
         if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
             slog.Error("http server error", "err", err)
@@ -214,17 +261,15 @@ func main() {
         }
     }()
 
-    // 等待信号
     sigCh := make(chan os.Signal, 1)
     signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
     <-sigCh
 
     slog.Info("shutting down")
 
-    // 1. 停止接收新请求，等待在途请求完成（最多 30s）
-    ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+    // 1. 停止接收新请求，等待在途请求完成（最多 25s）
+    ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
     defer cancel()
-
     if err := srv.Shutdown(ctx); err != nil {
         slog.Error("http shutdown error", "err", err)
     }
@@ -232,7 +277,7 @@ func main() {
     // 2. 取消后台任务
     cancelBackground()
 
-    // 3. 等待后台任务退出
+    // 3. 等待后台任务退出（用量 Recorder 会在退出前 flush）
     wg.Wait()
 
     // 4. 关闭 DB/Redis 连接
@@ -245,79 +290,74 @@ func main() {
 
 **关键顺序**：
 
-1. `srv.Shutdown` 会等待在途请求完成（包括流式请求）
-2. 后台任务（缓存重建、用量写入）需要显式取消
+1. `srv.Shutdown` 等待在途请求完成（包括流式请求）
+2. 后台任务需要显式取消
 3. **用量写入的 flush 必须在最后**——否则 channel 里的记录会丢失
+4. 容器 `stop_grace_period`（30s）必须大于 `Shutdown` 超时（25s）
 
-**流式请求的特殊处理**：
+**流式请求**：`srv.Shutdown` 会等待所有连接关闭。如果某个流式请求持续 5 分钟，`Shutdown` 会被 25s 超时打断。建议对长流式请求在 SIGTERM 后主动发送结束事件并关闭。
 
-`srv.Shutdown` 会等待所有连接关闭。如果某个流式请求持续 5 分钟，`Shutdown` 会被 30s 超时打断。
+## 5. 健康检查
 
-**建议**：对长流式请求，在收到 SIGTERM 后主动发送一个"服务即将重启"的提示事件，然后关闭连接。
-
-## 4. 健康检查
-
-### 4.1 `/health` 端点
+### 5.1 `/health` 端点
 
 ```go
-func (h *HealthHandler) Check(c *gin.Context) {
+func (h *HealthHandler) Check(w http.ResponseWriter, r *http.Request) {
     status := "ok"
     checks := map[string]string{}
 
-    // PG
-    ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+    ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
     defer cancel()
+
     if err := h.db.PingContext(ctx); err != nil {
-        checks["postgres"] = "fail: " + err.Error()
+        checks["postgres"] = "fail"
         status = "degraded"
     } else {
         checks["postgres"] = "ok"
     }
 
-    // Redis
     if err := h.redis.Ping(ctx).Err(); err != nil {
-        checks["redis"] = "fail: " + err.Error()
+        checks["redis"] = "degraded"
         status = "degraded"
     } else {
         checks["redis"] = "ok"
     }
 
-    // 缓存年龄
     age := int(time.Since(channelCache.BuiltAt()).Seconds())
     checks["channel_cache_age_seconds"] = strconv.Itoa(age)
-    if age > 120 {
+    cacheStale := age > 120
+    if cacheStale {
         status = "degraded"
     }
 
+    // PG 故障或缓存严重过期 → 503；Redis 故障 → 200 + degraded
     code := http.StatusOK
-    if status != "ok" {
+    if checks["postgres"] != "ok" || cacheStale {
         code = http.StatusServiceUnavailable
     }
-
-    c.JSON(code, gin.H{
-        "status":         status,
-        "version":        version,
-        "uptime_seconds": int(time.Since(startTime).Seconds()),
-        "checks":         checks,
-    })
+    // ... 写 JSON
 }
 ```
 
 **设计要点**：
 
-- PG/Redis 故障 → 503（服务确实不可用）
-- 缓存过期 → 503（数据可能过期，但服务仍能响应）
+- PG 故障 → 503（服务确实不可用）
+- Redis 故障 → 200 + `degraded`（AI 流量可降级运行：限流走本地、会话不可用）
+- 缓存过期 → 503（数据可能严重过期）
 
-**注意**：Redis 故障时服务**仍能工作**（限流降级到本地）。所以 Redis 故障应该返回 `degraded` 而非 `fail`，让负载均衡器继续路由流量。
+**权衡**：健康检查太严格会让 Redis 抖动导致所有实例被摘除。
 
-**权衡**：如果健康检查太严格，Redis 抖动会导致所有实例被摘除。建议：
+### 5.2 `-health-check` 参数
 
-- 数据库故障 → 503（必须摘除）
-- Redis 故障 → 200 + `degraded`（继续服务）
+distroless 镜像没有 curl，容器健康检查用二进制自身：
 
-## 5. 监控指标
+```bash
+/weirgate -health-check   # 请求 http://127.0.0.1:8080/health，失败退出非 0
+```
 
-### 5.1 Prometheus 指标
+## 6. 监控指标
+
+### 6.1 Prometheus 指标
 
 ```
 # 请求
@@ -326,22 +366,31 @@ weirgate_http_request_duration_seconds{method, path}       # Histogram
 weirgate_http_request_size_bytes{method, path}
 weirgate_http_response_size_bytes{method, path}
 
+# 鉴权
+weirgate_auth_token_total{result}
+weirgate_auth_session_total{result}
+weirgate_auth_oidc_login_total{result}
+
 # 上游
-weirgate_upstream_requests_total{channel_id, channel_name, protocol, status}
-weirgate_upstream_duration_seconds{channel_id}              # Histogram
+weirgate_upstream_requests_total{channel_id, type, status}
+weirgate_upstream_duration_seconds{channel_id}             # Histogram
 weirgate_upstream_errors_total{channel_id, error_code}
 
-# 渠道
+# 渠道与规则
 weirgate_channel_cache_age_seconds
 weirgate_channel_cache_rebuild_total{status}
-weirgate_channel_select_total{group, model}
+weirgate_channel_select_total{model}
 weirgate_channel_select_no_candidate_total
-weirgate_channel_circuit_open
+weirgate_rule_filter_total{rule_type, action}
+weirgate_rule_cooldown_open
+weirgate_rule_concurrency_inflight{channel_id}
 
 # 用量
 weirgate_usage_records_total
 weirgate_usage_dropped_total
 weirgate_usage_batch_flush_total{status}
+weirgate_usage_aggregate_total{status}
+weirgate_usage_snapshot_age_seconds
 
 # 通知
 weirgate_notify_total{notifier, status}
@@ -352,7 +401,7 @@ go_memstats_alloc_bytes
 go_gc_duration_seconds
 ```
 
-### 5.2 关键告警
+### 6.2 关键告警
 
 | 告警 | 条件 | 严重度 |
 |---|---|---|
@@ -361,62 +410,60 @@ go_gc_duration_seconds
 | 上游延迟 | P95 > 3s 持续 5 分钟 | Warning |
 | 缓存过期 | `cache_age_seconds > 120` | Warning |
 | 无可用渠道 | `no_candidate_total` 5 分钟内 > 100 | Critical |
+| 规则大量跳过 | `rule_filter_total{action="skip"}` 5 分钟内 > 500 | Warning |
+| 冷却渠道堆积 | `rule_cooldown_open > 0` 持续 10 分钟 | Warning |
 | 用量丢弃 | `usage_dropped_total` 增加 | Warning |
 | 落盘兜底 | `usage_fallback_file_total > 0` | Warning |
-| Redis 故障 | 健康检查 `redis: fail` | Warning |
+| 统计快照过期 | `usage_snapshot_age_seconds > 300` | Warning |
+| Redis 故障 | 健康检查 `redis: degraded` | Warning |
 | 通知失败 | `notify_total{status="error"} > 0` 持续 | Warning |
 
-### 5.3 Grafana 面板建议
+### 6.3 Grafana 面板建议
 
 | 面板 | 内容 |
 |---|---|
 | 总览 | QPS、错误率、P50/P95 延迟、活跃渠道数 |
-| 按渠道 | 每渠道的 QPS、错误率、延迟 |
+| 按渠道 | 每渠道的 QPS、错误率、延迟、冷却状态 |
 | 按模型 | 每模型的 QPS、token 吞吐 |
+| 规则 | 各规则触发次数、并发使用率 |
 | 用量 | 每小时请求数、token 数趋势 |
 | 系统 | goroutine 数、内存、GC |
 
-## 6. 日志
+## 7. 日志
 
-### 6.1 结构化日志
+### 7.1 结构化日志
 
 ```go
 slog.Info("request completed",
-    "request_id", ctx.RequestID,
+    "request_id", reqID,
     "method", "POST",
     "path", "/v1/chat/completions",
     "status", 200,
     "duration_ms", 823,
     "channel_id", 1,
     "model", "gpt-4o",
+    "upstream_model", "gpt-4o-2024-08-06",
     "attempts", 1,
+    "end_reason", "done",
 )
 ```
 
-**必含字段**：
+**必含字段**：`request_id`、`channel_id`、`attempts`、`end_reason`。
 
-- `request_id`（用于串联一次请求的所有日志）
-- `channel_id`（用于排查渠道问题）
-- `attempts`（是否重试过）
+**禁止**：完整请求体/响应体、`Authorization`、`Cookie`、API Key、OIDC token。
 
-**禁止**：
-
-- 完整请求体（可能含用户数据）
-- Authorization 头
-- API Key
-
-### 6.2 日志级别
+### 7.2 日志级别
 
 | 级别 | 使用场景 |
 |---|---|
 | `error` | 需要人工介入的故障（DB 不可用、panic） |
-| `warn` | 异常但已自动恢复（重试成功、熔断触发） |
+| `warn` | 异常但已自动恢复（重试成功、规则冷却触发） |
 | `info` | 正常业务事件（请求完成、缓存重建） |
-| `debug` | 排查用（请求参数、上游响应摘要） |
+| `debug` | 排查用（上游响应摘要，必须脱敏） |
 
 **生产环境**：`info`。`debug` 只在排查问题时临时开启。
 
-### 6.3 日志采集
+### 7.3 日志采集
 
 ```
 应用 → stdout（JSON）→ 容器日志 → 采集器（Loki/ELK）
@@ -424,15 +471,12 @@ slog.Info("request completed",
 
 **不要写文件**——容器环境下文件会丢，且不利于采集。
 
-## 7. 备份与恢复
+## 8. 备份与恢复
 
-### 7.1 数据库备份
+### 8.1 数据库备份
 
 ```bash
-# 每天全量备份
 pg_dump -Fc -h host -U weirgate weirgate > /backup/weirgate-$(date +%Y%m%d).dump
-
-# 保留 30 天
 find /backup -name "weirgate-*.dump" -mtime +30 -delete
 ```
 
@@ -444,23 +488,30 @@ pg_restore -h host -U weirgate -d weirgate_restored -Fc /backup/weirgate-2026110
 
 **注意**：
 
-- `usage_logs` 数据量大，可以排除（它可以从预聚合恢复或直接丢弃）
+- `usage_logs` 数据量大，可以排除（预聚合数据可保留，明细丢失可接受）
+- `audit_logs` 必须备份（合规与追溯）
 - `channels.api_key_enc` 依赖 `WEIRGATE_ENCRYPTION_KEY`，恢复时必须用同一个密钥
 
-### 7.2 配置备份
+### 8.2 配置备份
 
-环境变量文件 `/etc/weirgate/env` 必须备份，且**加密存储**（含加密密钥）。
+`/etc/weirgate/env` 必须备份且**加密存储**，包含：
 
-## 8. 升级流程
+- `WEIRGATE_ENCRYPTION_KEY`
+- `WEIRGATE_SESSION_SECRET`
+- `WEIRGATE_OIDC_CLIENT_SECRET`
+
+**密钥丢失的后果**：渠道 Key 无法解密、所有会话失效。
+
+## 9. 升级流程
 
 ```
-1. 备份数据库
+1. 备份数据库和环境变量文件
 2. 构建新版本镜像/二进制
 3. 检查迁移文件（新版本可能含 DDL）
 4. 停旧版本（优雅关闭，30s）
 5. 启动新版本（自动执行迁移）
 6. 检查 /health
-7. 验证一次真实请求
+7. 验证一次真实请求 + 一次面板登录
 ```
 
 **回滚**：
@@ -473,18 +524,21 @@ pg_restore -h host -U weirgate -d weirgate_restored -Fc /backup/weirgate-2026110
 
 **注意**：迁移的 `down` 脚本必须可靠。上线前在测试环境验证过回滚。
 
-## 9. 常见陷阱
+## 10. 常见陷阱
 
 | 陷阱 | 后果 | 避免方式 |
 |---|---|---|
 | 用 CGO 编译 | 依赖 glibc 版本，部署失败 | `CGO_ENABLED=0` |
+| 前端产物没嵌入 | 面板 404 | `make build` 先构建前端；保留 `.gitkeep` 保证可编译 |
 | 优雅关闭时没 flush 用量 | 丢数据 | `Shutdown` 后再 cancel 后台任务 |
 | `stop_grace_period` 小于 `Shutdown` 超时 | 被 SIGKILL，丢失在途请求 | 容器 30s，Shutdown 25s |
-| 健康检查太严格（Redis 故障就 503） | Redis 抖动导致全实例摘除 | Redis 故障返回 degraded |
+| 健康检查太严格（Redis 故障就 503） | Redis 抖动导致全实例摘除 | Redis 故障返回 200 + degraded |
 | 日志写文件 | 容器重启后丢失 | 写 stdout |
-| 日志打印请求体 | 泄露用户数据 | 只打印摘要 |
+| 日志打印请求体/Authorization | 泄露用户数据/凭据 | 只打印摘要，统一脱敏 |
 | 备份时没备份加密密钥 | 恢复后渠道 Key 无法解密 | 密钥单独加密备份 |
 | 迁移 `down` 没验证 | 回滚失败 | 上线前测回滚 |
+| `/metrics` 暴露公网 | 运行信息泄露 | 只监听内网/反向代理限制 |
+| OIDC 回调地址与 PUBLIC_BASE_URL 不一致 | 登录失败 | 启动时校验 origin |
 
 ---
 
@@ -492,4 +546,5 @@ pg_restore -h host -U weirgate -d weirgate_restored -Fc /backup/weirgate-2026110
 
 | 日期 | 变更 |
 |---|---|
-| 2026-11-05 | 初稿 |
+| 2026-11-05 | 初稿（工程版：无前端、ADMIN_TOKEN） |
+| 2026-11-05 | 收敛：Vue3 嵌入构建、compose 环境变量改为 OIDC、健康检查降级策略、规则/鉴权指标 |

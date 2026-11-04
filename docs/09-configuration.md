@@ -4,62 +4,97 @@
 
 ## 1. 环境变量
 
-启动时必须提供，进程内不可变。
+启动时必须提供（或使用默认值），进程内不可变。修改后需要重启。
 
 | 变量 | 必需 | 默认 | 说明 |
 |---|---|---|---|
 | `WEIRGATE_HTTP_ADDR` | ❌ | `:8080` | HTTP 监听地址 |
+| `WEIRGATE_PUBLIC_BASE_URL` | ✅ | — | 对外访问根地址，如 `https://gateway.example.com`；用于 OIDC 回调和 Origin 校验 |
+| `WEIRGATE_TRUST_PROXY` | ❌ | `false` | 是否信任 `X-Forwarded-For` / `X-Forwarded-Proto`（仅当部署在可信反向代理后） |
 | `WEIRGATE_DB_DSN` | ✅ | — | PostgreSQL DSN |
 | `WEIRGATE_REDIS_ADDR` | ✅ | — | Redis 地址（`host:port`） |
 | `WEIRGATE_REDIS_PASSWORD` | ❌ | — | Redis 密码 |
 | `WEIRGATE_REDIS_DB` | ❌ | `0` | Redis 库号 |
-| `WEIRGATE_ADMIN_TOKEN` | ✅ | — | 管理接口的 Bearer Token |
-| `WEIRGATE_ENCRYPTION_KEY` | ✅ | — | 渠道 API Key 加密密钥（32 字节 hex） |
+| `WEIRGATE_ENCRYPTION_KEY` | ✅ | — | 渠道 API Key 加密密钥（32 字节 hex，64 个字符） |
+| `WEIRGATE_SESSION_SECRET` | ✅ | — | 会话 ID 的 HMAC 密钥（32 字节 hex） |
+| `WEIRGATE_OIDC_ISSUER_URL` | ✅ | — | IdP issuer，如 `https://auth.example.com` |
+| `WEIRGATE_OIDC_CLIENT_ID` | ✅ | — | OIDC 客户端 ID |
+| `WEIRGATE_OIDC_CLIENT_SECRET` | ✅ | — | OIDC 客户端密钥 |
+| `WEIRGATE_OIDC_REDIRECT_URL` | ✅ | — | 回调地址，如 `https://gateway.example.com/api/auth/callback` |
+| `WEIRGATE_OIDC_SCOPES` | ❌ | `openid profile email` | 授权 scope |
+| `WEIRGATE_BOOTSTRAP_ADMIN_EMAIL` | ✅ | — | 首个 admin 的邮箱；首次 OIDC 登录匹配后授 admin |
 | `WEIRGATE_LOG_LEVEL` | ❌ | `info` | `debug` / `info` / `warn` / `error` |
 | `WEIRGATE_LOG_FORMAT` | ❌ | `json` | `json` / `text` |
 | `TELEGRAM_BOT_TOKEN` | ❌ | — | Telegram Bot Token |
 | `FEISHU_WEBHOOK_SECRET` | ❌ | — | 飞书签名密钥 |
 
+**已移除**：`WEIRGATE_ADMIN_TOKEN`。管理面改为 OIDC 会话 + 角色，不再有静态 admin token。
+
 **校验规则**：
 
 - 缺少必需的变量 → 启动失败，打印清晰的错误
-- `WEIRGATE_ENCRYPTION_KEY` 必须是 64 个 hex 字符（32 字节）
-- `WEIRGATE_ADMIN_TOKEN` 长度 ≥ 32
+- `WEIRGATE_ENCRYPTION_KEY` / `WEIRGATE_SESSION_SECRET` 必须是 64 个 hex 字符（32 字节）
+- `WEIRGATE_PUBLIC_BASE_URL` 必须是合法 `https://` URL（本地开发允许 `http://localhost`）
+- `WEIRGATE_BOOTSTRAP_ADMIN_EMAIL` 必须是合法邮箱
+- `WEIRGATE_OIDC_REDIRECT_URL` 的 origin 必须与 `WEIRGATE_PUBLIC_BASE_URL` 一致
 
 ```go
 func LoadEnv() (*Env, error) {
     e := &Env{
-        HTTPAddr:      getEnv("WEIRGATE_HTTP_ADDR", ":8080"),
-        DBDSN:         os.Getenv("WEIRGATE_DB_DSN"),
-        RedisAddr:     os.Getenv("WEIRGATE_REDIS_ADDR"),
-        AdminToken:    os.Getenv("WEIRGATE_ADMIN_TOKEN"),
-        EncryptionKey: os.Getenv("WEIRGATE_ENCRYPTION_KEY"),
-        // ...
+        HTTPAddr:       getEnv("WEIRGATE_HTTP_ADDR", ":8080"),
+        PublicBaseURL:  os.Getenv("WEIRGATE_PUBLIC_BASE_URL"),
+        DBDSN:          os.Getenv("WEIRGATE_DB_DSN"),
+        RedisAddr:      os.Getenv("WEIRGATE_REDIS_ADDR"),
+        EncryptionKey:  os.Getenv("WEIRGATE_ENCRYPTION_KEY"),
+        SessionSecret:  os.Getenv("WEIRGATE_SESSION_SECRET"),
+        OIDCIssuer:     os.Getenv("WEIRGATE_OIDC_ISSUER_URL"),
+        OIDCClientID:   os.Getenv("WEIRGATE_OIDC_CLIENT_ID"),
+        OIDCClientSecret: os.Getenv("WEIRGATE_OIDC_CLIENT_SECRET"),
+        OIDCRedirectURL:  os.Getenv("WEIRGATE_OIDC_REDIRECT_URL"),
+        BootstrapAdminEmail: strings.ToLower(os.Getenv("WEIRGATE_BOOTSTRAP_ADMIN_EMAIL")),
     }
 
     var missing []string
-    if e.DBDSN == "" { missing = append(missing, "WEIRGATE_DB_DSN") }
-    if e.RedisAddr == "" { missing = append(missing, "WEIRGATE_REDIS_ADDR") }
-    if e.AdminToken == "" { missing = append(missing, "WEIRGATE_ADMIN_TOKEN") }
-    if e.EncryptionKey == "" { missing = append(missing, "WEIRGATE_ENCRYPTION_KEY") }
-
+    for _, item := range []struct{ name, value string }{
+        {"WEIRGATE_PUBLIC_BASE_URL", e.PublicBaseURL},
+        {"WEIRGATE_DB_DSN", e.DBDSN},
+        {"WEIRGATE_REDIS_ADDR", e.RedisAddr},
+        {"WEIRGATE_ENCRYPTION_KEY", e.EncryptionKey},
+        {"WEIRGATE_SESSION_SECRET", e.SessionSecret},
+        {"WEIRGATE_OIDC_ISSUER_URL", e.OIDCIssuer},
+        {"WEIRGATE_OIDC_CLIENT_ID", e.OIDCClientID},
+        {"WEIRGATE_OIDC_CLIENT_SECRET", e.OIDCClientSecret},
+        {"WEIRGATE_OIDC_REDIRECT_URL", e.OIDCRedirectURL},
+        {"WEIRGATE_BOOTSTRAP_ADMIN_EMAIL", e.BootstrapAdminEmail},
+    } {
+        if item.value == "" {
+            missing = append(missing, item.name)
+        }
+    }
     if len(missing) > 0 {
         return nil, fmt.Errorf("missing required env vars: %s", strings.Join(missing, ", "))
     }
 
-    if len(e.AdminToken) < 32 {
-        return nil, errors.New("WEIRGATE_ADMIN_TOKEN must be at least 32 characters")
+    if err := validateHexKey(e.EncryptionKey); err != nil {
+        return nil, fmt.Errorf("WEIRGATE_ENCRYPTION_KEY: %w", err)
     }
-
-    key, err := hex.DecodeString(e.EncryptionKey)
-    if err != nil || len(key) != 32 {
-        return nil, errors.New("WEIRGATE_ENCRYPTION_KEY must be 64 hex characters (32 bytes)")
+    if err := validateHexKey(e.SessionSecret); err != nil {
+        return nil, fmt.Errorf("WEIRGATE_SESSION_SECRET: %w", err)
     }
-    e.encryptionKeyBytes = key
-
+    // ... URL / email 校验
     return e, nil
 }
 ```
+
+### 1.1 OIDC 启动行为
+
+启动时拉取 `{issuer}/.well-known/openid-configuration` 并缓存 JWKS。
+
+**OIDC 不可用不阻塞启动**：
+
+- discovery 失败 → 记录 error，登录接口返回 503，AI 流量继续正常服务
+- 后台每小时刷新 JWKS；失败时保留旧密钥
+- 这保证 IdP 故障不会导致网关整体不可用
 
 ## 2. 数据库配置
 
@@ -69,43 +104,56 @@ func LoadEnv() (*Env, error) {
 CREATE TABLE settings (
   key         TEXT PRIMARY KEY,
   value       JSONB NOT NULL,
-  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_by  TEXT
+  updated_by  BIGINT REFERENCES users(id) ON DELETE SET NULL,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ```
 
 ### 2.1 配置项清单
 
-| Key | 类型 | 默认 | 说明 |
-|---|---|---|---|
-| `rate_limit.token_per_minute` | int | `100` | 每 Token 每分钟请求上限 |
-| `rate_limit.model_per_minute` | object | `{}` | 按模型的限制，如 `{"gpt-4o": 50}` |
-| `rate_limit.ip_per_minute` | int | `20` | 未认证请求的 IP 限制 |
-| `relay.max_retries` | int | `2` | 最大重试次数 |
-| `relay.upstream_connect_timeout` | duration | `10s` | 连接上游超时 |
-| `relay.upstream_first_byte_timeout` | duration | `30s` | 首字节超时 |
-| `relay.stream_idle_timeout` | duration | `60s` | 流空闲超时 |
-| `relay.max_request_body_bytes` | int | `10485760` | 请求体上限（10MB） |
-| `channel.cache_sync_interval` | duration | `30s` | 渠道缓存重建间隔 |
-| `channel.circuit_failure_threshold` | int | `5` | 熔断触发阈值 |
-| `channel.circuit_open_duration` | duration | `60s` | 初始熔断时长 |
-| `usage.batch_size` | int | `100` | 用量批量写入的行数 |
-| `usage.flush_interval` | duration | `500ms` | 用量刷新间隔 |
-| `usage.retain_days` | int | `90` | 用量明细保留天数 |
-| `notify.error_rate_threshold` | float | `0.1` | 错误率告警阈值 |
-| `notify.throttle_window` | duration | `5m` | 告警去重窗口 |
+| Key | 类型 | 默认 | 热更新 | 说明 |
+|---|---|---|---|---|
+| `auth.session_ttl` | duration | `168h` | ✅ | 会话滑动过期时间 |
+| `auth.login_ip_per_minute` | int | `10` | ✅ | 登录接口每 IP 每分钟上限 |
+| `rate_limit.token_per_minute` | int | `100` | ✅ | 每 Token 每分钟请求上限 |
+| `rate_limit.model_per_minute` | object | `{}` | ✅ | 按模型的限制，如 `{"gpt-4o": 50}` |
+| `rate_limit.admin_per_minute` | int | `300` | ✅ | 管理接口每会话每分钟上限 |
+| `rate_limit.ip_per_minute` | int | `20` | ✅ | 未认证请求的 IP 限制 |
+| `relay.max_retries` | int | `2` | ✅ | 最大重试次数 |
+| `relay.default_max_output_tokens` | int | `4096` | ✅ | 转 Claude 上游时 `max_tokens` 缺省值 |
+| `relay.upstream_connect_timeout` | duration | `10s` | ✅ | 连接上游超时 |
+| `relay.upstream_first_byte_timeout` | duration | `30s` | ✅ | 首字节超时 |
+| `relay.stream_idle_timeout` | duration | `60s` | ✅ | 流空闲超时 |
+| `relay.max_request_body_bytes` | int | `10485760` | ✅ | 请求体上限（10MB） |
+| `channel.cache_sync_interval` | duration | `30s` | ❌ 需重启 | 渠道缓存重建间隔（ticker 启动时固定） |
+| `channel.health_window` | duration | `5m` | ✅ | 健康快照统计窗口 |
+| `rules.usage_snapshot_interval` | duration | `60s` | ✅ | `usage_percent` 快照刷新间隔 |
+| `rules.usage_snapshot_stale_after` | duration | `5m` | ✅ | 快照过期后 fail-open |
+| `usage.batch_size` | int | `100` | ✅ | 用量批量写入的行数 |
+| `usage.flush_interval` | duration | `500ms` | ✅ | 用量刷新间隔 |
+| `usage.retain_days` | int | `90` | ✅ | 用量明细保留天数 |
+| `notify.error_rate_threshold` | float | `0.1` | ✅ | 错误率告警阈值 |
+| `notify.throttle_window` | duration | `5m` | ✅ | 告警去重窗口 |
+
+**热更新边界**：标记 ❌ 的配置在启动时读取一次（驱动 ticker 的周期），改后需要重启进程。其余配置通过快照热更新。
 
 ### 2.2 加载与校验
 
 ```go
 type Settings struct {
+    Auth struct {
+        SessionTTL        time.Duration `json:"session_ttl"`
+        LoginIPPerMinute  int           `json:"login_ip_per_minute"`
+    } `json:"auth"`
     RateLimit struct {
         TokenPerMinute int            `json:"token_per_minute"`
         ModelPerMinute map[string]int `json:"model_per_minute"`
+        AdminPerMinute int            `json:"admin_per_minute"`
         IPPerMinute    int            `json:"ip_per_minute"`
     } `json:"rate_limit"`
     Relay struct {
         MaxRetries              int           `json:"max_retries"`
+        DefaultMaxOutputTokens  int           `json:"default_max_output_tokens"`
         UpstreamConnectTimeout  time.Duration `json:"upstream_connect_timeout"`
         // ...
     } `json:"relay"`
@@ -134,10 +182,7 @@ func (m *Manager) Load(ctx context.Context) (*Settings, error) {
     }
 
     s := DefaultSettings()
-    // 逐项覆盖默认值
-    if v, ok := raw["rate_limit.token_per_minute"]; ok {
-        json.Unmarshal(v, &s.RateLimit.TokenPerMinute)
-    }
+    // 逐项覆盖默认值；未知 key 告警并忽略
     // ...
 
     if err := s.Validate(); err != nil {
@@ -153,7 +198,10 @@ func (m *Manager) Load(ctx context.Context) (*Settings, error) {
 |---|---|
 | `max_retries` | `[0, 5]` |
 | `token_per_minute` | `> 0` |
+| `admin_per_minute` | `> 0` |
+| `session_ttl` | `[1h, 720h]` |
 | `upstream_connect_timeout` | `[1s, 60s]` |
+| `stream_idle_timeout` | `[10s, 600s]` |
 | `usage.retain_days` | `[7, 365]` |
 | `error_rate_threshold` | `(0, 1]` |
 
@@ -204,54 +252,24 @@ func (m *Manager) Run(ctx context.Context) {
 }
 ```
 
-**为什么用快照**
-
-new-api 的做法是逐条 `updateOptionMap`，导致配置在加载过程中存在**中间态**——如果某个判定依赖两个配置项，在加载完第一个但还没加载第二个时，判定会出错。
-
-new-api 曾经因为这个踩过坑：`IsPaymentComplianceConfirmed()` 是 `ComplianceConfirmed && TermsVersion == "v1"` 两个字段的 AND，在首次加载时 `TermsVersion` 还是空字符串，导致短暂返回 `false`。
-
-**快照替换保证**：读路径拿到的永远是一个自洽的完整配置，不存在"一半新一半旧"。
+**为什么用快照**：new-api 逐条 `updateOptionMap`，配置加载过程中存在中间态。如果某个判定依赖两个配置项，加载完第一个但还没加载第二个时，判定会出错。快照替换保证读路径拿到的永远是自洽的完整配置。
 
 ### 3.2 管理接口触发
 
 ```go
-func (h *AdminHandler) UpdateSetting(c *gin.Context) {
+func (h *AdminHandler) UpdateSetting(w http.ResponseWriter, r *http.Request) {
     var req struct {
         Key   string          `json:"key"`
         Value json.RawMessage `json:"value"`
     }
-    if err := c.ShouldBindJSON(&req); err != nil {
-        // ...
-    }
-
     // 1. 校验 key 在白名单内
-    if !validSettingKeys[req.Key] {
-        // 返回 400
-    }
-
-    // 2. 写入 DB
-    _, err := h.db.ExecContext(c, `
-        INSERT INTO settings (key, value, updated_by)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (key) DO UPDATE SET
-          value = EXCLUDED.value,
-          updated_at = now(),
-          updated_by = EXCLUDED.updated_by
-    `, req.Key, req.Value, "admin")
-    if err != nil {
-        // ...
-    }
-
-    // 3. 立即重载
-    if err := h.settings.Reload(c); err != nil {
-        // 返回错误，说明配置已写入但加载失败
-    }
-
-    c.JSON(200, gin.H{"success": true})
+    // 2. 按类型校验 value（写入前校验，脏数据不进库）
+    // 3. 同一事务：写 settings + 写 audit_logs
+    // 4. 立即重载配置快照，不等 30s
 }
 ```
 
-**关键**：写入 DB 后**立即重载**，不等 30s 定时器。
+**关键**：写入 DB 后**立即重载**；校验失败返回 400，不落库。
 
 ## 4. 配置的优先级
 
@@ -267,20 +285,15 @@ func (h *AdminHandler) UpdateSetting(c *gin.Context) {
 
 ## 5. 配置变更的审计
 
-```sql
--- settings 表已有 updated_at 和 updated_by
--- 如果需要完整审计，另建表
-CREATE TABLE settings_audit (
-  id          BIGSERIAL PRIMARY KEY,
-  key         TEXT NOT NULL,
-  old_value   JSONB,
-  new_value   JSONB NOT NULL,
-  changed_by  TEXT NOT NULL,
-  changed_at  TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-```
+`audit_logs` 记录：
 
-**本期可选**：如果团队只有几个人，`settings.updated_by` + `updated_at` 足够。需要完整审计再加表。
+- `action = setting.update`
+- `object_type = setting`
+- `object_id = <key>`
+- `before` / `after` 为 JSONB
+- `actor_user_id` / `ip` / `created_at`
+
+`sensitive` 配置（如未来可能出现的 webhook URL）在写审计前脱敏。
 
 ## 6. 常见陷阱
 
@@ -292,7 +305,10 @@ CREATE TABLE settings_audit (
 | 配置项无白名单 | 任意 key 写入 | 白名单校验 |
 | 用 `time.Duration` 直接反序列化 | JSON 里 `"30s"` 解析失败 | 自定义 `Duration` 类型 |
 | 环境变量和 DB 同时配置 | 优先级不清 | 明确优先级并告警 |
-| 没有配置变更审计 | 出问题查不到谁改的 | `updated_by` + `updated_at` |
+| 把 OIDC/加密密钥写进 DB | 密钥扩散 | 密钥只走环境变量 |
+| 改 ticker 周期后不重启 | 配置看似生效实则没有 | 标注"需重启"并在 UI 提示 |
+| OIDC discovery 失败导致启动失败 | IdP 抖动拖垮网关 | 不阻塞启动，登录返回 503 |
+| 没有配置变更审计 | 出问题查不到谁改的 | `audit_logs` |
 
 **自定义 Duration 类型**：
 
@@ -323,4 +339,5 @@ func (d Duration) MarshalJSON() ([]byte, error) {
 
 | 日期 | 变更 |
 |---|---|
-| 2026-11-05 | 初稿 |
+| 2026-11-05 | 初稿（工程版：ADMIN_TOKEN、无 OIDC） |
+| 2026-11-05 | 收敛：移除 ADMIN_TOKEN，加入 OIDC/SESSION/PUBLIC_BASE_URL/TRUST_PROXY；配置项补规则引擎、OIDC 启动行为、热更新边界 |

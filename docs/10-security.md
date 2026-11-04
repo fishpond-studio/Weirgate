@@ -29,8 +29,7 @@ func (c *Cipher) Encrypt(plaintext string) ([]byte, error) {
         return nil, err
     }
     // nonce || ciphertext || tag
-    out := c.aead.Seal(nonce, nonce, []byte(plaintext), nil)
-    return out, nil
+    return c.aead.Seal(nonce, nonce, []byte(plaintext), nil), nil
 }
 
 func (c *Cipher) Decrypt(data []byte) (string, error) {
@@ -49,19 +48,15 @@ func (c *Cipher) Decrypt(data []byte) (string, error) {
 
 **格式**：`nonce(12B) || ciphertext || tag(16B)`，整体存 BYTEA。
 
-**为什么用 GCM 而不是 CBC**
+**为什么用 GCM 而不是 CBC**：GCM 是 AEAD，自带完整性校验；CBC 需要额外 HMAC，且容易用错（padding oracle）。
 
-GCM 是 AEAD（认证加密），自带完整性校验。CBC 需要额外的 HMAC，且容易用错（padding oracle 攻击）。
-
-**密钥轮换**
-
-`WEIRGATE_ENCRYPTION_KEY` 更换后，旧数据无法解密。轮换流程：
+**密钥轮换**：
 
 1. 用旧密钥启动，导出所有解密后的 key（临时明文，只在内网）
 2. 用新密钥加密写回
-3. 更换环境变量
+3. 更换 `WEIRGATE_ENCRYPTION_KEY` 并重启
 
-**本期建议**：密钥一旦设置就不要轮换。如果必须轮换，写一个一次性迁移工具。
+本期建议密钥一旦设置就不轮换；如果必须轮换，写一次性迁移工具，不要在线双密钥。
 
 ### 1.2 用户 Token
 
@@ -82,27 +77,93 @@ func GenerateToken() string {
 }
 ```
 
-**为什么 SHA-256 而不是 bcrypt/argon2**
+**为什么 SHA-256 而不是 bcrypt/argon2**：
 
 - Token 是 256 位随机数，熵足够高，不存在字典攻击
-- bcrypt 每次验证要几十毫秒，会成为鉴权热路径的瓶颈
+- bcrypt 每次验证几十毫秒，会成为鉴权热路径瓶颈
 - SHA-256 验证是微秒级
 
-**对比**：密码（用户输入的低熵字符串）必须用 bcrypt/argon2；API Key（高熵随机串）用 SHA-256 即可。
+**对比**：密码（用户输入的低熵字符串）必须用 bcrypt/argon2；API Key（高熵随机串）用 SHA-256 即可。本项目不存密码。
 
-### 1.3 管理 Token
+### 1.3 会话密钥与 OIDC 密钥
 
-存环境变量，启动时读入内存。**不落库、不写日志**。
+- `WEIRGATE_SESSION_SECRET`：32 字节，用于 HMAC 会话 ID（Cookie 里放随机 ID，Redis 键用 HMAC 后的值，避免 Redis 里出现可直接用于伪造的原始 ID）
+- `WEIRGATE_OIDC_CLIENT_SECRET`：只用于令牌交换，**不落库、不写日志**
+- `WEIRGATE_ENCRYPTION_KEY`：渠道 Key 加解密
 
-比较时用**常量时间比较**防时序攻击：
+三者都只走环境变量，不存 DB。
 
-```go
-func secureCompare(a, b string) bool {
-    return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+## 2. 身份认证
+
+### 2.1 OIDC 授权码流程
+
+```
+GET /api/auth/login
+  1. 生成 state（随机 32B）、nonce（随机 32B）、PKCE code_verifier + challenge
+  2. 把 state/verifier 存 Redis，TTL 10 分钟
+  3. 302 到 IdP authorization_endpoint
+       response_type=code
+       client_id=...
+       redirect_uri=...
+       scope=openid profile email
+       state=...
+       nonce=...
+       code_challenge=...&code_challenge_method=S256
+
+GET /api/auth/callback?code=...&state=...
+  4. 校验 state 存在且未使用（一次性删除）
+  5. POST token_endpoint 换 ID Token（带 code_verifier）
+  6. 校验 ID Token：
+       - 签名（JWKS，RS256/ES256）
+       - iss == 配置的 issuer
+       - aud 包含 client_id
+       - exp / iat（允许 60s 时钟偏移）
+       - nonce == 登录时生成的值
+  7. 按 (issuer, subject) upsert users
+  8. 生成新会话 ID（防会话固定），写 Redis，设置 Cookie
+  9. 302 到站内 redirect
+```
+
+**安全要点**：
+
+- **PKCE 必须启用**（即使机密客户端）
+- `state` 一次性使用，防 CSRF 式登录劫持
+- `nonce` 防 ID Token 重放
+- **不存储 IdP 的 access_token / refresh_token**——网关只需要身份，不需要代表用户访问其他资源
+- 回调失败只返回通用错误页，不回显 IdP 的原始错误（可能含敏感信息）
+- `redirect` 参数只允许站内相对路径（以 `/` 开头且不以 `//` 开头），防开放重定向
+
+### 2.2 Bootstrap admin
+
+- `WEIRGATE_BOOTSTRAP_ADMIN_EMAIL` 指定邮箱
+- 首次登录时要求 `email_verified=true` 且 `lower(email)` 完全匹配
+- 匹配后创建账号并置 `role=1`
+- 之后由 admin 在面板中提升其他用户
+- **系统至少保留一个 admin**：不能降级/禁用最后一个 admin
+
+**风险**：如果 IdP 允许用户自行修改未验证邮箱，bootstrap 可能被冒用。部署时确保 IdP 的 email 可信，并优先使用受控 IdP。
+
+### 2.3 会话
+
+- 会话 ID：32 字节随机数，Cookie 值
+- Redis 键：`sess:{hmac_sha256(session_id)}`，TTL 滑动续期
+- Cookie：`HttpOnly; Secure; SameSite=Lax; Path=/`（本地 http 开发时关闭 Secure）
+- 登录成功、角色变更时**重新生成会话 ID**（会话固定防护）
+
+```json
+{
+  "user_id": 1,
+  "role": "admin",
+  "created_at": "2026-11-05T00:00:00Z",
+  "last_seen_at": "2026-11-05T01:00:00Z"
 }
 ```
 
-## 2. 鉴权流程
+**退出登录**：删除 Redis 键 + 清除 Cookie。
+
+**Redis 故障时**：会话无法校验，管理接口返回 401/503；**AI 流量不受影响**（Bearer token 走 DB）。
+
+### 2.4 API Token 鉴权
 
 ```
 Authorization: Bearer sk-xxxxxxxx
@@ -111,19 +172,17 @@ Authorization: Bearer sk-xxxxxxxx
         ↓
 2. SHA-256 哈希
         ↓
-3. 查 tokens 表（WHERE key_hash = ? AND status = 1）
+3. 查 tokens 表（WHERE key_hash = $1 AND status = 1）
         ↓ 未找到 → 401
         ↓
 4. 检查 expires_at（NULL 或 > now）
         ↓ 已过期 → 401
         ↓
-5. 查关联的 user（JOIN 一次完成）
-        ↓ user.status != 1 → 401
+5. JOIN users，检查 users.status = 1
+        ↓ 禁用 → 401
         ↓
-6. 把 user/token/group 放进 RequestContext
+6. 把 user/token/role 放进 RequestContext
 ```
-
-**SQL**：
 
 ```sql
 SELECT
@@ -131,7 +190,7 @@ SELECT
   t.user_id,
   t.expires_at,
   u.name AS user_name,
-  u.group_name,
+  u.role,
   u.status AS user_status
 FROM tokens t
 JOIN users u ON u.id = t.user_id
@@ -139,53 +198,51 @@ WHERE t.key_hash = $1 AND t.status = 1
 LIMIT 1;
 ```
 
-命中 `idx_tokens_lookup`，< 1ms。
+命中 `idx_tokens_lookup`，< 1ms。**本期不需要 token 内存缓存**——PG 单机能撑数千 QPS。
 
-**优化：Token 缓存**
+### 2.5 角色与权限
 
-如果鉴权成为瓶颈（每秒数千请求），可以加一层内存缓存：
+| 操作 | user | admin |
+|---|---|---|
+| 调用 `/v1/*` | ✅（自己的 token） | ✅ |
+| 添加渠道 | ✅ | ✅ |
+| 修改/删除渠道 | 仅自己的 | 全部 |
+| 增删改渠道规则 | 仅自己的渠道 | 全部 |
+| 创建/删除自己的 token | ✅ | ✅ |
+| 查看自己的用量 | ✅ | ✅ |
+| 查看全量用量 | ❌ | ✅ |
+| 用户管理 | ❌ | ✅ |
+| 系统配置 | ❌ | ✅ |
+| 通知配置 | ❌ | ✅ |
+| 审计日志 | ❌ | ✅ |
 
-```go
-type tokenCache struct {
-    mu    sync.RWMutex
-    items map[string]*CachedToken  // key_hash → token info
-    ttl   time.Duration
-}
-```
-
-**但本期不需要**——DB 查询 < 1ms，PG 单机能撑数千 QPS。
+**权限判断在 handler 层**：`canEditChannel(user, ch)`，`scopeUserID(user)`。不要依赖前端隐藏按钮。
 
 ## 3. 限流
 
-### 3.1 三个维度
+### 3.1 维度
 
 | 维度 | 默认 | 存储 | 说明 |
 |---|---|---|---|
 | Token | 100 次/分 | Redis | 每个 API Key 独立计数 |
 | 模型 | 可配置 | Redis | 按 `token + model` 组合计数 |
-| IP | 20 次/分 | Redis | 仅对**未认证**请求生效 |
+| 管理会话 | 300 次/分 | Redis | 每个会话独立计数 |
+| IP | 20 次/分 | Redis | 未认证请求；登录接口单独 10 次/分 |
 
-**为什么 IP 限流只对未认证请求**
-
-已认证请求已经有 Token 限流，再加 IP 限流会误伤（同一 NAT 后的多个用户共享 IP）。
+**为什么 IP 限流只对未认证请求和登录接口**：已认证请求已有 Token/会话限流，再加 IP 限流会误伤同一 NAT 后的多个用户。
 
 ### 3.2 固定窗口实现
 
 ```go
 func (l *Limiter) Allow(ctx context.Context, key string, limit int, window time.Duration) (bool, int, error) {
-    // 窗口对齐到整分钟/整秒
     now := time.Now().UnixNano()
-    windowNs := int64(window)
-    bucket := now / windowNs
-
+    bucket := now / int64(window)
     redisKey := fmt.Sprintf("rate:%s:%d", key, bucket)
 
-    // INCR + EXPIRE
     count, err := l.redis.Incr(ctx, redisKey).Result()
     if err != nil {
-        return true, 0, err  // Redis 故障时放行
+        return true, 0, err   // Redis 故障时放行
     }
-
     if count == 1 {
         l.redis.Expire(ctx, redisKey, window)
     }
@@ -198,36 +255,19 @@ func (l *Limiter) Allow(ctx context.Context, key string, limit int, window time.
 }
 ```
 
-**固定窗口的问题**：边界效应。如果限制是 100/分钟，在 00:59 打 100 个，在 01:00 再打 100 个，两个窗口内共 200 个，但都合法。
-
-**更精确的方案**：滑动窗口（用 Redis 的有序集合）。但复杂度高，本期不需要。
+固定窗口有边界效应（窗口交界处可能放行 2 倍流量），本期可接受；需要更精确时再换滑动窗口。
 
 ### 3.3 Redis 故障时的降级
 
 ```go
 if err != nil {
-    // Redis 不可用 → 降级到进程内限流
     return l.localAllow(key, limit, window)
 }
 ```
 
-进程内限流用简单的计数器 + 定时清理：
+进程内限流用简单计数器 + 定时清理。**绝不因为 Redis 故障而拒绝所有请求**——可用性优先。
 
-```go
-type localLimiter struct {
-    mu      sync.Mutex
-    buckets map[string]*localBucket
-}
-
-type localBucket struct {
-    count   int
-    resetAt time.Time
-}
-```
-
-**权衡**：降级后多实例无法共享计数（但本期是单实例，无影响）。
-
-**绝不因为 Redis 故障而拒绝所有请求**——可用性优先。
+单实例部署下，本地计数与 Redis 计数等价；降级只影响跨重启的连续性。
 
 ## 4. 请求体限制
 
@@ -240,10 +280,8 @@ type localBucket struct {
 
 ```go
 func ParseRequest(w http.ResponseWriter, r *http.Request) (*dto.ChatRequest, error) {
-    // 1. 限制总大小
     r.Body = http.MaxBytesReader(w, r.Body, 10*1024*1024)
 
-    // 2. 解析
     var req dto.ChatRequest
     if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
         if errors.As(err, &maxBytesError) {
@@ -252,41 +290,35 @@ func ParseRequest(w http.ResponseWriter, r *http.Request) (*dto.ChatRequest, err
         return nil, ErrInvalidJSON
     }
 
-    // 3. 字段边界
     if len(req.Messages) > 10000 {
         return nil, ErrTooManyMessages
     }
     if len(req.Tools) > 128 {
         return nil, ErrTooManyTools
     }
-
     return &req, nil
 }
 ```
 
-**为什么要限制**
-
-- 无限制的请求体会耗尽内存
-- 超大的 `messages` 会让 token 估算变慢
-- 恶意的超长 `tools` schema 可能触发上游拒绝
+**为什么必须限制**：无限制的请求体会耗尽内存；超大的 `messages` 会让 token 预估变慢；恶意的超长 `tools` schema 可能触发上游拒绝。
 
 ## 5. 敏感信息脱敏
 
 ### 5.1 日志脱敏
 
-所有日志在写入前经过脱敏：
-
 ```go
 var (
-    keyPattern     = regexp.MustCompile(`(sk-|key-)[A-Za-z0-9_-]{16,}`)
-    bearerPattern  = regexp.MustCompile(`(Bearer\s+)[A-Za-z0-9_-]{16,}`)
+    keyPattern      = regexp.MustCompile(`(sk-|key-)[A-Za-z0-9_-]{16,}`)
+    bearerPattern   = regexp.MustCompile(`(Bearer\s+)[A-Za-z0-9_-]{16,}`)
     urlQueryPattern = regexp.MustCompile(`\?[^\s"']+`)
+    cookiePattern   = regexp.MustCompile(`(weirgate_session=)[^;]+`)
 )
 
 func Sanitize(s string) string {
     s = keyPattern.ReplaceAllString(s, "[REDACTED]")
     s = bearerPattern.ReplaceAllString(s, "$1[REDACTED]")
     s = urlQueryPattern.ReplaceAllString(s, "?[REDACTED]")
+    s = cookiePattern.ReplaceAllString(s, "$1[REDACTED]")
     return s
 }
 ```
@@ -296,42 +328,34 @@ func Sanitize(s string) string {
 - 错误日志
 - `usage_logs.upstream_error`
 - 通知内容
-- 审计日志
+- `audit_logs` 的 `before` / `after`
+- 访问日志（不记录 Authorization / Cookie 原文）
 
 ### 5.2 错误响应脱敏
 
-不要把上游的内部错误直接透传：
-
 | 上游状态 | 处理 |
 |---|---|
-| 4xx | 透传上游 `error.message`（通常是客户端的问题） |
+| 4xx | 透传上游 `error.message`（通常是客户端的问题），先转成入口协议格式 |
 | 5xx | 用网关自己的消息，不透传（可能含上游内部信息） |
+| 上游错误体解析失败 | 通用 `upstream_error` |
 
-```go
-func buildErrorResponse(err *GatewayError, protocol string) any {
-    if err.Status >= 500 {
-        return map[string]any{
-            "error": map[string]any{
-                "message": "The upstream service is temporarily unavailable. Please retry later.",
-                "type":    "server_error",
-                "code":    "upstream_error",
-            },
-        }
-    }
-    // 4xx 透传上游消息
-    // ...
-}
-```
+**例外**：如果上游 5xx 的错误消息明确是客户端问题（如 "prompt too long"），可以透传，但需要白名单判断，本期不做。
 
-**例外**：如果上游 5xx 的错误消息明确是客户端问题（如"prompt too long"），可以透传。但这需要白名单判断，本期不做。
+### 5.3 审计脱敏
+
+`audit_logs.before/after` 中的以下字段必须替换为 `"[REDACTED]"`：
+
+- `api_key` / `api_key_enc`
+- webhook URL 中的 query/token
+- 任何以 `sk-` 开头的值
 
 ## 6. 数据库安全
 
 ### 6.1 连接
 
 - 用 TLS 连接 PG（`sslmode=require`）
-- 用最小权限账号（只有 `SELECT/INSERT/UPDATE/DELETE`，无 `DROP`）
-- 连接池大小：`MaxOpenConns = 25`，`MaxIdleConns = 10`
+- 用最小权限账号（只有 `SELECT/INSERT/UPDATE/DELETE`，无 `DROP`；DDL 由迁移账号执行）
+- 连接池：`MaxOpenConns = 25`，`MaxIdleConns = 10`
 
 ```go
 dsn := "postgres://user:pass@host:5432/weirgate?sslmode=require&pool_max_conns=25"
@@ -339,20 +363,21 @@ dsn := "postgres://user:pass@host:5432/weirgate?sslmode=require&pool_max_conns=2
 
 ### 6.2 SQL 注入
 
-- **所有查询用参数化**（`$1`, `$2`），不拼接用户输入
-- 唯一需要动态拼接的是 `GROUP BY` 字段，用**白名单校验**
+- **所有查询参数化**（`$1`, `$2`），不拼接用户输入
+- 唯一需要动态拼接的是 `GROUP BY` / `ORDER BY` 字段，用**白名单映射**
+- 表名/分区名只来自代码，不来自请求
 
 ```go
-var validGroupBy = map[string]bool{"model": true, "channel": true, "user": true, "protocol": true}
-
-if !validGroupBy[groupBy] {
-    return nil, ErrInvalidGroupBy
+var validGroupBy = map[string]string{
+    "model":          "model",
+    "channel":        "channel_id",
+    "user":           "user_id",
+    "entry_protocol": "entry_protocol",
+    "kind":           "kind",
 }
 ```
 
 ### 6.3 权限分离（可选）
-
-如果团队规模扩大，可以拆分：
 
 | 角色 | 权限 |
 |---|---|
@@ -360,7 +385,7 @@ if !validGroupBy[groupBy] {
 | `weirgate_migrate` | DDL（只在迁移时用） |
 | `weirgate_readonly` | 只读（用于报表） |
 
-本期单角色足够。
+本期单角色 + 迁移账号足够。
 
 ## 7. Redis 安全
 
@@ -368,8 +393,7 @@ if !validGroupBy[groupBy] {
 - 绑定内网地址（`bind 127.0.0.1` 或内网 IP）
 - 禁用危险命令（`rename-command FLUSHALL ""`、`rename-command CONFIG ""`）
 - 用非默认端口
-
-**注意**：Redis 里存的数据（限流计数、熔断状态）不是敏感数据，但也不能让外部访问。
+- Redis 里存会话、限流计数、冷却状态、并发计数——不能让外部访问
 
 ## 8. HTTP 安全
 
@@ -378,14 +402,13 @@ if !validGroupBy[groupBy] {
 | TLS | 由反向代理（nginx/Caddy）终止 |
 | HSTS | 反向代理配置 |
 | 请求体大小限制 | `http.MaxBytesReader` |
-| 超时 | 见 [06-streaming.md](06-streaming.md#9-超时控制) |
-| 不暴露内部头 | 移除 `X-Powered-By` 等 |
+| 安全响应头 | `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` |
+| CSP | `default-src 'self'; img-src 'self' data:; connect-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'` |
+| CORS | **不开启**。前端与 API 同源，由网关静态托管 |
+| CSRF | SameSite=Lax + Origin 校验 + 双提交 Token |
+| 开放重定向 | `redirect` 只允许站内相对路径 |
 
-**本期不做**：
-
-- CORS（网关主要被服务端调用，不是浏览器）
-- CSRF（无 Cookie 认证）
-- 速率限制之外的 WAF
+**为什么不做 CORS**：管理面板和 API 同源部署；开放 CORS 会增加被第三方页面利用的风险。
 
 ## 9. 依赖安全
 
@@ -393,11 +416,10 @@ if !validGroupBy[groupBy] {
 |---|---|
 | 依赖扫描 | `govulncheck` 在 CI 中跑 |
 | 锁定版本 | `go.sum` 提交 |
-| 最小依赖 | `protocol` module 只允许 4 个依赖 |
+| 最小依赖 | `protocol` module 运行时只允许 4 个依赖（测试可加 testify） |
 | 定期更新 | 每月检查一次 `go list -m -u all` |
 
 ```bash
-# CI 里跑
 go install golang.org/x/vuln/cmd/govulncheck@latest
 govulncheck ./...
 ```
@@ -406,17 +428,23 @@ govulncheck ./...
 
 上线前逐项确认：
 
-- [ ] `WEIRGATE_ENCRYPTION_KEY` 是随机生成的 32 字节，不是硬编码
-- [ ] `WEIRGATE_ADMIN_TOKEN` 长度 ≥ 32，随机生成
-- [ ] 渠道 API Key 在 DB 里是加密的（`SELECT api_key_enc FROM channels LIMIT 1` 确认不是明文）
-- [ ] 用户 Token 在 DB 里是哈希（`SELECT key_hash FROM tokens LIMIT 1` 确认不是 `sk-` 开头）
-- [ ] 日志里搜不到 `sk-` 开头的字符串
+- [ ] `WEIRGATE_ENCRYPTION_KEY` / `WEIRGATE_SESSION_SECRET` 是随机生成的 32 字节，不是硬编码
+- [ ] OIDC `client_secret` 只走环境变量，不在仓库/镜像/日志里
+- [ ] 渠道 API Key 在 DB 里是加密的（`SELECT api_key_enc FROM channels LIMIT 1`）
+- [ ] 用户 Token 在 DB 里是哈希（`SELECT key_hash FROM tokens LIMIT 1` 不是 `sk-` 开头）
+- [ ] 日志里搜不到 `sk-`、`Bearer`、`weirgate_session`
+- [ ] 会话 Cookie 是 `HttpOnly; Secure; SameSite=Lax`
+- [ ] 写操作有 CSRF 校验
+- [ ] `redirect` 参数不能跳出站外
+- [ ] 至少保留一个 admin，且不能降级自己
 - [ ] PG 连接用 TLS
 - [ ] Redis 有密码且不对外暴露
+- [ ] `/metrics` 只监听内网或由反向代理限制
 - [ ] 反向代理终止 TLS，HTTP 端口不对外
 - [ ] `govulncheck` 无高危漏洞
 - [ ] 限流在 Redis 故障时降级而非拒绝
 - [ ] 错误响应不透传上游 5xx 的内部消息
+- [ ] 审计日志中的 `before/after` 已脱敏
 
 ## 11. 常见陷阱
 
@@ -425,11 +453,17 @@ govulncheck ./...
 | 渠道 Key 明文存 DB | 拖库即泄露 | AES-GCM 加密 |
 | 用户 Token 明文存 DB | 同上 | 只存 SHA-256 |
 | 用 bcrypt 存 API Key | 鉴权延迟几十毫秒 | SHA-256 |
-| 管理 Token 用 `==` 比较 | 时序攻击 | `subtle.ConstantTimeCompare` |
-| 日志打印完整请求头 | 泄露 Authorization | 脱敏函数 |
+| 静态 admin token | 无法审计到人、泄露即全权 | OIDC 会话 + 角色 |
+| 会话 ID 登录后不轮换 | 会话固定攻击 | 登录成功重新生成 |
+| 只靠 SameSite 防 CSRF | 旧浏览器/同站子域场景失效 | Origin 校验 + 双提交 Token |
+| OIDC 不校验 nonce/state | 登录 CSRF / Token 重放 | 一次性 state + nonce |
+| bootstrap 不校验 email_verified | 冒用未验证邮箱提权 | 强制 `email_verified=true` |
+| 日志打印完整请求头 | 泄露 Authorization/Cookie | 脱敏函数 |
 | 5xx 错误透传上游消息 | 泄露上游内部信息 | 网关自己的消息 |
 | Redis 故障时拒绝所有请求 | 服务不可用 | 降级到本地限流 |
-| 动态拼接 `GROUP BY` | SQL 注入 | 白名单 |
+| 动态拼接 `GROUP BY` | SQL 注入 | 白名单映射 |
+| 前端隐藏按钮当权限 | 直接调 API 越权 | handler 层强制校验 |
+| `audit_logs` 记录明文 Key | 审计库成为泄露源 | 写入前脱敏 |
 | 请求体无大小限制 | 内存耗尽 | `MaxBytesReader` |
 
 ---
@@ -438,4 +472,5 @@ govulncheck ./...
 
 | 日期 | 变更 |
 |---|---|
-| 2026-11-05 | 初稿 |
+| 2026-11-05 | 初稿（工程版：静态 ADMIN_TOKEN、无 OIDC） |
+| 2026-11-05 | 收敛：OIDC/PKCE/state/nonce、Redis 会话、CSRF、角色权限、审计脱敏、开放重定向防护 |
