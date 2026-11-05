@@ -40,6 +40,7 @@
 - 配置热更新用快照原子替换，不逐条更新
 - 只支持 PostgreSQL；不用 ORM、不用 Web 框架；`net/http` + `database/sql` + 手写 SQL
 - 流式必须区分四种结局：`done` / `error` / `incomplete` / `client_gone`
+- 已实现部分：`channel` 缓存与调度、`cryptox` 加密原语、`config` 快照、限流（Redis + 本地降级）、OIDC 验签（`coreos/go-oidc`）、Prometheus 指标
 
 ## 文档
 
@@ -70,7 +71,60 @@
 
 ## 当前状态
 
-仓库目前只有文档，**尚无代码**。实施从 [docs/14-roadmap.md](docs/14-roadmap.md) 的 M1 开始。
+已完成 **M1（骨架）** 与 **M2（调度）**，M3 起尚未开始。
+
+| 里程碑 | 内容 | 状态 |
+|---|---|---|
+| M1 骨架 | 配置、迁移、OIDC 登录（含 JWKS 验签）、Token 鉴权、限流、`/metrics` | ✅ |
+| M2 调度 | 渠道/规则 CRUD、abilities 同步、渠道缓存、加权调度、模型映射、审计 | ✅ |
+| M3 互转 | canon 中间表示、三协议双向转换、流式互转 | ⬜ |
+| M4 规则引擎 | 六类规则的判定与状态上报 | ⬜ |
+| M5 统计 | 用量落库、预聚合、查询 API | ⬜ |
+| M6 前端 | Vue3 管理面板 | ⬜ |
+| M7 上线 | 通知、部署、监控 | ⬜ |
+
+### 已实现的端点
+
+```
+GET  /health                    健康检查（PG 503 / Redis 降级 200）
+GET  /metrics                   Prometheus 指标
+GET  /v1/models                 OpenAI 兼容的模型列表（Bearer token）
+
+GET  /api/auth/login            OIDC 授权码登录入口
+GET  /api/auth/callback         回调（PKCE + state/nonce + JWKS 验签）
+POST /api/auth/logout           退出
+GET  /api/auth/me               当前用户
+
+GET  /api/channels              渠道列表（按可见性裁剪字段）
+POST /api/channels              创建渠道
+GET  /api/channels/{id}         渠道详情
+PUT  /api/channels/{id}         更新渠道
+DELETE /api/channels/{id}       软删除渠道
+GET  /api/models                对外模型列表
+
+GET  /api/channels/{id}/rules   渠道规则列表
+POST /api/channels/{id}/rules   新增规则
+PUT  /api/rules/{id}            更新规则
+DELETE /api/rules/{id}          删除规则
+```
+
+`/v1/chat/completions`、`/v1/messages`、`/v1/embeddings` 与用量查询端点尚未实现，随 M3、M5 落地。
+
+### 代码结构
+
+```
+cmd/weirgate/          main 入口
+cmd/devseed/           本地开发数据填充（创建用户、token、渠道）
+internal/auth/         OIDC、会话、Token 校验、身份类型
+internal/channel/      渠道模型、缓存、调度算法、持久化类型
+internal/config/       环境变量 + settings 快照
+internal/cryptox/      AES-256-GCM、SHA-256 token
+internal/httpapi/      路由、中间件、handler、OIDC
+internal/metrics/      Prometheus 收集器
+internal/store/        postgres / redis 原语
+protocol/              独立 module：DTO（M3 起加入 canon 与转换）
+migrations/            内嵌的 SQL 迁移
+```
 
 ## 本地环境要求
 
@@ -84,15 +138,23 @@
 
 > 注意：本机若 Go 版本低于 1.26.10 或缺少 PostgreSQL，请先升级/安装后再跑验收命令。`go.mod` 的 `go` 指令是 1.26.10，Go 会自动切换工具链。
 
-## 快速开始（M1 完成后可用）
+## 快速开始
 
 ```bash
-make build          # 编译
-make test           # 单元测试
-make test-integration   # 需要真实 PostgreSQL/Redis
-make run            # 启动网关
+cp .env.local.example .env.local   # 填写数据库、Redis、OIDC 配置
+set -a && . ./.env.local && set +a
+
+make build              # 编译
+make test               # 单元测试
+make test-integration   # 集成测试，需要真实 PostgreSQL/Redis
+make run                # 启动网关
+
 curl http://localhost:8080/health
 ```
+
+首次启动会自动执行迁移。完整的本地环境准备见 [docs/dev-setup.md](docs/dev-setup.md)。
+
+> 本地 `-race` 需要 CGO 与 C 编译器（Windows 上装 MinGW-w64）。没有时跑 `make test`，CI 在 Linux 上始终跑 `-race`。
 
 ## 文档维护约定
 

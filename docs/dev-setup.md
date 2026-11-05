@@ -49,5 +49,7 @@ make test-integration
 
 ## 已知限制
 
-- `go test -race` 在 Windows 上需要 CGO 和 C 编译器（如 MinGW-w64）。没有时先跑不带 `-race` 的测试，CI（Linux）会跑 `-race`。
+- `go test -race` 在 Windows 上需要 CGO 和 C 编译器。装 MinGW-w64 后设置 `CGO_ENABLED=1` 即可本地跑；没有时跑 `make test`，CI（Linux）始终跑 `-race`。
 - 数据库相关验证必须用真实 PostgreSQL，不能用 SQLite 模拟（分区表、advisory lock 等特性不支持）。
+- Windows 上的 Redis 移植版只到 3.x。M1/M2 用到的命令（`SET`/`GET`/`DEL`/`GETDEL`/`INCR`）在 3.x 上可用，但不满足文档要求的 7+；正式环境请用 Docker 或 WSL 中的 7.x。
+- 若无法安装 PostgreSQL，可用 Go 的嵌入式方案临时起一个实例做验证（例如 `fergusstrange/embedded-postgres`，会下载 PostgreSQL 18 二进制到本地缓存）。这只用于本地验证，部署仍按 [11-deployment.md](11-deployment.md)。
