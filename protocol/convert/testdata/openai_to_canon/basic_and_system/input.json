@@ -1,0 +1,12 @@
+{
+  "model": "gpt-4o",
+  "messages": [
+    {"role": "system", "content": "You are concise."},
+    {"role": "system", "content": "Reply in English."},
+    {"role": "user", "content": "Hello"},
+    {"role": "assistant", "content": "Hi!"}
+  ],
+  "temperature": 0.5,
+  "max_completion_tokens": 512,
+  "stop": "\n\n"
+}

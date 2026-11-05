@@ -49,12 +49,23 @@ RETURNING id`, userID, hash).Scan(&tokenID)
 		panic(err)
 	}
 
+	encKey := []byte{0}
+	if hexKey := os.Getenv("WEIRGATE_ENCRYPTION_KEY"); hexKey != "" {
+		if rawKey, kErr := cryptox.ParseHexKey(hexKey); kErr == nil {
+			if c, cErr := cryptox.NewCipher(rawKey); cErr == nil {
+				if sealed, sErr := c.Encrypt("sk-dev-placeholder"); sErr == nil {
+					encKey = sealed
+				}
+			}
+		}
+	}
+
 	var channelID int64
 	err = db.QueryRowContext(ctx, `
 INSERT INTO channels (owner_id, name, type, base_url, api_key_enc, models)
-VALUES ($1, 'dev-openai', 'openai', 'https://api.openai.com/v1', '\x00', ARRAY['gpt-4o','gpt-4o-mini'])
-ON CONFLICT (name) DO UPDATE SET updated_at = now()
-RETURNING id`, userID).Scan(&channelID)
+VALUES ($1, 'dev-openai', 'openai', 'https://api.openai.com/v1', $2, ARRAY['gpt-4o','gpt-4o-mini'])
+ON CONFLICT (name) DO UPDATE SET api_key_enc = EXCLUDED.api_key_enc, updated_at = now()
+RETURNING id`, userID, encKey).Scan(&channelID)
 	if err != nil {
 		panic(err)
 	}

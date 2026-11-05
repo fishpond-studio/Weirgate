@@ -117,6 +117,12 @@ func TestValidate_RejectsNonPositive(t *testing.T) {
 		{"ip", func(s *Settings) { s.RateLimit.IPPerMinute = 0 }},
 		{"login", func(s *Settings) { s.Auth.LoginIPPerMinute = 0 }},
 		{"session ttl", func(s *Settings) { s.Auth.SessionTTL = Duration(0) }},
+		{"max retries high", func(s *Settings) { s.Relay.MaxRetries = 6 }},
+		{"default max tokens", func(s *Settings) { s.Relay.DefaultMaxOutputTokens = 0 }},
+		{"connect timeout", func(s *Settings) { s.Relay.UpstreamConnectTimeout = Duration(100 * time.Millisecond) }},
+		{"first byte timeout", func(s *Settings) { s.Relay.UpstreamFirstByteTimeout = Duration(0) }},
+		{"stream idle timeout", func(s *Settings) { s.Relay.StreamIdleTimeout = Duration(5 * time.Second) }},
+		{"max body bytes", func(s *Settings) { s.Relay.MaxRequestBodyBytes = 100 }},
 	}
 
 	for _, tt := range tests {

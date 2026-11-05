@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/fishpond-studio/Weirgate/internal/auth"
 	"github.com/fishpond-studio/Weirgate/internal/channel"
+	"github.com/fishpond-studio/Weirgate/internal/relay"
 )
 
 // ChannelRepository is the persistence surface the handler needs.
@@ -26,15 +28,27 @@ type ChannelRepository interface {
 
 // ChannelHandler serves the channel endpoints.
 type ChannelHandler struct {
-	Channels ChannelRepository
-	Cipher   Cipher
-	Cache    CacheNotifier
-	Models   ModelLister
+	Channels  ChannelRepository
+	Cipher    Cipher
+	Decrypter Decrypter
+	Tester    ChannelTester
+	Cache     CacheNotifier
+	Models    ModelLister
 }
 
 // Cipher encrypts channel API keys.
 type Cipher interface {
 	Encrypt(plaintext string) ([]byte, error)
+}
+
+// Decrypter decrypts stored channel API keys when running connectivity tests.
+type Decrypter interface {
+	Decrypt(data []byte) (string, error)
+}
+
+// ChannelTester probes an upstream channel with a test prompt.
+type ChannelTester interface {
+	TestChannel(ctx context.Context, ch *channel.Channel, publicModel, prompt string) relay.ChannelTestResult
 }
 
 // CacheNotifier asks the channel cache to rebuild.
@@ -49,6 +63,7 @@ func (h *ChannelHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/channels/{id}", h.get)
 	mux.HandleFunc("PUT /api/channels/{id}", h.update)
 	mux.HandleFunc("DELETE /api/channels/{id}", h.remove)
+	mux.HandleFunc("POST /api/channels/{id}/test", h.testConnectivity)
 	mux.HandleFunc("GET /api/models", h.models)
 }
 
@@ -371,6 +386,59 @@ func (h *ChannelHandler) remove(w http.ResponseWriter, r *http.Request) {
 
 	h.Cache.NotifyChange()
 	writeAdminOK(w, newChannelView(rec, viewer))
+}
+
+type testChannelRequest struct {
+	Model  string `json:"model"`
+	Prompt string `json:"prompt"`
+}
+
+func (h *ChannelHandler) testConnectivity(w http.ResponseWriter, r *http.Request) {
+	viewer, ok := UserFrom(r.Context())
+	if !ok {
+		writeAdminError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	id, ok := pathID(r)
+	if !ok {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "invalid channel id")
+		return
+	}
+
+	rec, err := h.Channels.GetChannel(r.Context(), id)
+	if errors.Is(err, channel.ErrNotFound) {
+		writeAdminError(w, http.StatusNotFound, "not_found", "channel not found")
+		return
+	}
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to load channel")
+		return
+	}
+	if !canEditChannel(viewer, rec.OwnerID) {
+		writeAdminError(w, http.StatusForbidden, "forbidden", "only the channel owner or an admin can test this channel")
+		return
+	}
+	if h.Tester == nil || h.Decrypter == nil {
+		writeAdminError(w, http.StatusServiceUnavailable, "unavailable", "channel tester is not configured")
+		return
+	}
+
+	var req testChannelRequest
+	if err := decodeJSON(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "malformed JSON body")
+		return
+	}
+
+	apiKey, err := h.Decrypter.Decrypt(rec.KeyEncrypted)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to decrypt channel API key")
+		return
+	}
+	ch := rec.AsChannel()
+	ch.APIKey = apiKey
+
+	res := h.Tester.TestChannel(r.Context(), ch, req.Model, req.Prompt)
+	writeAdminOK(w, res)
 }
 
 func (h *ChannelHandler) models(w http.ResponseWriter, r *http.Request) {

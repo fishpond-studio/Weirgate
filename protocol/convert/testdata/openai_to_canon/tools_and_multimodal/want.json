@@ -1,0 +1,46 @@
+{
+  "model": "gpt-4o",
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {"type": "text", "text": "Check weather and image"},
+        {"type": "image", "image": {"media_type": "image/png", "data": "aGVsbG8="}},
+        {"type": "image", "image": {"url": "https://example.com/map.png"}}
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "tool_use": {
+            "id": "call_1",
+            "name": "get_weather",
+            "input": {"city": "Tokyo"}
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_result": {
+            "tool_use_id": "call_1",
+            "content": [{"type": "text", "text": "22C"}]
+          }
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "get_weather",
+      "description": "Fetch weather",
+      "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+    }
+  ],
+  "tool_choice": {"mode": "specific", "name": "get_weather"}
+}

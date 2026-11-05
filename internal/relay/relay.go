@@ -1,0 +1,682 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/fishpond-studio/Weirgate/internal/channel"
+	"github.com/fishpond-studio/Weirgate/internal/config"
+	"github.com/fishpond-studio/Weirgate/internal/relay/adaptor"
+	"github.com/fishpond-studio/Weirgate/protocol/canon"
+	"github.com/fishpond-studio/Weirgate/protocol/convert"
+	"github.com/fishpond-studio/Weirgate/protocol/dto"
+)
+
+var prngSeedCounter atomic.Uint64
+
+// CallerMeta carries identity and request metadata supplied by the HTTP layer
+// so relay does not import auth or httpapi.
+type CallerMeta struct {
+	RequestID string
+	UserID    int64
+	TokenID   int64
+	ClientIP  string
+}
+
+// Config wires dependencies into Relay.
+type Config struct {
+	Cache      func() *channel.Cache
+	Settings   func() *config.Settings
+	Adaptors   *adaptor.Registry
+	Rules      RuleEngine
+	Recorder   UsageRecorder
+	HTTPClient *http.Client
+	Logger     *slog.Logger
+}
+
+// Relay orchestrates AI protocol requests across candidate channels.
+type Relay struct {
+	cache      func() *channel.Cache
+	settings   func() *config.Settings
+	adaptors   *adaptor.Registry
+	rules      RuleEngine
+	recorder   UsageRecorder
+	httpClient *http.Client
+	logger     *slog.Logger
+}
+
+type runtimeOptions struct {
+	maxRetries             int
+	defaultMaxOutputTokens int
+	connectTimeout         time.Duration
+	firstByteTimeout       time.Duration
+	streamIdleTimeout      time.Duration
+	maxRequestBodyBytes    int64
+}
+
+// New constructs a Relay with sensible defaults for optional dependencies.
+func New(cfg Config) *Relay {
+	adaptors := cfg.Adaptors
+	if adaptors == nil {
+		adaptors = adaptor.NewRegistry()
+	}
+	rules := cfg.Rules
+	if rules == nil {
+		rules = NoopRuleEngine{}
+	}
+	recorder := cfg.Recorder
+	if recorder == nil {
+		recorder = NoopUsageRecorder{}
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	settingsFn := cfg.Settings
+	if settingsFn == nil {
+		def := config.DefaultSettings()
+		settingsFn = func() *config.Settings { return &def }
+	}
+
+	r := &Relay{
+		cache:    cfg.Cache,
+		settings: settingsFn,
+		adaptors: adaptors,
+		rules:    rules,
+		recorder: recorder,
+		logger:   logger,
+	}
+
+	if cfg.HTTPClient != nil {
+		r.httpClient = cfg.HTTPClient
+	} else {
+		r.httpClient = &http.Client{
+			Transport: &http.Transport{
+				Proxy: http.ProxyFromEnvironment,
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					d := net.Dialer{
+						Timeout:   r.options().connectTimeout,
+						KeepAlive: 30 * time.Second,
+					}
+					return d.DialContext(ctx, network, addr)
+				},
+				ForceAttemptHTTP2:   true,
+				MaxIdleConns:        256,
+				MaxIdleConnsPerHost: 64,
+				IdleConnTimeout:     90 * time.Second,
+				TLSHandshakeTimeout: 10 * time.Second,
+			},
+		}
+	}
+	return r
+}
+
+func (r *Relay) options() runtimeOptions {
+	s := r.settings()
+	if s == nil {
+		def := config.DefaultSettings()
+		s = &def
+	}
+	return runtimeOptions{
+		maxRetries:             s.Relay.MaxRetries,
+		defaultMaxOutputTokens: s.Relay.DefaultMaxOutputTokens,
+		connectTimeout:         s.Relay.UpstreamConnectTimeout.Std(),
+		firstByteTimeout:       s.Relay.UpstreamFirstByteTimeout.Std(),
+		streamIdleTimeout:      s.Relay.StreamIdleTimeout.Std(),
+		maxRequestBodyBytes:    s.Relay.MaxRequestBodyBytes,
+	}
+}
+
+// ResolveModel resolves a client-requested model identifier against cache:
+//  1. Exact match in cache.Candidates(requestedModel)
+//  2. Normalized fallback match via dto.NormalizeModelName
+func ResolveModel(cache *channel.Cache, requestedModel string) (string, bool) {
+	if cache == nil {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(requestedModel)
+	if trimmed == "" {
+		return "", false
+	}
+	if len(cache.Candidates(trimmed)) > 0 {
+		return trimmed, true
+	}
+
+	norm := dto.NormalizeModelName(trimmed)
+	if norm == "" {
+		return "", false
+	}
+	models := cache.Models()
+	sort.Strings(models)
+	for _, m := range models {
+		if len(cache.Candidates(m)) > 0 && dto.NormalizeModelName(m) == norm {
+			return m, true
+		}
+	}
+	return "", false
+}
+
+// ServeOpenAIChat handles POST /v1/chat/completions.
+func (r *Relay) ServeOpenAIChat(w http.ResponseWriter, req *http.Request, meta CallerMeta) {
+	opts := r.options()
+	raw, gwErr := readRequestBody(w, req, opts.maxRequestBodyBytes)
+	if gwErr != nil {
+		WriteProtocolError(w, EntryOpenAI, gwErr)
+		return
+	}
+
+	parsed, err := convert.ParseOpenAIChatRequest(raw)
+	if err != nil {
+		WriteProtocolError(w, EntryOpenAI, &GatewayError{
+			Code:    "invalid_request",
+			Status:  http.StatusBadRequest,
+			Message: err.Error(),
+			Cause:   err,
+		})
+		return
+	}
+	canonReq, err := convert.OpenAIChatRequestToCanon(parsed)
+	if err != nil {
+		WriteProtocolError(w, EntryOpenAI, &GatewayError{
+			Code:    "invalid_request",
+			Status:  http.StatusBadRequest,
+			Message: err.Error(),
+			Cause:   err,
+		})
+		return
+	}
+
+	reqCtx := &RequestContext{
+		RequestID:      meta.RequestID,
+		EntryProtocol:  EntryOpenAI,
+		Capability:     CapabilityChat,
+		RawBody:        raw,
+		Parsed:         parsed,
+		CanonChat:      canonReq,
+		RequestedModel: canonReq.Model,
+		IsStream:       canonReq.Stream,
+		UserID:         meta.UserID,
+		TokenID:        meta.TokenID,
+		ClientIP:       meta.ClientIP,
+		StartedAt:      time.Now(),
+	}
+	r.dispatch(req.Context(), w, reqCtx, opts)
+}
+
+// ServeClaudeMessages handles POST /v1/messages.
+func (r *Relay) ServeClaudeMessages(w http.ResponseWriter, req *http.Request, meta CallerMeta) {
+	opts := r.options()
+	raw, gwErr := readRequestBody(w, req, opts.maxRequestBodyBytes)
+	if gwErr != nil {
+		WriteProtocolError(w, EntryAnthropic, gwErr)
+		return
+	}
+
+	parsed, err := convert.ParseClaudeRequest(raw)
+	if err != nil {
+		WriteProtocolError(w, EntryAnthropic, &GatewayError{
+			Code:    "invalid_request",
+			Status:  http.StatusBadRequest,
+			Message: err.Error(),
+			Cause:   err,
+		})
+		return
+	}
+	canonReq, err := convert.ClaudeRequestToCanon(parsed)
+	if err != nil {
+		WriteProtocolError(w, EntryAnthropic, &GatewayError{
+			Code:    "invalid_request",
+			Status:  http.StatusBadRequest,
+			Message: err.Error(),
+			Cause:   err,
+		})
+		return
+	}
+
+	reqCtx := &RequestContext{
+		RequestID:      meta.RequestID,
+		EntryProtocol:  EntryAnthropic,
+		Capability:     CapabilityChat,
+		RawBody:        raw,
+		Parsed:         parsed,
+		CanonChat:      canonReq,
+		RequestedModel: canonReq.Model,
+		IsStream:       canonReq.Stream,
+		UserID:         meta.UserID,
+		TokenID:        meta.TokenID,
+		ClientIP:       meta.ClientIP,
+		StartedAt:      time.Now(),
+	}
+	r.dispatch(req.Context(), w, reqCtx, opts)
+}
+
+// ServeOpenAIEmbeddings handles POST /v1/embeddings.
+func (r *Relay) ServeOpenAIEmbeddings(w http.ResponseWriter, req *http.Request, meta CallerMeta) {
+	opts := r.options()
+	raw, gwErr := readRequestBody(w, req, opts.maxRequestBodyBytes)
+	if gwErr != nil {
+		WriteProtocolError(w, EntryOpenAI, gwErr)
+		return
+	}
+
+	parsed, err := convert.ParseOpenAIEmbeddingRequest(raw)
+	if err != nil {
+		WriteProtocolError(w, EntryOpenAI, &GatewayError{
+			Code:    "invalid_request",
+			Status:  http.StatusBadRequest,
+			Message: err.Error(),
+			Cause:   err,
+		})
+		return
+	}
+	canonEmb, err := convert.OpenAIEmbeddingRequestToCanon(parsed)
+	if err != nil {
+		WriteProtocolError(w, EntryOpenAI, &GatewayError{
+			Code:    "invalid_request",
+			Status:  http.StatusBadRequest,
+			Message: err.Error(),
+			Cause:   err,
+		})
+		return
+	}
+
+	reqCtx := &RequestContext{
+		RequestID:      meta.RequestID,
+		EntryProtocol:  EntryOpenAI,
+		Capability:     CapabilityEmbeddings,
+		RawBody:        raw,
+		Parsed:         parsed,
+		CanonEmbed:     canonEmb,
+		RequestedModel: canonEmb.Model,
+		IsStream:       false,
+		UserID:         meta.UserID,
+		TokenID:        meta.TokenID,
+		ClientIP:       meta.ClientIP,
+		StartedAt:      time.Now(),
+	}
+	r.dispatch(req.Context(), w, reqCtx, opts)
+}
+
+func readRequestBody(w http.ResponseWriter, req *http.Request, maxBytes int64) ([]byte, *GatewayError) {
+	if maxBytes <= 0 {
+		maxBytes = 10 << 20
+	}
+	limited := http.MaxBytesReader(w, req.Body, maxBytes)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return nil, &GatewayError{
+				Code:    "invalid_request",
+				Status:  http.StatusRequestEntityTooLarge,
+				Message: fmt.Sprintf("request body exceeds %d bytes limit", maxBytes),
+				Cause:   err,
+			}
+		}
+		return nil, &GatewayError{
+			Code:    "invalid_request",
+			Status:  http.StatusBadRequest,
+			Message: "failed to read request body",
+			Cause:   err,
+		}
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, &GatewayError{
+			Code:    "invalid_request",
+			Status:  http.StatusBadRequest,
+			Message: "request body must not be empty",
+		}
+	}
+	return raw, nil
+}
+
+func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCtx *RequestContext, opts runtimeOptions) {
+	var cache *channel.Cache
+	if r.cache != nil {
+		cache = r.cache()
+	}
+	resolvedModel, ok := ResolveModel(cache, reqCtx.RequestedModel)
+	if !ok {
+		WriteProtocolError(w, reqCtx.EntryProtocol, &GatewayError{
+			Code:    "model_not_found",
+			Status:  http.StatusNotFound,
+			Message: fmt.Sprintf("model %q is not available", reqCtx.RequestedModel),
+		})
+		return
+	}
+	reqCtx.Model = resolvedModel
+
+	numTiers := channel.Tiers(cache, resolvedModel)
+	if numTiers == 0 {
+		WriteProtocolError(w, reqCtx.EntryProtocol, &GatewayError{
+			Code:    "model_not_found",
+			Status:  http.StatusNotFound,
+			Message: fmt.Sprintf("model %q is not available", reqCtx.RequestedModel),
+		})
+		return
+	}
+
+	ruleMeta := buildRuleMeta(reqCtx, opts.defaultMaxOutputTokens)
+	seed := time.Now().UnixNano() ^ int64(prngSeedCounter.Add(1))
+	rng := rand.New(rand.NewSource(seed))
+
+	var (
+		upstreamAttempts int
+		retryCount       int
+		lastAttempt      *AttemptState
+		lastResult       attemptResult
+		lastRejectErr    *GatewayError
+		sawCapable       bool
+	)
+
+	for tier := 0; tier < numTiers; tier++ {
+		ch, leases, capableInTier, hardErr, rejectErr := r.pickFromTier(clientCtx, cache, resolvedModel, tier, reqCtx.Capability, ruleMeta, rng)
+		if capableInTier {
+			sawCapable = true
+		}
+		if rejectErr != nil {
+			lastRejectErr = rejectErr
+		}
+		if hardErr != nil {
+			WriteProtocolError(w, reqCtx.EntryProtocol, hardErr)
+			return
+		}
+		if ch == nil {
+			// Entire tier was skipped by capability or rules: degrade to next tier
+			// WITHOUT burning an upstream attempt or retry budget.
+			continue
+		}
+
+		attempt := &AttemptState{
+			Index:         upstreamAttempts,
+			Channel:       ch,
+			Priority:      ch.Priority,
+			UpstreamModel: ch.UpstreamModel(resolvedModel),
+			StartedAt:     time.Now(),
+			RuleLeases:    leases,
+		}
+		upstreamAttempts++
+
+		var res attemptResult
+		if reqCtx.Capability == CapabilityEmbeddings {
+			res = r.executeEmbeddingAttempt(clientCtx, w, reqCtx, attempt, opts)
+		} else {
+			res = r.executeChatAttempt(clientCtx, w, reqCtx, attempt, opts)
+		}
+		attempt.Err = res.err
+		attempt.ReleaseLeases()
+
+		if !reqCtx.IsTest {
+			var cause error
+			if res.err != nil {
+				cause = res.err.Cause
+			}
+			r.rules.Report(ch.ID, AttemptOutcome{
+				StatusCode: res.statusCode,
+				EndReason:  res.endReason,
+				Latency:    time.Since(attempt.StartedAt),
+				Err:        cause,
+			})
+		}
+
+		lastAttempt = attempt
+		lastResult = res
+
+		if res.err == nil || res.wroteResponse || !shouldRetry(res.err, res.wroteResponse) {
+			break
+		}
+
+		if retryCount >= opts.maxRetries || tier == numTiers-1 {
+			break
+		}
+		retryCount++
+	}
+
+	// No channel could even be attempted.
+	if lastAttempt == nil {
+		if !sawCapable {
+			WriteProtocolError(w, reqCtx.EntryProtocol, &GatewayError{
+				Code:    "model_not_found",
+				Status:  http.StatusNotFound,
+				Message: fmt.Sprintf("no channel supports %s for model %q", reqCtx.Capability, reqCtx.RequestedModel),
+			})
+			return
+		}
+		if lastRejectErr != nil {
+			WriteProtocolError(w, reqCtx.EntryProtocol, lastRejectErr)
+			return
+		}
+		WriteProtocolError(w, reqCtx.EntryProtocol, &GatewayError{
+			Code:    "channel_unavailable",
+			Status:  http.StatusServiceUnavailable,
+			Message: Safe5xxMessage,
+		})
+		return
+	}
+
+	// Write final error response if nothing has been written to w yet.
+	finalStatus := lastResult.statusCode
+	var finalErrCode string
+	var finalUpstreamErr string
+
+	if !lastResult.wroteResponse && lastAttempt.Err != nil {
+		gwErr := lastAttempt.Err
+		// When all candidate tiers failed with retryable upstream errors, report
+		// channel_unavailable / upstream_error with headers identifying the last attempt.
+		w.Header().Set("X-Weirgate-Channel", strconv.FormatInt(lastAttempt.Channel.ID, 10))
+		w.Header().Set("X-Weirgate-Attempts", strconv.Itoa(upstreamAttempts))
+		if gwErr.Code != "client_gone" {
+			WriteProtocolError(w, reqCtx.EntryProtocol, gwErr)
+		}
+		finalStatus = gwErr.Status
+		finalErrCode = gwErr.Code
+		finalUpstreamErr = gwErr.UpstreamSummary
+	} else if lastAttempt.Err != nil {
+		finalErrCode = lastAttempt.Err.Code
+		finalUpstreamErr = lastAttempt.Err.UpstreamSummary
+	}
+
+	if !reqCtx.IsTest {
+		r.recordUsage(reqCtx, lastAttempt, lastResult, retryCount, finalStatus, finalErrCode, finalUpstreamErr)
+	}
+}
+
+func (r *Relay) pickFromTier(
+	ctx context.Context,
+	cache *channel.Cache,
+	model string,
+	tier int,
+	cap Capability,
+	meta RuleRequestMeta,
+	rng *rand.Rand,
+) (picked *channel.Channel, leases []RuleLease, sawCapable bool, hardErr *GatewayError, rejectErr *GatewayError) {
+	skipped := make(map[int64]bool)
+	sel := channel.NewSelector(rng)
+	sel.Skip = func(ch *channel.Channel) bool {
+		if skipped[ch.ID] {
+			return true
+		}
+		if cap == CapabilityEmbeddings {
+			if _, ok := r.adaptors.Embedding(string(ch.Type)); !ok {
+				return true
+			}
+		} else {
+			if _, ok := r.adaptors.Chat(string(ch.Type)); !ok {
+				return true
+			}
+		}
+		sawCapable = true
+		return false
+	}
+
+	for {
+		ch, err := sel.Select(cache, model, tier)
+		if err != nil {
+			return nil, nil, sawCapable, nil, rejectErr
+		}
+		decision := r.rules.Check(ctx, ch, meta)
+		if decision.Allowed {
+			return ch, decision.Leases, sawCapable, nil, rejectErr
+		}
+		// Ensure any acquired leases on a rejected check are not leaked.
+		for _, l := range decision.Leases {
+			if l != nil {
+				l.Release()
+			}
+		}
+		if decision.HardReject && decision.Error != nil {
+			return nil, nil, sawCapable, decision.Error, rejectErr
+		}
+		if decision.Error != nil && decision.Error.Code == "rule_rejected" {
+			rejectErr = decision.Error
+		}
+		skipped[ch.ID] = true
+	}
+}
+
+func buildRuleMeta(reqCtx *RequestContext, defaultMaxTokens int) RuleRequestMeta {
+	maxOut := defaultMaxTokens
+	if reqCtx.CanonChat != nil && reqCtx.CanonChat.MaxTokens != nil {
+		maxOut = *reqCtx.CanonChat.MaxTokens
+	}
+	return RuleRequestMeta{
+		Model:           reqCtx.Model,
+		IsStream:        reqCtx.IsStream,
+		RawBodyBytes:    len(reqCtx.RawBody),
+		MaxOutputTokens: maxOut,
+	}
+}
+
+func (r *Relay) recordUsage(
+	reqCtx *RequestContext,
+	attempt *AttemptState,
+	res attemptResult,
+	retryCount int,
+	statusCode int,
+	errorCode string,
+	upstreamError string,
+) {
+	latencyMs := int(time.Since(reqCtx.StartedAt).Milliseconds())
+	if latencyMs < 0 {
+		latencyMs = 0
+	}
+	endReason := string(res.endReason)
+	if endReason == "" {
+		endReason = string(EndReasonDone)
+	}
+
+	rec := UsageRecord{
+		RequestID:        reqCtx.RequestID,
+		UserID:           reqCtx.UserID,
+		TokenID:          reqCtx.TokenID,
+		ChannelID:        attempt.Channel.ID,
+		EntryProtocol:    string(reqCtx.EntryProtocol),
+		Kind:             string(reqCtx.Capability),
+		Model:            reqCtx.Model,
+		UpstreamModel:    attempt.UpstreamModel,
+		IsStream:         reqCtx.IsStream,
+		PromptTokens:     res.usage.InputTokens,
+		CompletionTokens: res.usage.OutputTokens,
+		StatusCode:       statusCode,
+		ErrorCode:        errorCode,
+		EndReason:        endReason,
+		LatencyMs:        latencyMs,
+		FirstTokenMs:     res.firstTokenMs,
+		RetryCount:       retryCount,
+		UpstreamError:    upstreamError,
+		CreatedAt:        time.Now().UTC(),
+	}
+	r.recorder.Enqueue(rec)
+}
+
+// ChannelTestResult is the payload returned by POST /api/channels/{id}/test.
+type ChannelTestResult struct {
+	OK            bool    `json:"ok"`
+	LatencyMs     int     `json:"latency_ms"`
+	Model         string  `json:"model"`
+	UpstreamModel string  `json:"upstream_model"`
+	Error         *string `json:"error"`
+}
+
+// TestChannel exercises ch with a minimal non-streaming chat request through the
+// full relay conversion + adaptor pipeline without recording usage_logs or
+// reporting to the rule engine.
+func (r *Relay) TestChannel(ctx context.Context, ch *channel.Channel, publicModel, prompt string) ChannelTestResult {
+	start := time.Now()
+	if strings.TrimSpace(publicModel) == "" && len(ch.Models) > 0 {
+		publicModel = ch.Models[0]
+	}
+	if strings.TrimSpace(prompt) == "" {
+		prompt = "Say hello"
+	}
+	upstreamModel := ch.UpstreamModel(publicModel)
+
+	maxTok := 32
+	canonReq := &canon.ChatRequest{
+		Model:     publicModel,
+		MaxTokens: &maxTok,
+		Messages: []canon.Message{{
+			Role:    canon.RoleUser,
+			Content: []canon.ContentBlock{canon.TextBlock(prompt)},
+		}},
+	}
+	reqCtx := &RequestContext{
+		RequestID:      "channel-test",
+		EntryProtocol:  EntryOpenAI,
+		Capability:     CapabilityChat,
+		CanonChat:      canonReq,
+		RequestedModel: publicModel,
+		Model:          publicModel,
+		IsStream:       false,
+		IsTest:         true,
+		StartedAt:      start,
+	}
+	attempt := &AttemptState{
+		Index:         0,
+		Channel:       ch,
+		Priority:      ch.Priority,
+		UpstreamModel: upstreamModel,
+		StartedAt:     start,
+	}
+
+	rec := httptest.NewRecorder()
+	res := r.executeChatAttempt(ctx, rec, reqCtx, attempt, r.options())
+	latencyMs := int(time.Since(start).Milliseconds())
+	if latencyMs < 0 {
+		latencyMs = 0
+	}
+
+	if res.err != nil {
+		msg := Sanitize(res.err.Message)
+		if res.err.UpstreamSummary != "" {
+			msg = res.err.UpstreamSummary
+		}
+		return ChannelTestResult{
+			OK:            false,
+			LatencyMs:     latencyMs,
+			Model:         publicModel,
+			UpstreamModel: upstreamModel,
+			Error:         &msg,
+		}
+	}
+	return ChannelTestResult{
+		OK:            true,
+		LatencyMs:     latencyMs,
+		Model:         publicModel,
+		UpstreamModel: upstreamModel,
+		Error:         nil,
+	}
+}

@@ -1,0 +1,56 @@
+{
+  "model": "claude-sonnet-4-6",
+  "system": [{"type": "text", "text": "System prompt."}],
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {"type": "text", "text": "Hello"},
+        {"type": "image", "image": {"media_type": "image/png", "data": "aGVsbG8="}}
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "tool_use": {"id": "call_1", "name": "get_weather", "input": {"city": "Berlin"}}
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_result": {
+            "tool_use_id": "call_1",
+            "content": [{"type": "text", "text": "15C"}]
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_result": {
+            "tool_use_id": "call_2",
+            "content": [{"type": "text", "text": "Windy"}],
+            "is_error": true
+          }
+        }
+      ]
+    }
+  ],
+  "stop": ["END"],
+  "tools": [
+    {
+      "name": "get_weather",
+      "description": "Weather",
+      "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+    }
+  ],
+  "tool_choice": {"mode": "specific", "name": "get_weather"}
+}

@@ -1,0 +1,20 @@
+{
+  "model": "gpt-4o",
+  "system": [
+    {"type": "text", "text": "You are concise."},
+    {"type": "text", "text": "Reply in English."}
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": [{"type": "text", "text": "Hello"}]
+    },
+    {
+      "role": "assistant",
+      "content": [{"type": "text", "text": "Hi!"}]
+    }
+  ],
+  "temperature": 0.5,
+  "max_tokens": 512,
+  "stop": ["\n\n"]
+}

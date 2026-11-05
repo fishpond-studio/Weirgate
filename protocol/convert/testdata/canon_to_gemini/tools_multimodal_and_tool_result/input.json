@@ -1,0 +1,47 @@
+{
+  "model": "gemini-2.5-pro",
+  "system": [{"type": "text", "text": "Use tools."}],
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {"type": "text", "text": "Inspect"},
+        {"type": "image", "image": {"media_type": "image/png", "data": "aGVsbG8="}},
+        {"type": "image", "image": {"media_type": "image/jpeg", "url": "https://example.com/photo.jpg"}}
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "tool_use": {"id": "call_99", "name": "get_weather", "input": {"city": "Rome"}}
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_result": {
+            "tool_use_id": "call_99",
+            "content": [{"type": "text", "text": "22C"}]
+          }
+        }
+      ]
+    }
+  ],
+  "temperature": 0.7,
+  "top_k": 40,
+  "max_tokens": 500,
+  "stop": ["DONE"],
+  "tools": [
+    {
+      "name": "get_weather",
+      "description": "Weather",
+      "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+    }
+  ],
+  "tool_choice": {"mode": "specific", "name": "get_weather"}
+}

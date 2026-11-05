@@ -11,13 +11,13 @@ import (
 
 const sessionCookie = "weirgate_session"
 
-// AuthMiddleware authenticates AI requests with Bearer tokens.
+// AuthMiddleware authenticates AI requests with Bearer tokens (and x-api-key on /v1/messages).
 func AuthMiddleware(authenticator *auth.Authenticator) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			plain, ok := bearerToken(r)
+			plain, ok := apiToken(r)
 			if !ok {
-				writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "unauthorized",
+				writeV1Error(w, r, http.StatusUnauthorized, "authentication_error", "authentication_error", "unauthorized",
 					"missing or malformed Authorization header")
 				return
 			}
@@ -26,11 +26,11 @@ func AuthMiddleware(authenticator *auth.Authenticator) func(http.Handler) http.H
 			switch {
 			case err == nil:
 			case errors.Is(err, auth.ErrInvalidToken), errors.Is(err, auth.ErrTokenExpired), errors.Is(err, auth.ErrUserDisabled):
-				writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "unauthorized",
+				writeV1Error(w, r, http.StatusUnauthorized, "authentication_error", "authentication_error", "unauthorized",
 					"invalid or expired token")
 				return
 			default:
-				writeOpenAIError(w, http.StatusInternalServerError, "server_error", "internal_error",
+				writeV1Error(w, r, http.StatusInternalServerError, "server_error", "api_error", "internal_error",
 					"authentication unavailable")
 				return
 			}
@@ -117,6 +117,18 @@ func UserFrom(ctx context.Context) (*auth.User, bool) {
 func SessionFrom(ctx context.Context) (*auth.Session, bool) {
 	s, ok := ctx.Value(ctxKeySession).(*auth.Session)
 	return s, ok
+}
+
+func apiToken(r *http.Request) (string, bool) {
+	if tok, ok := bearerToken(r); ok {
+		return tok, true
+	}
+	if r.URL.Path == "/v1/messages" {
+		if key := strings.TrimSpace(r.Header.Get("x-api-key")); key != "" {
+			return key, true
+		}
+	}
+	return "", false
 }
 
 func bearerToken(r *http.Request) (string, bool) {

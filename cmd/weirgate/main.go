@@ -20,6 +20,7 @@ import (
 	"github.com/fishpond-studio/Weirgate/internal/cryptox"
 	"github.com/fishpond-studio/Weirgate/internal/httpapi"
 	"github.com/fishpond-studio/Weirgate/internal/metrics"
+	"github.com/fishpond-studio/Weirgate/internal/relay"
 	"github.com/fishpond-studio/Weirgate/internal/store/postgres"
 	"github.com/fishpond-studio/Weirgate/internal/store/redisstore"
 	"github.com/fishpond-studio/Weirgate/internal/webdist"
@@ -115,24 +116,38 @@ func run() error {
 	}
 
 	channelCache := channel.NewManager(store, cipher, logger)
+	_ = channelCache.Rebuild(ctx)
 	cacheCtx, cancelCache := context.WithCancel(ctx)
 	defer cancelCache()
 	go channelCache.Run(cacheCtx, 30*time.Second)
+
+	rly := relay.New(relay.Config{
+		Cache:    channelCache.Get,
+		Settings: settings.Get,
+		Logger:   logger,
+	})
 
 	handler := httpapi.NewRouter(httpapi.RouterConfig{
 		Health: &httpapi.HealthHandler{
 			DB:        store,
 			Redis:     rdb,
+			CacheAge:  channelCache.Age,
 			Version:   version,
 			StartedAt: startedAt,
 		},
 		Auth: authHandler,
-		AI:   &httpapi.AIHandler{Models: store},
+		AI: &httpapi.AIHandler{
+			Models:       store,
+			Relay:        rly,
+			TrustedProxy: env.TrustProxy,
+		},
 		Channel: &httpapi.ChannelHandler{
-			Channels: store,
-			Cipher:   cipher,
-			Cache:    channelCache,
-			Models:   store,
+			Channels:  store,
+			Cipher:    cipher,
+			Decrypter: cipher,
+			Tester:    rly,
+			Cache:     channelCache,
+			Models:    store,
 		},
 		Rule: &httpapi.RuleHandler{
 			Rules:    store,

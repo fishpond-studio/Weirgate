@@ -40,7 +40,7 @@
 - 配置热更新用快照原子替换，不逐条更新
 - 只支持 PostgreSQL；不用 ORM、不用 Web 框架；`net/http` + `database/sql` + 手写 SQL
 - 流式必须区分四种结局：`done` / `error` / `incomplete` / `client_gone`
-- 已实现部分：`channel` 缓存与调度、`cryptox` 加密原语、`config` 快照、限流（Redis + 本地降级）、OIDC 验签（`coreos/go-oidc`）、Prometheus 指标
+- 已实现部分：`protocol`（canon + 六方向转换 + 流渲染）、`relay`（三上游适配器、同协议透传、流式结局分类、优先级降级重试）、`channel` 缓存与调度、`cryptox` 加密原语、`config` 快照、限流（Redis + 本地降级）、OIDC 验签（`coreos/go-oidc`）、Prometheus 指标
 
 ## 文档
 
@@ -71,13 +71,13 @@
 
 ## 当前状态
 
-已完成 **M1（骨架）** 与 **M2（调度）**，M3 起尚未开始。
+已完成 **M1（骨架）**、**M2（调度）** 与 **M3（协议互转与流式转发）**，M4 起尚未开始。
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
 | M1 骨架 | 配置、迁移、OIDC 登录（含 JWKS 验签）、Token 鉴权、限流、`/metrics` | ✅ |
 | M2 调度 | 渠道/规则 CRUD、abilities 同步、渠道缓存、加权调度、模型映射、审计 | ✅ |
-| M3 互转 | canon 中间表示、三协议双向转换、流式互转 | ⬜ |
+| M3 互转 | canon 中间表示、OpenAI/Claude/Gemini 六方向转换、流式互转与结局分类 | ✅ |
 | M4 规则引擎 | 六类规则的判定与状态上报 | ⬜ |
 | M5 统计 | 用量落库、预聚合、查询 API | ⬜ |
 | M6 前端 | Vue3 管理面板 | ⬜ |
@@ -88,6 +88,10 @@
 ```
 GET  /health                    健康检查（PG 503 / Redis 降级 200）
 GET  /metrics                   Prometheus 指标
+
+POST /v1/chat/completions       OpenAI 对话接口（含流式、跨协议互转、同协议透传）
+POST /v1/embeddings             OpenAI 向量接口（支持 OpenAI / Gemini 上游）
+POST /v1/messages               Anthropic Claude 对话接口（兼容 Bearer 与 x-api-key，含流式互转）
 GET  /v1/models                 OpenAI 兼容的模型列表（Bearer token）
 
 GET  /api/auth/login            OIDC 授权码登录入口
@@ -100,6 +104,7 @@ POST /api/channels              创建渠道
 GET  /api/channels/{id}         渠道详情
 PUT  /api/channels/{id}         更新渠道
 DELETE /api/channels/{id}       软删除渠道
+POST /api/channels/{id}/test    渠道连通性探测（不计入用量与规则统计）
 GET  /api/models                对外模型列表
 
 GET  /api/channels/{id}/rules   渠道规则列表
@@ -108,7 +113,7 @@ PUT  /api/rules/{id}            更新规则
 DELETE /api/rules/{id}          删除规则
 ```
 
-`/v1/chat/completions`、`/v1/messages`、`/v1/embeddings` 与用量查询端点尚未实现，随 M3、M5 落地。
+用量查询、系统设置写入与通知管理端点尚未实现，随 M5、M7 落地。
 
 ### 代码结构
 
@@ -121,8 +126,9 @@ internal/config/       环境变量 + settings 快照
 internal/cryptox/      AES-256-GCM、SHA-256 token
 internal/httpapi/      路由、中间件、handler、OIDC
 internal/metrics/      Prometheus 收集器
+internal/relay/        请求编排、三类上游适配器、同协议透传、流式转发与重试降级
 internal/store/        postgres / redis 原语
-protocol/              独立 module：DTO（M3 起加入 canon 与转换）
+protocol/              独立 module：dto / canon / convert（六方向互转与黄金用例）
 migrations/            内嵌的 SQL 迁移
 ```
 
