@@ -1,0 +1,133 @@
+package httpapi
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/fishpond-studio/Weirgate/internal/auth"
+)
+
+const sessionCookie = "weirgate_session"
+
+// AuthMiddleware authenticates AI requests with Bearer tokens.
+func AuthMiddleware(authenticator *auth.Authenticator) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			plain, ok := bearerToken(r)
+			if !ok {
+				writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "unauthorized",
+					"missing or malformed Authorization header")
+				return
+			}
+
+			rec, err := authenticator.Authenticate(r.Context(), plain)
+			switch {
+			case err == nil:
+			case errors.Is(err, auth.ErrInvalidToken), errors.Is(err, auth.ErrTokenExpired), errors.Is(err, auth.ErrUserDisabled):
+				writeOpenAIError(w, http.StatusUnauthorized, "authentication_error", "unauthorized",
+					"invalid or expired token")
+				return
+			default:
+				writeOpenAIError(w, http.StatusInternalServerError, "server_error", "internal_error",
+					"authentication unavailable")
+				return
+			}
+
+			ctx := withTokenContext(r.Context(), rec)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+// SessionMiddleware authenticates management requests with a session cookie.
+func SessionMiddleware(sessions *auth.SessionManager) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cookie, err := r.Cookie(sessionCookie)
+			if err != nil {
+				writeAdminError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+				return
+			}
+
+			sess, err := sessions.Get(r.Context(), cookie.Value)
+			if err != nil {
+				writeAdminError(w, http.StatusUnauthorized, "unauthorized", "session expired or invalid")
+				return
+			}
+
+			u := &auth.User{ID: sess.UserID, Name: sess.Name, Email: sess.Email, Role: sess.Role}
+			ctx := context.WithValue(r.Context(), ctxKeyUser, u)
+			ctx = context.WithValue(ctx, ctxKeySession, sess)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
+// RequireAdmin rejects users without the admin role.
+func RequireAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, ok := UserFrom(r.Context())
+		if !ok || !u.IsAdmin() {
+			writeAdminError(w, http.StatusForbidden, "forbidden", "admin role required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// CSRFMiddleware enforces Origin or double-submit token checks on state changes.
+func CSRFMiddleware(publicOrigin string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodGet, http.MethodHead, http.MethodOptions:
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			if origin := r.Header.Get("Origin"); origin != "" {
+				if !strings.EqualFold(origin, publicOrigin) {
+					writeAdminError(w, http.StatusForbidden, "csrf_rejected", "origin mismatch")
+					return
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			header := r.Header.Get("X-CSRF-Token")
+			cookie, err := r.Cookie("weirgate_csrf")
+			if err != nil || header == "" || header != cookie.Value {
+				writeAdminError(w, http.StatusForbidden, "csrf_rejected", "missing or invalid CSRF token")
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// UserFrom returns the authenticated session user.
+func UserFrom(ctx context.Context) (*auth.User, bool) {
+	u, ok := ctx.Value(ctxKeyUser).(*auth.User)
+	return u, ok
+}
+
+// SessionFrom returns the current browser session.
+func SessionFrom(ctx context.Context) (*auth.Session, bool) {
+	s, ok := ctx.Value(ctxKeySession).(*auth.Session)
+	return s, ok
+}
+
+func bearerToken(r *http.Request) (string, bool) {
+	header := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if len(header) <= len(prefix) || !strings.EqualFold(header[:len(prefix)], prefix) {
+		return "", false
+	}
+	token := strings.TrimSpace(header[len(prefix):])
+	if token == "" {
+		return "", false
+	}
+	return token, true
+}

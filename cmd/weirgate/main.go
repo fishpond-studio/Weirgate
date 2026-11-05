@@ -1,0 +1,200 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/fishpond-studio/Weirgate/internal/auth"
+	"github.com/fishpond-studio/Weirgate/internal/config"
+	"github.com/fishpond-studio/Weirgate/internal/httpapi"
+	"github.com/fishpond-studio/Weirgate/internal/store/postgres"
+	"github.com/fishpond-studio/Weirgate/internal/store/redisstore"
+	"github.com/fishpond-studio/Weirgate/internal/webdist"
+	"github.com/fishpond-studio/Weirgate/migrations"
+)
+
+var version = "dev"
+
+func main() {
+	healthCheck := flag.Bool("health-check", false, "probe /health and exit")
+	flag.Parse()
+
+	if *healthCheck {
+		os.Exit(runHealthCheck())
+	}
+
+	if err := run(); err != nil {
+		slog.Error("startup failed", "err", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	env, err := config.LoadEnv()
+	if err != nil {
+		return err
+	}
+
+	logger := newLogger(env)
+	slog.SetDefault(logger)
+	startedAt := time.Now()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	db, err := postgres.Open(ctx, env.DBDSN)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	if err := postgres.Migrate(ctx, db, migrations.FS()); err != nil {
+		return err
+	}
+
+	rdb, err := redisstore.Open(ctx, env.RedisAddr, env.RedisPass, env.RedisDB)
+	if err != nil {
+		return err
+	}
+	defer rdb.Close()
+
+	store := postgres.NewStore(db)
+	sessions := auth.NewSessionManager(redisstore.NewSessionStore(rdb), env.SessionSecret, env.SessionTTL())
+	authenticator := auth.NewAuthenticator(store)
+
+	oidcClient := &httpapi.OIDCClient{
+		Issuer:        env.OIDCIssuerURL,
+		ClientID:      env.OIDCClientID,
+		ClientSecret:  env.OIDCClientSecret,
+		RedirectURL:   env.OIDCRedirectURL,
+		Scopes:        env.OIDCScopes,
+		SecureCookies: strings.HasPrefix(env.PublicBaseURL, "https://"),
+		States:        redisstore.NewLoginStateStore(rdb),
+	}
+
+	authHandler := &httpapi.AuthHandler{
+		Users:          store,
+		OIDC:           oidcClient,
+		Session:        sessions,
+		BootstrapEmail: env.BootstrapAdminEmail,
+	}
+
+	handler := httpapi.NewRouter(httpapi.RouterConfig{
+		Health: &httpapi.HealthHandler{
+			DB:        store,
+			Redis:     rdb,
+			Version:   version,
+			StartedAt: startedAt,
+		},
+		Auth:              authHandler,
+		AI:                &httpapi.AIHandler{Models: store},
+		SessionMiddleware: httpapi.SessionMiddleware(sessions),
+		TokenMiddleware:   httpapi.AuthMiddleware(authenticator),
+		PublicOrigin:      env.PublicBaseURL,
+		Static:            staticHandler(),
+	})
+
+	handler = httpapi.Chain(handler,
+		httpapi.Recovery(logger),
+		httpapi.RequestID,
+		httpapi.AccessLog(logger),
+	)
+
+	srv := &http.Server{
+		Addr:              env.HTTPAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("gateway listening", "addr", env.HTTPAddr, "version", version)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-sigCh:
+		logger.Info("shutting down")
+	}
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer shutdownCancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("http shutdown", "err", err)
+	}
+
+	cancel()
+	logger.Info("shutdown complete")
+	return nil
+}
+
+// staticHandler serves the embedded frontend build when present.
+func staticHandler() http.Handler {
+	dist := webdist.FS()
+	if _, err := fs.Stat(dist, "index.html"); err != nil {
+		// No frontend built yet; keep API-only mode.
+		return nil
+	}
+	return httpapi.StaticHandler(dist)
+}
+
+func newLogger(env *config.Env) *slog.Logger {
+	level := slog.LevelInfo
+	switch env.LogLevel {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	}
+
+	opts := &slog.HandlerOptions{Level: level}
+	var h slog.Handler
+	if env.LogFormat == "text" {
+		h = slog.NewTextHandler(os.Stdout, opts)
+	} else {
+		h = slog.NewJSONHandler(os.Stdout, opts)
+	}
+	return slog.New(h)
+}
+
+func runHealthCheck() int {
+	addr := os.Getenv("WEIRGATE_HTTP_ADDR")
+	if addr == "" {
+		addr = ":8080"
+	}
+	if strings.HasPrefix(addr, ":") {
+		addr = "127.0.0.1" + addr
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get("http://" + addr + "/health")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "health check failed: %v\n", err)
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "health check status %d\n", resp.StatusCode)
+		return 1
+	}
+	return 0
+}

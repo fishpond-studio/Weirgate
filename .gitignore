@@ -1,0 +1,5 @@
+.env.local
+bin/
+web/dist/
+internal/webdist/assets/*
+!internal/webdist/assets/.gitkeep

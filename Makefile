@@ -1,0 +1,39 @@
+.PHONY: build build-backend test test-short test-integration lint vet fmt clean run
+
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+
+build: build-backend
+
+build-backend:
+	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/weirgate ./cmd/weirgate
+
+test:
+	go test ./...
+	cd protocol && go test ./...
+
+test-short:
+	go test -short ./...
+	cd protocol && go test -short ./...
+
+# Integration tests need a real PostgreSQL and Redis; see README.
+test-integration:
+	go test ./...
+	cd protocol && go test ./...
+
+vet:
+	go vet ./...
+	cd protocol && go vet ./...
+
+lint:
+	golangci-lint run
+
+fmt:
+	gofmt -w .
+	go mod tidy
+	cd protocol && go mod tidy
+
+run:
+	go run ./cmd/weirgate
+
+clean:
+	rm -rf bin/

@@ -40,6 +40,7 @@ Weirgate 是一个轻量 AI 网关：统一接收 **OpenAI / Anthropic 双协议
 | [项目命名建议](project-naming.md) | 命名决策过程（已定名 Weirgate） |
 | [2026-11-04 需求会议记录](archive/meeting-2026-11-04.md) | 会议决策原文（已归档，仅供追溯） |
 | [2026-11-05 方案收敛决策](archive/decision-2026-11-05.md) | 为什么统一成现在这套文档、四项拍板与默认值 |
+| [本地开发环境](dev-setup.md) | PostgreSQL/Redis 准备、环境变量、集成测试 |
 
 ## 文档维护约定
 
