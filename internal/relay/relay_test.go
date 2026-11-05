@@ -431,12 +431,19 @@ func TestStreamScenarios_AllEndReasonsHugeChunkAndCrossProtocol(t *testing.T) {
 	)
 
 	settings := config.DefaultSettings()
-	settings.Relay.StreamIdleTimeout = config.Duration(80 * time.Millisecond)
 
 	rec := &memRecorder{}
 	rly := New(Config{
 		Cache:    func() *channel.Cache { return cache },
 		Settings: func() *config.Settings { return &settings },
+		Recorder: rec,
+	})
+
+	idleSettings := config.DefaultSettings()
+	idleSettings.Relay.StreamIdleTimeout = config.Duration(80 * time.Millisecond)
+	rlyIdle := New(Config{
+		Cache:    func() *channel.Cache { return cache },
+		Settings: func() *config.Settings { return &idleSettings },
 		Recorder: rec,
 	})
 
@@ -491,7 +498,7 @@ func TestStreamScenarios_AllEndReasonsHugeChunkAndCrossProtocol(t *testing.T) {
 	// 7) Idle timeout mid-stream -> error, and MUST NOT retry Tier 1 (channel 8) because writing already started!
 	fw7 := newFlushRecorder()
 	r7 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"idle-stream","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
-	rly.ServeOpenAIChat(fw7, r7, CallerMeta{RequestID: "s-7"})
+	rlyIdle.ServeOpenAIChat(fw7, r7, CallerMeta{RequestID: "s-7"})
 	assert.Equal(t, "7", fw7.Header().Get("X-Weirgate-Channel"))
 	assert.Equal(t, "1", fw7.Header().Get("X-Weirgate-Attempts"))
 
