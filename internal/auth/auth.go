@@ -36,6 +36,18 @@ type User struct {
 	Role  int
 }
 
+// OIDCIdentity is the subset of an ID Token Weirgate stores.
+//
+// It lives here rather than in the HTTP layer so the store can depend on the
+// identity concept without importing the API package.
+type OIDCIdentity struct {
+	Issuer        string
+	Subject       string
+	Email         string
+	EmailVerified bool
+	Name          string
+}
+
 // IsAdmin reports whether the user may manage system-wide resources.
 func (u *User) IsAdmin() bool { return u.Role == RoleAdmin }
 

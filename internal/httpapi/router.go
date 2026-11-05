@@ -6,9 +6,11 @@ import (
 
 // RouterConfig bundles everything needed to build the HTTP handler.
 type RouterConfig struct {
-	Health *HealthHandler
-	Auth   *AuthHandler
-	AI     *AIHandler
+	Health  *HealthHandler
+	Auth    *AuthHandler
+	AI      *AIHandler
+	Channel *ChannelHandler
+	Rule    *RuleHandler
 	// Sessions authenticates /api/* requests.
 	SessionMiddleware func(http.Handler) http.Handler
 	// Tokens authenticates /v1/* requests.
@@ -58,6 +60,12 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	// /api/* requires a session and CSRF; the rest is per-session rate limited.
 	protected := http.NewServeMux()
 	cfg.Auth.RegisterProtectedRoutes(protected)
+	if cfg.Channel != nil {
+		cfg.Channel.RegisterRoutes(protected)
+	}
+	if cfg.Rule != nil {
+		cfg.Rule.RegisterRoutes(protected)
+	}
 	var apiHandler http.Handler = protected
 	if cfg.SessionRateLimit != nil {
 		apiHandler = cfg.SessionRateLimit(apiHandler)

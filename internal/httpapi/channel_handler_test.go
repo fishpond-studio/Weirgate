@@ -1,0 +1,349 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/fishpond-studio/Weirgate/internal/auth"
+	"github.com/fishpond-studio/Weirgate/internal/channel"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// --- fakes -----------------------------------------------------------------
+
+type fakeChannels struct {
+	records   map[int64]*channel.Record
+	nextID    int64
+	createErr error
+}
+
+func newFakeChannels() *fakeChannels {
+	return &fakeChannels{records: map[int64]*channel.Record{}, nextID: 1}
+}
+
+func (f *fakeChannels) CreateChannel(_ context.Context, p channel.CreateParams) (*channel.Record, error) {
+	if f.createErr != nil {
+		return nil, f.createErr
+	}
+	rec := &channel.Record{
+		ID: f.nextID, OwnerID: p.OwnerID, OwnerName: "owner", Name: p.Name, Type: p.Type,
+		BaseURL: p.BaseURL, KeyEncrypted: p.KeyEncrypted, Models: p.Models, ModelMapping: p.ModelMapping,
+		Priority: p.Priority, Weight: p.Weight, Status: p.Status,
+		CreatedAt: time.Now(), UpdatedAt: time.Now(),
+	}
+	f.nextID++
+	f.records[rec.ID] = rec
+	return rec, nil
+}
+
+func (f *fakeChannels) UpdateChannel(_ context.Context, id int64, p channel.UpdateParams) (*channel.Record, error) {
+	rec, ok := f.records[id]
+	if !ok {
+		return nil, channel.ErrNotFound
+	}
+	if p.Name != nil {
+		rec.Name = *p.Name
+	}
+	if p.Models != nil {
+		rec.Models = p.Models
+	}
+	if p.Status != nil {
+		rec.Status = *p.Status
+	}
+	if p.Weight != nil {
+		rec.Weight = *p.Weight
+	}
+	return rec, nil
+}
+
+func (f *fakeChannels) DisableChannel(_ context.Context, id int64, _ channel.AuditEntry) (*channel.Record, error) {
+	rec, ok := f.records[id]
+	if !ok {
+		return nil, channel.ErrNotFound
+	}
+	rec.Status = channel.StatusDisabled
+	return rec, nil
+}
+
+func (f *fakeChannels) GetChannel(_ context.Context, id int64) (*channel.Record, error) {
+	rec, ok := f.records[id]
+	if !ok {
+		return nil, channel.ErrNotFound
+	}
+	return rec, nil
+}
+
+func (f *fakeChannels) ListRecords(_ context.Context, _ channel.Filter) ([]*channel.Record, int64, error) {
+	out := make([]*channel.Record, 0, len(f.records))
+	for _, rec := range f.records {
+		out = append(out, rec)
+	}
+	return out, int64(len(out)), nil
+}
+
+type fakeCipher struct{}
+
+func (fakeCipher) Encrypt(plain string) ([]byte, error) { return []byte("enc:" + plain), nil }
+
+type countingNotifier struct{ calls int }
+
+func (n *countingNotifier) NotifyChange() { n.calls++ }
+
+type fakeModels []string
+
+func (f fakeModels) ListModels(context.Context) ([]string, error) { return f, nil }
+
+// --- helpers ---------------------------------------------------------------
+
+func newChannelHandlerFixture(t *testing.T) (*ChannelHandler, *fakeChannels, *countingNotifier, *auth.SessionManager) {
+	t.Helper()
+	store := newFakeChannels()
+	notifier := &countingNotifier{}
+	handler := &ChannelHandler{
+		Channels: store,
+		Cipher:   fakeCipher{},
+		Cache:    notifier,
+		Models:   fakeModels{"gpt-4o"},
+	}
+	sessions := auth.NewSessionManager(&memSessions{items: map[string]*auth.Session{}}, []byte("k"), time.Hour)
+	return handler, store, notifier, sessions
+}
+
+func adminRouter(t *testing.T, h *ChannelHandler, sessions *auth.SessionManager) (http.Handler, string, string) {
+	t.Helper()
+	sessionID, sess, err := sessions.NewSession(context.Background(), &auth.User{ID: 1, Name: "admin", Role: auth.RoleAdmin})
+	require.NoError(t, err)
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+	router := SessionMiddleware(sessions)(CSRFMiddleware("https://gw.example.com")(mux))
+	return router, sessionID, sess.CSRFToken
+}
+
+func userRouter(t *testing.T, h *ChannelHandler, sessions *auth.SessionManager) (http.Handler, string) {
+	t.Helper()
+	sessionID, _, err := sessions.NewSession(context.Background(), &auth.User{ID: 2, Name: "user", Role: auth.RoleUser})
+	require.NoError(t, err)
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+	router := SessionMiddleware(sessions)(CSRFMiddleware("https://gw.example.com")(mux))
+	return router, sessionID
+}
+
+func withSession(req *http.Request, sessionID, csrf string) *http.Request {
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: sessionID})
+	if csrf != "" {
+		req.Header.Set("X-CSRF-Token", csrf)
+		req.AddCookie(&http.Cookie{Name: "weirgate_csrf", Value: csrf})
+	}
+	return req
+}
+
+// --- tests -----------------------------------------------------------------
+
+func TestChannelCreate_RequiresSession(t *testing.T) {
+	h, _, _, sessions := newChannelHandlerFixture(t)
+	router, _, _ := adminRouter(t, h, sessions)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewReader([]byte(`{}`)))
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+}
+
+func TestChannelCreate_ValidatesInput(t *testing.T) {
+	h, _, _, sessions := newChannelHandlerFixture(t)
+	router, sid, csrf := adminRouter(t, h, sessions)
+
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"bad name", `{"name":"bad name!","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"]}`},
+		{"bad type", `{"name":"ok","type":"anthropic","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"]}`},
+		{"bad url", `{"name":"ok","type":"openai","base_url":"ftp://u.example.com","api_key":"sk-12345678","models":["m"]}`},
+		{"short key", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-1","models":["m"]}`},
+		{"no models", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":[]}`},
+		{"mapping key missing", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"],"model_mapping":{"other":"x"}}`},
+		{"weight out of range", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"],"weight":1001}`},
+		{"bad status", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"],"status":9}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewReader([]byte(tt.body)))
+			req.Header.Set("Content-Type", "application/json")
+			withSession(req, sid, csrf)
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		})
+	}
+}
+
+func TestChannelCreate_SuccessNotifiesCache(t *testing.T) {
+	h, store, notifier, sessions := newChannelHandlerFixture(t)
+	router, sid, csrf := adminRouter(t, h, sessions)
+
+	body := `{"name":"primary","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["gpt-4o"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewReader([]byte(body)))
+	req.Header.Set("Content-Type", "application/json")
+	withSession(req, sid, csrf)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	assert.Equal(t, 1, notifier.calls)
+	assert.Equal(t, 1, len(store.records))
+
+	// The response must never include the API key.
+	assert.NotContains(t, rec.Body.String(), "sk-12345678")
+	assert.NotContains(t, rec.Body.String(), "api_key")
+}
+
+func TestChannelList_HidesBaseURLFromOtherUsers(t *testing.T) {
+	h, store, _, sessions := newChannelHandlerFixture(t)
+	_, err := store.CreateChannel(context.Background(), channel.CreateParams{
+		OwnerID: 1, Name: "owned-by-admin", Type: "openai", BaseURL: "https://secret-upstream.example.com/v1",
+		KeyEncrypted: []byte("x"), Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
+		ModelMapping: map[string]string{"gpt-4o": "upstream-model"},
+	})
+	require.NoError(t, err)
+
+	router, sid := userRouter(t, h, sessions)
+
+	req := withSession(httptest.NewRequest(http.MethodGet, "/api/channels", nil), sid, "")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.NotContains(t, body, "secret-upstream", "base_url must not leak to non-owners")
+	assert.NotContains(t, body, "upstream-model", "model_mapping must not leak to non-owners")
+	assert.Contains(t, body, "owned-by-admin")
+	assert.Contains(t, body, `"can_edit":false`)
+}
+
+func TestChannelList_OwnerSeesDetails(t *testing.T) {
+	h, store, _, sessions := newChannelHandlerFixture(t)
+	_, err := store.CreateChannel(context.Background(), channel.CreateParams{
+		OwnerID: 1, Name: "mine", Type: "openai", BaseURL: "https://up.example.com/v1",
+		KeyEncrypted: []byte("x"), Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
+	})
+	require.NoError(t, err)
+
+	router, sid, _ := adminRouter(t, h, sessions)
+	req := withSession(httptest.NewRequest(http.MethodGet, "/api/channels", nil), sid, "")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	assert.Contains(t, rec.Body.String(), "up.example.com")
+	assert.Contains(t, rec.Body.String(), `"can_edit":true`)
+}
+
+func TestChannelUpdate_ForbiddenForNonOwner(t *testing.T) {
+	h, store, _, sessions := newChannelHandlerFixture(t)
+	rec, err := store.CreateChannel(context.Background(), channel.CreateParams{
+		OwnerID: 1, Name: "admin-owned", Type: "openai", BaseURL: "https://up.example.com/v1",
+		KeyEncrypted: []byte("x"), Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
+	})
+	require.NoError(t, err)
+
+	router, sid := userRouter(t, h, sessions)
+	req := withSession(httptest.NewRequest(http.MethodPut, "/api/channels/"+itoa64(rec.ID),
+		bytes.NewReader([]byte(`{"name":"stolen"}`))), sid, "token")
+	req.Header.Set("X-CSRF-Token", "token")
+	req.AddCookie(&http.Cookie{Name: "weirgate_csrf", Value: "token"})
+	rec2 := httptest.NewRecorder()
+	router.ServeHTTP(rec2, req)
+
+	assert.Equal(t, http.StatusForbidden, rec2.Code)
+}
+
+func TestChannelUpdate_AdminAllowed(t *testing.T) {
+	h, store, notifier, sessions := newChannelHandlerFixture(t)
+	created, err := store.CreateChannel(context.Background(), channel.CreateParams{
+		OwnerID: 5, Name: "other-owner", Type: "openai", BaseURL: "https://up.example.com/v1",
+		KeyEncrypted: []byte("x"), Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
+	})
+	require.NoError(t, err)
+
+	router, sid, csrf := adminRouter(t, h, sessions)
+	req := withSession(httptest.NewRequest(http.MethodPut, "/api/channels/"+itoa64(created.ID),
+		bytes.NewReader([]byte(`{"weight":42}`))), sid, csrf)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, 42, store.records[created.ID].Weight)
+	assert.Equal(t, 1, notifier.calls)
+}
+
+func TestChannelDelete_SoftDeletes(t *testing.T) {
+	h, store, notifier, sessions := newChannelHandlerFixture(t)
+	created, err := store.CreateChannel(context.Background(), channel.CreateParams{
+		OwnerID: 1, Name: "del", Type: "openai", BaseURL: "https://up.example.com/v1",
+		KeyEncrypted: []byte("x"), Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
+	})
+	require.NoError(t, err)
+
+	router, sid, csrf := adminRouter(t, h, sessions)
+	req := withSession(httptest.NewRequest(http.MethodDelete, "/api/channels/"+itoa64(created.ID), nil), sid, csrf)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, channel.StatusDisabled, store.records[created.ID].Status)
+	assert.Equal(t, 1, notifier.calls)
+}
+
+func TestChannelGet_NotFound(t *testing.T) {
+	h, _, _, sessions := newChannelHandlerFixture(t)
+	router, sid, _ := adminRouter(t, h, sessions)
+
+	req := withSession(httptest.NewRequest(http.MethodGet, "/api/channels/999", nil), sid, "")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+func TestChannelCreate_NameTaken(t *testing.T) {
+	h, store, _, sessions := newChannelHandlerFixture(t)
+	store.createErr = channel.ErrNameTaken
+
+	router, sid, csrf := adminRouter(t, h, sessions)
+	body := `{"name":"dup","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["gpt-4o"]}`
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewReader([]byte(body))), sid, csrf)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusConflict, rec.Code)
+}
+
+func TestModelsEndpoint(t *testing.T) {
+	h, _, _, sessions := newChannelHandlerFixture(t)
+	router, sid, _ := adminRouter(t, h, sessions)
+
+	req := withSession(httptest.NewRequest(http.MethodGet, "/api/models", nil), sid, "")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), "gpt-4o")
+}
+
+func itoa64(v int64) string {
+	return strconv.FormatInt(v, 10)
+}

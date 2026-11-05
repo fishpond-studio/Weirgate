@@ -11,21 +11,12 @@ import (
 // UserRepository is the persistence surface auth needs from users.
 type UserRepository interface {
 	FindTokenByHash(ctx context.Context, hash string) (*auth.TokenRecord, error)
-	UpsertOIDCUser(ctx context.Context, u OIDCIdentity) (*auth.User, bool, error)
+	UpsertOIDCUser(ctx context.Context, u auth.OIDCIdentity) (*auth.User, bool, error)
 	GetUser(ctx context.Context, id int64) (*auth.User, error)
 	ListUsers(ctx context.Context) ([]auth.User, error)
 	SetUserRole(ctx context.Context, id int64, role int) error
 	SetUserStatus(ctx context.Context, id int64, status int) error
 	CountAdmins(ctx context.Context) (int, error)
-}
-
-// OIDCIdentity is the subset of an ID Token Weirgate stores.
-type OIDCIdentity struct {
-	Issuer        string
-	Subject       string
-	Email         string
-	EmailVerified bool
-	Name          string
 }
 
 // AuthHandler serves the OIDC and account endpoints.

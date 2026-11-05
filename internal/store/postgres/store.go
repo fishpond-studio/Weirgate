@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/fishpond-studio/Weirgate/internal/auth"
-	"github.com/fishpond-studio/Weirgate/internal/httpapi"
 )
 
 // ErrNotFound is returned when a row does not exist.
@@ -61,7 +60,7 @@ LIMIT 1`
 
 // UpsertOIDCUser creates or updates the user for an OIDC identity.
 // The second return value reports whether the user was newly created.
-func (s *Store) UpsertOIDCUser(ctx context.Context, id httpapi.OIDCIdentity) (*auth.User, bool, error) {
+func (s *Store) UpsertOIDCUser(ctx context.Context, id auth.OIDCIdentity) (*auth.User, bool, error) {
 	const q = `
 INSERT INTO users (oidc_issuer, oidc_subject, email, name, last_login_at)
 VALUES ($1, $2, NULLIF($3, ''), $4, now())
@@ -209,7 +208,7 @@ func (s *Store) LoadSettings(ctx context.Context) (map[string]json.RawMessage, e
 	return out, rows.Err()
 }
 
-// Ping implements httpapi.Pinger.
+// Ping reports PostgreSQL availability.
 func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 
 func nullString(s string) any {

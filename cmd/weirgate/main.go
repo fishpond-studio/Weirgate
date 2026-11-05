@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/fishpond-studio/Weirgate/internal/auth"
+	"github.com/fishpond-studio/Weirgate/internal/channel"
 	"github.com/fishpond-studio/Weirgate/internal/config"
+	"github.com/fishpond-studio/Weirgate/internal/cryptox"
 	"github.com/fishpond-studio/Weirgate/internal/httpapi"
 	"github.com/fishpond-studio/Weirgate/internal/metrics"
 	"github.com/fishpond-studio/Weirgate/internal/store/postgres"
@@ -107,6 +109,16 @@ func run() error {
 		BootstrapEmail: env.BootstrapAdminEmail,
 	}
 
+	cipher, err := cryptox.NewCipher(env.EncryptionKey)
+	if err != nil {
+		return err
+	}
+
+	channelCache := channel.NewManager(store, cipher, logger)
+	cacheCtx, cancelCache := context.WithCancel(ctx)
+	defer cancelCache()
+	go channelCache.Run(cacheCtx, 30*time.Second)
+
 	handler := httpapi.NewRouter(httpapi.RouterConfig{
 		Health: &httpapi.HealthHandler{
 			DB:        store,
@@ -114,8 +126,19 @@ func run() error {
 			Version:   version,
 			StartedAt: startedAt,
 		},
-		Auth:              authHandler,
-		AI:                &httpapi.AIHandler{Models: store},
+		Auth: authHandler,
+		AI:   &httpapi.AIHandler{Models: store},
+		Channel: &httpapi.ChannelHandler{
+			Channels: store,
+			Cipher:   cipher,
+			Cache:    channelCache,
+			Models:   store,
+		},
+		Rule: &httpapi.RuleHandler{
+			Rules:    store,
+			Channels: store,
+			Cache:    channelCache,
+		},
 		SessionMiddleware: httpapi.SessionMiddleware(sessions),
 		TokenMiddleware:   httpapi.AuthMiddleware(authenticator),
 		TokenRateLimit:    httpapi.RateLimitByToken(limiter, rateCfg),
