@@ -1,0 +1,43 @@
+{
+  "model": "gpt-4o",
+  "system": [{"type": "text", "text": "Be helpful."}],
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {"type": "text", "text": "See image"},
+        {"type": "image", "image": {"media_type": "image/png", "data": "aGVsbG8="}}
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "tool_use": {"id": "call_1", "name": "get_weather", "input": {"city": "Tokyo"}}
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_result": {
+            "tool_use_id": "call_1",
+            "content": [{"type": "text", "text": "Sunny"}]
+          }
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "get_weather",
+      "description": "Weather lookup",
+      "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+    }
+  ],
+  "tool_choice": {"mode": "required"},
+  "stream": true
+}

@@ -40,6 +40,27 @@ func writeOpenAIError(w http.ResponseWriter, status int, errType, code, message 
 	})
 }
 
+// writeClaudeError emits the Anthropic Claude error envelope.
+func writeClaudeError(w http.ResponseWriter, status int, errType, message string) {
+	writeJSON(w, status, map[string]any{
+		"type": "error",
+		"error": map[string]any{
+			"type":    errType,
+			"message": message,
+		},
+	})
+}
+
+// writeV1Error emits a Claude error envelope on /v1/messages and an OpenAI
+// error envelope on all other /v1/* endpoints.
+func writeV1Error(w http.ResponseWriter, r *http.Request, status int, oaType, clType, code, message string) {
+	if r != nil && r.URL.Path == "/v1/messages" {
+		writeClaudeError(w, status, clType, message)
+		return
+	}
+	writeOpenAIError(w, status, oaType, code, message)
+}
+
 // writeAdminError emits the management error envelope.
 func writeAdminError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, map[string]any{

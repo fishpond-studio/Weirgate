@@ -1,0 +1,20 @@
+{
+  "id": "gem_1",
+  "model": "gemini-2.5-pro",
+  "content": [
+    {"type": "text", "text": "Checking weather..."},
+    {
+      "type": "tool_use",
+      "tool_use": {
+        "id": "call_0_get_weather",
+        "name": "get_weather",
+        "input": {"city": "Seoul"}
+      }
+    }
+  ],
+  "stop_reason": "tool_use",
+  "usage": {
+    "input_tokens": 14,
+    "output_tokens": 9
+  }
+}

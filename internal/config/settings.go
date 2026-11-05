@@ -28,6 +28,15 @@ type Settings struct {
 		AdminPerMinute int            `json:"admin_per_minute"`
 		IPPerMinute    int            `json:"ip_per_minute"`
 	} `json:"rate_limit"`
+
+	Relay struct {
+		MaxRetries               int      `json:"max_retries"`
+		DefaultMaxOutputTokens   int      `json:"default_max_output_tokens"`
+		UpstreamConnectTimeout   Duration `json:"upstream_connect_timeout"`
+		UpstreamFirstByteTimeout Duration `json:"upstream_first_byte_timeout"`
+		StreamIdleTimeout        Duration `json:"stream_idle_timeout"`
+		MaxRequestBodyBytes      int64    `json:"max_request_body_bytes"`
+	} `json:"relay"`
 }
 
 // Duration is a time.Duration that marshals as a Go duration string ("30s").
@@ -64,6 +73,12 @@ func DefaultSettings() Settings {
 	s.RateLimit.ModelPerMinute = map[string]int{}
 	s.RateLimit.AdminPerMinute = 300
 	s.RateLimit.IPPerMinute = 20
+	s.Relay.MaxRetries = 2
+	s.Relay.DefaultMaxOutputTokens = 4096
+	s.Relay.UpstreamConnectTimeout = Duration(10 * time.Second)
+	s.Relay.UpstreamFirstByteTimeout = Duration(30 * time.Second)
+	s.Relay.StreamIdleTimeout = Duration(60 * time.Second)
+	s.Relay.MaxRequestBodyBytes = 10 * 1024 * 1024
 	return s
 }
 
@@ -88,6 +103,24 @@ func (s *Settings) Validate() error {
 		if model == "" || limit <= 0 {
 			return fmt.Errorf("rate_limit.model_per_minute has an invalid entry %q", model)
 		}
+	}
+	if s.Relay.MaxRetries < 0 || s.Relay.MaxRetries > 5 {
+		return errors.New("relay.max_retries must be between 0 and 5")
+	}
+	if s.Relay.DefaultMaxOutputTokens < 1 || s.Relay.DefaultMaxOutputTokens > 65536 {
+		return errors.New("relay.default_max_output_tokens must be between 1 and 65536")
+	}
+	if s.Relay.UpstreamConnectTimeout.Std() < time.Second || s.Relay.UpstreamConnectTimeout.Std() > 60*time.Second {
+		return errors.New("relay.upstream_connect_timeout must be between 1s and 60s")
+	}
+	if s.Relay.UpstreamFirstByteTimeout.Std() < time.Second || s.Relay.UpstreamFirstByteTimeout.Std() > 300*time.Second {
+		return errors.New("relay.upstream_first_byte_timeout must be between 1s and 300s")
+	}
+	if s.Relay.StreamIdleTimeout.Std() < 10*time.Second || s.Relay.StreamIdleTimeout.Std() > 600*time.Second {
+		return errors.New("relay.stream_idle_timeout must be between 10s and 600s")
+	}
+	if s.Relay.MaxRequestBodyBytes < 1024 || s.Relay.MaxRequestBodyBytes > 100*1024*1024 {
+		return errors.New("relay.max_request_body_bytes must be between 1024 and 104857600")
 	}
 	return nil
 }
@@ -146,12 +179,18 @@ func (m *Manager) load(ctx context.Context) (*Settings, error) {
 	}
 
 	keys := map[string]any{
-		"auth.session_ttl":            &s.Auth.SessionTTL,
-		"auth.login_ip_per_minute":    &s.Auth.LoginIPPerMinute,
-		"rate_limit.token_per_minute": &s.RateLimit.TokenPerMinute,
-		"rate_limit.model_per_minute": &s.RateLimit.ModelPerMinute,
-		"rate_limit.admin_per_minute": &s.RateLimit.AdminPerMinute,
-		"rate_limit.ip_per_minute":    &s.RateLimit.IPPerMinute,
+		"auth.session_ttl":                  &s.Auth.SessionTTL,
+		"auth.login_ip_per_minute":          &s.Auth.LoginIPPerMinute,
+		"rate_limit.token_per_minute":       &s.RateLimit.TokenPerMinute,
+		"rate_limit.model_per_minute":       &s.RateLimit.ModelPerMinute,
+		"rate_limit.admin_per_minute":       &s.RateLimit.AdminPerMinute,
+		"rate_limit.ip_per_minute":          &s.RateLimit.IPPerMinute,
+		"relay.max_retries":                 &s.Relay.MaxRetries,
+		"relay.default_max_output_tokens":   &s.Relay.DefaultMaxOutputTokens,
+		"relay.upstream_connect_timeout":    &s.Relay.UpstreamConnectTimeout,
+		"relay.upstream_first_byte_timeout": &s.Relay.UpstreamFirstByteTimeout,
+		"relay.stream_idle_timeout":         &s.Relay.StreamIdleTimeout,
+		"relay.max_request_body_bytes":      &s.Relay.MaxRequestBodyBytes,
 	}
 	for key, dst := range keys {
 		if err := apply(key, dst); err != nil {

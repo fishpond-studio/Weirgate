@@ -1,0 +1,48 @@
+{
+  "model": "gemini-2.5-pro",
+  "system": [{"type": "text", "text": "Be concise."}],
+  "messages": [
+    {
+      "role": "user",
+      "content": [{"type": "text", "text": "Weather?"}]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "tool_use": {
+            "id": "call_0_get_weather",
+            "name": "get_weather",
+            "input": {"city": "London"}
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_result": {
+            "tool_use_id": "call_0_get_weather",
+            "name": "get_weather",
+            "content": [{"type": "text", "text": "12C"}]
+          }
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "name": "get_weather",
+      "description": "Weather",
+      "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+    }
+  ],
+  "tool_choice": {"mode": "auto"},
+  "temperature": 0.4,
+  "top_k": 32,
+  "max_tokens": 256,
+  "stop": ["###"]
+}

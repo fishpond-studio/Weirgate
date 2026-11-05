@@ -16,10 +16,11 @@ https://<host>/
 
 ### 认证
 
-**AI 协议接口**（`/v1/*`）使用 Bearer Token：
+**AI 协议接口**（`/v1/*`）使用 Bearer Token；Anthropic 入口（`/v1/messages`）同时兼容官方 SDK 默认发送的 `x-api-key` 头（若同时携带，优先读取 `Authorization`）：
 
 ```http
 Authorization: Bearer sk-xxxxxxxxxxxxxxxx
+x-api-key: sk-xxxxxxxxxxxxxxxx
 ```
 
 **管理接口**（`/api/*`）使用 OIDC 登录后的会话 Cookie：
@@ -41,7 +42,8 @@ Cookie: weirgate_session=<opaque-session-id>
 
 | Header | 必需 | 说明 |
 |---|---|---|
-| `Authorization` | `/v1/*` 必需 | `Bearer <token>` |
+| `Authorization` | `/v1/*` 二选一 | `Bearer <token>` |
+| `x-api-key` | `/v1/messages` 可选 | Anthropic SDK 兼容鉴权头，传 `<token>` |
 | `Cookie` | `/api/*` 必需 | 会话 Cookie |
 | `Content-Type` | ✅ | `application/json` |
 | `X-Request-Id` | ❌ | 客户端可自带；不传则服务端生成 |
@@ -905,3 +907,4 @@ X-RateLimit-Reset: 1762300030
 |---|---|
 | 2026-11-05 | 初稿（工程版：ADMIN_TOKEN、无 OIDC、无互转） |
 | 2026-11-05 | 收敛：OIDC 会话 + 角色、渠道 owner 权限、规则 CRUD、模型映射、用量权限过滤、审计日志、跨协议互转规则 |
+| 2026-11-05 | M3：`/v1/messages` 补充兼容 Anthropic SDK 的 `x-api-key` 鉴权头 |

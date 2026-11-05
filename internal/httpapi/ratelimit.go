@@ -127,7 +127,7 @@ func RateLimitByToken(limiter RateLimiter, cfg RateLimitConfig) func(http.Handle
 			}
 			if !allowed {
 				cfg.reject("token")
-				writeRateLimited(w, limit, remaining, cfg.now().Add(time.Minute))
+				writeRateLimited(w, r, limit, remaining, cfg.now().Add(time.Minute))
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -153,7 +153,7 @@ func RateLimitBySession(limiter RateLimiter, cfg RateLimitConfig) func(http.Hand
 			}
 			if !allowed {
 				cfg.reject("session")
-				writeRateLimited(w, limit, remaining, cfg.now().Add(time.Minute))
+				writeRateLimited(w, r, limit, remaining, cfg.now().Add(time.Minute))
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -174,7 +174,7 @@ func RateLimitLogin(limiter RateLimiter, cfg RateLimitConfig, trustedProxy bool)
 			}
 			if !allowed {
 				cfg.reject("login")
-				writeRateLimited(w, limit, remaining, cfg.now().Add(time.Minute))
+				writeRateLimited(w, r, limit, remaining, cfg.now().Add(time.Minute))
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -213,11 +213,11 @@ func trimSpace(s string) string {
 	return s
 }
 
-func writeRateLimited(w http.ResponseWriter, limit, remaining int, resetAt time.Time) {
+func writeRateLimited(w http.ResponseWriter, r *http.Request, limit, remaining int, resetAt time.Time) {
 	w.Header().Set("Retry-After", "30")
 	w.Header().Set("X-RateLimit-Limit", strconv.Itoa(limit))
 	w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
 	w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(resetAt.Unix(), 10))
-	writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited",
+	writeV1Error(w, r, http.StatusTooManyRequests, "rate_limit_error", "rate_limit_error", "rate_limited",
 		"Rate limit exceeded. Retry after 30 seconds.")
 }
