@@ -12,16 +12,16 @@ const validKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd
 
 func baseEnv() map[string]string {
 	return map[string]string{
-		"WEIRGATE_PUBLIC_BASE_URL":        "https://gateway.example.com",
-		"WEIRGATE_DB_DSN":                 "postgres://user:pass@localhost:5432/weirgate",
-		"WEIRGATE_REDIS_ADDR":             "localhost:6379",
-		"WEIRGATE_ENCRYPTION_KEY":         validKey,
-		"WEIRGATE_SESSION_SECRET":         validKey,
-		"WEIRGATE_OIDC_ISSUER_URL":        "https://auth.example.com",
-		"WEIRGATE_OIDC_CLIENT_ID":         "weirgate",
-		"WEIRGATE_OIDC_CLIENT_SECRET":     "secret",
-		"WEIRGATE_OIDC_REDIRECT_URL":      "https://gateway.example.com/api/auth/callback",
-		"WEIRGATE_BOOTSTRAP_ADMIN_EMAIL":  "admin@example.com",
+		"WEIRGATE_PUBLIC_BASE_URL":       "https://gateway.example.com",
+		"WEIRGATE_DB_DSN":                "postgres://user:pass@localhost:5432/weirgate",
+		"WEIRGATE_REDIS_ADDR":            "localhost:6379",
+		"WEIRGATE_ENCRYPTION_KEY":        validKey,
+		"WEIRGATE_SESSION_SECRET":        validKey,
+		"WEIRGATE_OIDC_ISSUER_URL":       "https://auth.example.com",
+		"WEIRGATE_OIDC_CLIENT_ID":        "weirgate",
+		"WEIRGATE_OIDC_CLIENT_SECRET":    "secret",
+		"WEIRGATE_OIDC_REDIRECT_URL":     "https://gateway.example.com/api/auth/callback",
+		"WEIRGATE_BOOTSTRAP_ADMIN_EMAIL": "admin@example.com",
 	}
 }
 

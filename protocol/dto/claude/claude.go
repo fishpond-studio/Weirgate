@@ -3,19 +3,19 @@ package claude
 
 // Request is POST /v1/messages.
 type Request struct {
-	Model         string          `json:"model"`
-	MaxTokens     *int            `json:"max_tokens"`
-	System        any             `json:"system,omitempty"`
-	Messages      []Message       `json:"messages"`
-	Temperature   *float64        `json:"temperature,omitempty"`
-	TopP          *float64        `json:"top_p,omitempty"`
-	TopK          *int            `json:"top_k,omitempty"`
-	StopSequences []string        `json:"stop_sequences,omitempty"`
-	Stream        bool            `json:"stream,omitempty"`
-	Tools         []Tool          `json:"tools,omitempty"`
-	ToolChoice    any             `json:"tool_choice,omitempty"`
-	Thinking      any             `json:"thinking,omitempty"`
-	Metadata      any             `json:"metadata,omitempty"`
+	Model         string    `json:"model"`
+	MaxTokens     *int      `json:"max_tokens"`
+	System        any       `json:"system,omitempty"`
+	Messages      []Message `json:"messages"`
+	Temperature   *float64  `json:"temperature,omitempty"`
+	TopP          *float64  `json:"top_p,omitempty"`
+	TopK          *int      `json:"top_k,omitempty"`
+	StopSequences []string  `json:"stop_sequences,omitempty"`
+	Stream        bool      `json:"stream,omitempty"`
+	Tools         []Tool    `json:"tools,omitempty"`
+	ToolChoice    any       `json:"tool_choice,omitempty"`
+	Thinking      any       `json:"thinking,omitempty"`
+	Metadata      any       `json:"metadata,omitempty"`
 }
 
 // Message is one turn in the conversation.

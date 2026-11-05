@@ -31,9 +31,27 @@ type OIDCClient struct {
 	States StateStore
 	Now    func() time.Time
 
+	// ProviderFactory builds the verifier provider. Tests override it; the
+	// default fetches discovery and JWKS from the issuer.
+	ProviderFactory func(ctx context.Context, issuer, clientID string) (VerifierProvider, error)
+
 	mu        sync.RWMutex
 	discovery *discoveryDoc
 	fetchedAt time.Time
+	provider  VerifierProvider
+}
+
+// VerifierProvider verifies ID Token signatures against the IdP keys.
+type VerifierProvider interface {
+	// Verify checks the signature and standard claims (iss, aud, exp, iat).
+	Verify(ctx context.Context, rawIDToken string) (*VerifiedToken, error)
+}
+
+// VerifiedToken is a token whose signature has been checked.
+type VerifiedToken struct {
+	Subject string
+	// Claims gives access to provider-specific fields such as email.
+	Claims func(dst any) error
 }
 
 // StateStore holds short-lived login state between /login and /callback.
@@ -41,6 +59,7 @@ type StateStore interface {
 	Put(ctx context.Context, state string, st *LoginState, ttl time.Duration) error
 	Take(ctx context.Context, state string) (*LoginState, error)
 }
+
 // LoginState is what must survive the round trip to the IdP.
 type LoginState struct {
 	Verifier string
@@ -55,34 +74,16 @@ type discoveryDoc struct {
 }
 
 // idTokenClaims is the subset of ID Token claims Weirgate reads.
+//
+// Signature, issuer, audience and expiry are validated by the provider
+// verifier before these claims are trusted.
 type idTokenClaims struct {
-	Issuer        string      `json:"iss"`
-	Subject       string      `json:"sub"`
-	Audience      audience    `json:"aud"`
-	Expiry        int64       `json:"exp"`
-	IssuedAt      int64       `json:"iat"`
-	Nonce         string      `json:"nonce"`
-	Email         string      `json:"email"`
-	EmailVerified bool        `json:"email_verified"`
-	Name          string      `json:"name"`
-	PreferredName string      `json:"preferred_username"`
-}
-
-// audience decodes either a string or an array of strings.
-type audience []string
-
-func (a *audience) UnmarshalJSON(b []byte) error {
-	var s string
-	if err := json.Unmarshal(b, &s); err == nil {
-		*a = []string{s}
-		return nil
-	}
-	var list []string
-	if err := json.Unmarshal(b, &list); err != nil {
-		return err
-	}
-	*a = list
-	return nil
+	Subject       string `json:"sub"`
+	Nonce         string `json:"nonce"`
+	Email         string `json:"email"`
+	EmailVerified bool   `json:"email_verified"`
+	Name          string `json:"name"`
+	PreferredName string `json:"preferred_username"`
 }
 
 // BeginLogin returns the IdP authorization URL to redirect the browser to.
@@ -176,7 +177,7 @@ func (c *OIDCClient) CompleteLogin(ctx context.Context, code, state string) (OID
 		return OIDCIdentity{}, errors.New("token response missing id_token")
 	}
 
-	claims, err := c.validateIDToken(ctx, tr.IDToken, st.Nonce)
+	claims, err := c.verifyIDToken(ctx, tr.IDToken, st.Nonce)
 	if err != nil {
 		return OIDCIdentity{}, err
 	}
@@ -190,7 +191,7 @@ func (c *OIDCClient) CompleteLogin(ctx context.Context, code, state string) (OID
 	}
 
 	return OIDCIdentity{
-		Issuer:        claims.Issuer,
+		Issuer:        c.Issuer,
 		Subject:       claims.Subject,
 		Email:         strings.ToLower(claims.Email),
 		EmailVerified: claims.EmailVerified,
@@ -250,32 +251,28 @@ func (c *OIDCClient) discover(ctx context.Context) (*discoveryDoc, error) {
 	return &parsed, nil
 }
 
-func (c *OIDCClient) validateIDToken(ctx context.Context, raw, nonce string) (*idTokenClaims, error) {
-	// TODO(M1): verify the signature against the IdP JWKS before decoding.
-	// Until then the claims are decoded but treated as untrusted input; this
-	// must not ship.
-	parts := strings.Split(raw, ".")
-	if len(parts) != 3 {
-		return nil, errors.New("malformed id_token")
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+// verifyIDToken checks the signature against the IdP JWKS, then the nonce.
+//
+// Signature, issuer, audience and expiry are handled by the provider verifier;
+// nonce binding is not, so it is checked here against the value stored at
+// BeginLogin.
+func (c *OIDCClient) verifyIDToken(ctx context.Context, raw, nonce string) (*idTokenClaims, error) {
+	provider, err := c.getProvider(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("decode id_token payload: %w", err)
+		return nil, err
+	}
+
+	verified, err := provider.Verify(ctx, raw)
+	if err != nil {
+		return nil, fmt.Errorf("verify id_token: %w", err)
 	}
 
 	var claims idTokenClaims
-	if err := json.Unmarshal(payload, &claims); err != nil {
+	if err := verified.Claims(&claims); err != nil {
 		return nil, fmt.Errorf("decode id_token claims: %w", err)
 	}
-
-	if claims.Issuer != c.Issuer {
-		return nil, fmt.Errorf("id_token issuer mismatch: %q", claims.Issuer)
-	}
-	if !containsString(claims.Audience, c.ClientID) {
-		return nil, errors.New("id_token audience mismatch")
-	}
-	if claims.Expiry != 0 && c.now().After(time.Unix(claims.Expiry, 0).Add(60*time.Second)) {
-		return nil, errors.New("id_token expired")
+	if claims.Subject == "" {
+		claims.Subject = verified.Subject
 	}
 	if claims.Nonce != nonce {
 		return nil, errors.New("id_token nonce mismatch")
@@ -283,20 +280,38 @@ func (c *OIDCClient) validateIDToken(ctx context.Context, raw, nonce string) (*i
 	return &claims, nil
 }
 
+// getProvider lazily builds and caches the verifier provider.
+func (c *OIDCClient) getProvider(ctx context.Context) (VerifierProvider, error) {
+	c.mu.RLock()
+	p := c.provider
+	c.mu.RUnlock()
+	if p != nil {
+		return p, nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.provider != nil {
+		return c.provider, nil
+	}
+
+	factory := c.ProviderFactory
+	if factory == nil {
+		factory = newOIDCProvider
+	}
+	built, err := factory(ctx, c.Issuer, c.ClientID)
+	if err != nil {
+		return nil, fmt.Errorf("init oidc provider: %w", err)
+	}
+	c.provider = built
+	return built, nil
+}
+
 func (c *OIDCClient) now() time.Time {
 	if c.Now != nil {
 		return c.Now()
 	}
 	return time.Now()
-}
-
-func containsString(list []string, want string) bool {
-	for _, s := range list {
-		if s == want {
-			return true
-		}
-	}
-	return false
 }
 
 func pkceChallenge(verifier string) string {
