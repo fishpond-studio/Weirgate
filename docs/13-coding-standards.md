@@ -396,7 +396,8 @@ main                 生产分支，只接受 PR
 |---|---|
 | `github.com/jackc/pgx/v5` | PostgreSQL 驱动 |
 | `github.com/redis/go-redis/v9` | Redis 客户端 |
-| `github.com/coreos/go-oidc/v3` | OIDC discovery、ID Token 校验 |
+| `github.com/coreos/go-oidc/v3` | OIDC discovery、JWKS 拉取、ID Token 验签 |
+| `github.com/golang-jwt/jwt/v5` | 仅测试：生成签名/伪造 token |
 | `github.com/google/uuid` | UUID 生成 |
 | `github.com/samber/lo` | 泛型工具（slice/map 操作） |
 | `github.com/tidwall/gjson` | JSON 路径查询（protocol） |

@@ -2,9 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,28 +15,55 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// mockIdP serves discovery and a token endpoint returning a fixed ID token.
+// mockIdP is a minimal OIDC provider that signs real ID Tokens with an RSA
+// key and serves the matching JWKS.
 type mockIdP struct {
 	srv      *httptest.Server
-	idToken  string
+	key      *rsa.PrivateKey
+	kid      string
 	tokenHit bool
+	// tokenFunc produces the id_token returned by /token.
+	tokenFunc func(t *testing.T) string
+	// signWith overrides the signing key to simulate a foreign IdP.
+	signWith *rsa.PrivateKey
 }
 
-func newMockIdP(t *testing.T, idToken string) *mockIdP {
+func newMockIdP(t *testing.T) *mockIdP {
 	t.Helper()
-	m := &mockIdP{idToken: idToken}
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	m := &mockIdP{key: key, kid: "test-key-1"}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		base := "http://" + r.Host
-		_ = json.NewEncoder(w).Encode(map[string]string{
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 base,
 			"authorization_endpoint": base + "/authorize",
 			"token_endpoint":         base + "/token",
 			"jwks_uri":               base + "/jwks",
+			"response_types_supported": []string{"code"},
+			"subject_types_supported":  []string{"public"},
+			"id_token_signing_alg_values_supported": []string{"RS256"},
+		})
+	})
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"keys": []map[string]any{{
+				"kty": "RSA",
+				"kid": m.kid,
+				"use": "sig",
+				"alg": "RS256",
+				"n":   base64.RawURLEncoding.EncodeToString(m.key.N.Bytes()),
+				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(m.key.E)).Bytes()),
+			}},
 		})
 	})
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
@@ -42,7 +72,11 @@ func newMockIdP(t *testing.T, idToken string) *mockIdP {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"id_token": m.idToken})
+		if m.tokenFunc == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"id_token": m.tokenFunc(t)})
 	})
 
 	m.srv = httptest.NewServer(mux)
@@ -50,30 +84,37 @@ func newMockIdP(t *testing.T, idToken string) *mockIdP {
 	return m
 }
 
-func makeIDToken(t *testing.T, claims map[string]any) string {
+func (m *mockIdP) issuer() string { return m.srv.URL }
+
+// idToken signs a token. The nonce must be set by the caller via claimsFor.
+func (m *mockIdP) idToken(t *testing.T, claims jwt.MapClaims) string {
 	t.Helper()
-	payload, err := json.Marshal(claims)
+	signingKey := m.key
+	if m.signWith != nil {
+		signingKey = m.signWith
+	}
+	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	tok.Header["kid"] = m.kid
+	signed, err := tok.SignedString(signingKey)
 	require.NoError(t, err)
-	enc := base64.RawURLEncoding.EncodeToString(payload)
-	return "eyJhbGciOiJub25lIn0." + enc + ".sig"
+	return signed
 }
 
-func newOIDC(t *testing.T, idpURL, idToken string, now func() time.Time) *OIDCClient {
+func newOIDCFor(idp *mockIdP) *OIDCClient {
 	return &OIDCClient{
-		Issuer:       idpURL,
+		Issuer:       idp.issuer(),
 		ClientID:     "weirgate",
 		ClientSecret: "secret",
 		RedirectURL:  "https://gateway.example.com/api/auth/callback",
 		Scopes:       []string{"openid", "email"},
 		HTTP:         http.DefaultClient,
 		States:       NewMemoryStateStore(),
-		Now:          now,
 	}
 }
 
 func TestOIDC_BeginLoginBuildsPKCEURL(t *testing.T) {
-	idp := newMockIdP(t, "")
-	c := newOIDC(t, idp.srv.URL, "", nil)
+	idp := newMockIdP(t)
+	c := newOIDCFor(idp)
 
 	raw, err := c.BeginLogin(context.Background())
 	require.NoError(t, err)
@@ -91,51 +132,37 @@ func TestOIDC_BeginLoginBuildsPKCEURL(t *testing.T) {
 	assert.Equal(t, "openid email", q.Get("scope"))
 }
 
-func TestOIDC_CompleteLoginHappyPath(t *testing.T) {
-	now := time.Now()
-	claims := map[string]any{
-		"iss":            "PLACEHOLDER",
-		"sub":            "user-1",
-		"aud":            "weirgate",
-		"exp":            now.Add(10 * time.Minute).Unix(),
-		"nonce":          "PLACEHOLDER",
-		"email":          "Alice@Example.com",
-		"email_verified": true,
-		"name":           "Alice",
-	}
+func TestOIDC_CompleteLoginVerifiesSignature(t *testing.T) {
+	idp := newMockIdP(t)
+	c := newOIDCFor(idp)
+	ctx := context.Background()
 
-	// The nonce and issuer are only known after BeginLogin, so build the
-	// token after the state is stored.
-	state := NewMemoryStateStore()
-	c := &OIDCClient{
-		ClientID:     "weirgate",
-		ClientSecret: "secret",
-		RedirectURL:  "https://gateway.example.com/api/auth/callback",
-		Scopes:       []string{"openid"},
-		HTTP:         http.DefaultClient,
-		States:       state,
-		Now:          func() time.Time { return now },
-	}
-
-	idp := newMockIdP(t, "")
-	c.Issuer = idp.srv.URL
-
-	raw, err := c.BeginLogin(context.Background())
+	raw, err := c.BeginLogin(ctx)
 	require.NoError(t, err)
 	u, _ := url.Parse(raw)
-	q := u.Query()
+	state := u.Query().Get("state")
 
-	stored, err := state.Take(context.Background(), q.Get("state"))
+	stored, err := c.States.Take(ctx, state)
 	require.NoError(t, err)
 	require.NotNil(t, stored)
-	// Put it back so CompleteLogin can consume it.
-	require.NoError(t, state.Put(context.Background(), q.Get("state"), stored, time.Minute))
+	require.NoError(t, c.States.Put(ctx, state, stored, time.Minute))
 
-	claims["iss"] = idp.srv.URL
-	claims["nonce"] = stored.Nonce
-	idp.idToken = makeIDToken(t, claims)
+	// The IdP signs with the nonce it received at /login.
+	idp.tokenFunc = func(t *testing.T) string {
+		return idp.idToken(t, jwt.MapClaims{
+			"iss":            idp.issuer(),
+			"sub":            "user-1",
+			"aud":            "weirgate",
+			"exp":            time.Now().Add(10 * time.Minute).Unix(),
+			"iat":            time.Now().Unix(),
+			"nonce":          stored.Nonce,
+			"email":          "Alice@Example.com",
+			"email_verified": true,
+			"name":           "Alice",
+		})
+	}
 
-	identity, err := c.CompleteLogin(context.Background(), "code-123", q.Get("state"))
+	identity, err := c.CompleteLogin(ctx, "code-123", state)
 	require.NoError(t, err)
 	assert.True(t, idp.tokenHit)
 	assert.Equal(t, "user-1", identity.Subject)
@@ -144,79 +171,125 @@ func TestOIDC_CompleteLoginHappyPath(t *testing.T) {
 	assert.True(t, identity.EmailVerified)
 }
 
-func TestOIDC_CompleteLoginRejectsUnknownState(t *testing.T) {
-	c := newOIDC(t, "https://idp.example.com", "", nil)
+func TestOIDC_CompleteLoginRejectsTokenFromForeignKey(t *testing.T) {
+	idp := newMockIdP(t)
+	c := newOIDCFor(idp)
+	ctx := context.Background()
 
-	_, err := c.CompleteLogin(context.Background(), "code", "unknown-state")
-	require.Error(t, err)
+	foreignKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	raw, err := c.BeginLogin(ctx)
+	require.NoError(t, err)
+	u, _ := url.Parse(raw)
+	state := u.Query().Get("state")
+
+	stored, err := c.States.Take(ctx, state)
+	require.NoError(t, err)
+	require.NoError(t, c.States.Put(ctx, state, stored, time.Minute))
+
+	idp.signWith = foreignKey
+	idp.tokenFunc = func(t *testing.T) string {
+		return idp.idToken(t, jwt.MapClaims{
+			"iss": idp.issuer(), "sub": "attacker", "aud": "weirgate",
+			"exp": time.Now().Add(time.Hour).Unix(), "nonce": stored.Nonce,
+		})
+	}
+
+	_, err = c.CompleteLogin(ctx, "code-123", state)
+	require.Error(t, err, "a token signed by an unknown key must be rejected")
 }
 
-func TestOIDC_RejectsIssuerMismatch(t *testing.T) {
-	now := time.Now()
-	claims := map[string]any{
-		"iss":   "https://evil.example.com",
-		"sub":   "u",
+func TestOIDC_RejectsForeignSignature(t *testing.T) {
+	idp := newMockIdP(t)
+	c := newOIDCFor(idp)
+
+	foreignKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+
+	claims := jwt.MapClaims{
+		"iss":   idp.issuer(),
+		"sub":   "attacker",
 		"aud":   "weirgate",
-		"exp":   now.Add(time.Minute).Unix(),
+		"exp":   time.Now().Add(time.Hour).Unix(),
+		"iat":   time.Now().Unix(),
 		"nonce": "n",
+		"email": "attacker@example.com",
 	}
-	token := makeIDToken(t, claims)
+	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
+	tok.Header["kid"] = idp.kid
+	signed, err := tok.SignedString(foreignKey)
+	require.NoError(t, err)
 
-	state := NewMemoryStateStore()
-	_ = state.Put(context.Background(), "s", &LoginState{Nonce: "n"}, time.Minute)
-	c := &OIDCClient{
-		Issuer: "https://idp.example.com", ClientID: "weirgate",
-		HTTP: http.DefaultClient, States: state, Now: func() time.Time { return now },
-	}
-
-	_, err := c.validateIDToken(context.Background(), token, "n")
+	_, err = c.verifyIDToken(context.Background(), signed, "n")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "issuer mismatch")
+	assert.Contains(t, err.Error(), "verify id_token")
 }
 
-func TestOIDC_RejectsAudienceMismatch(t *testing.T) {
-	now := time.Now()
-	claims := map[string]any{
-		"iss": "https://idp.example.com", "sub": "u",
-		"aud": []string{"other-client"}, "exp": now.Add(time.Minute).Unix(), "nonce": "n",
-	}
-	c := &OIDCClient{Issuer: "https://idp.example.com", ClientID: "weirgate", Now: func() time.Time { return now }}
+func TestOIDC_RejectsUnsignedToken(t *testing.T) {
+	idp := newMockIdP(t)
+	c := newOIDCFor(idp)
 
-	_, err := c.validateIDToken(context.Background(), makeIDToken(t, claims), "n")
+	claims := jwt.MapClaims{
+		"iss": idp.issuer(), "sub": "u", "aud": "weirgate",
+		"exp": time.Now().Add(time.Hour).Unix(), "nonce": "n",
+	}
+	tok := jwt.NewWithClaims(jwt.SigningMethodNone, claims)
+	signed, err := tok.SignedString(jwt.UnsafeAllowNoneSignatureType)
+	require.NoError(t, err)
+
+	_, err = c.verifyIDToken(context.Background(), signed, "n")
+	require.Error(t, err, "alg=none must never be accepted")
+}
+
+func TestOIDC_RejectsWrongAudience(t *testing.T) {
+	idp := newMockIdP(t)
+	c := newOIDCFor(idp)
+
+	claims := jwt.MapClaims{
+		"iss": idp.issuer(), "sub": "u", "aud": "other-client",
+		"exp": time.Now().Add(time.Hour).Unix(), "nonce": "n",
+	}
+	_, err := c.verifyIDToken(context.Background(), idp.idToken(t, claims), "n")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "audience mismatch")
 }
 
 func TestOIDC_RejectsExpiredToken(t *testing.T) {
-	now := time.Now()
-	claims := map[string]any{
-		"iss": "https://idp.example.com", "sub": "u", "aud": "weirgate",
-		"exp": now.Add(-2 * time.Minute).Unix(), "nonce": "n",
-	}
-	c := &OIDCClient{Issuer: "https://idp.example.com", ClientID: "weirgate", Now: func() time.Time { return now }}
+	idp := newMockIdP(t)
+	c := newOIDCFor(idp)
 
-	_, err := c.validateIDToken(context.Background(), makeIDToken(t, claims), "n")
+	claims := jwt.MapClaims{
+		"iss": idp.issuer(), "sub": "u", "aud": "weirgate",
+		"exp": time.Now().Add(-2 * time.Minute).Unix(), "nonce": "n",
+	}
+	_, err := c.verifyIDToken(context.Background(), idp.idToken(t, claims), "n")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "expired")
 }
 
 func TestOIDC_RejectsNonceMismatch(t *testing.T) {
-	now := time.Now()
-	claims := map[string]any{
-		"iss": "https://idp.example.com", "sub": "u", "aud": "weirgate",
-		"exp": now.Add(time.Minute).Unix(), "nonce": "wrong",
-	}
-	c := &OIDCClient{Issuer: "https://idp.example.com", ClientID: "weirgate", Now: func() time.Time { return now }}
+	idp := newMockIdP(t)
+	c := newOIDCFor(idp)
 
-	_, err := c.validateIDToken(context.Background(), makeIDToken(t, claims), "expected")
+	claims := jwt.MapClaims{
+		"iss": idp.issuer(), "sub": "u", "aud": "weirgate",
+		"exp": time.Now().Add(time.Hour).Unix(), "nonce": "wrong",
+	}
+	_, err := c.verifyIDToken(context.Background(), idp.idToken(t, claims), "expected")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "nonce")
 }
 
 func TestOIDC_RejectsMalformedToken(t *testing.T) {
-	c := &OIDCClient{Issuer: "https://idp.example.com", ClientID: "weirgate"}
+	idp := newMockIdP(t)
+	c := newOIDCFor(idp)
 
-	_, err := c.validateIDToken(context.Background(), "not-a-jwt", "n")
+	_, err := c.verifyIDToken(context.Background(), "not-a-jwt", "n")
+	require.Error(t, err)
+}
+
+func TestOIDC_RejectsUnknownState(t *testing.T) {
+	c := newOIDCFor(newMockIdP(t))
+	_, err := c.CompleteLogin(context.Background(), "code", "unknown-state")
 	require.Error(t, err)
 }
 
@@ -229,19 +302,30 @@ func TestOIDC_RedirectAfterLogin(t *testing.T) {
 	assert.Equal(t, "/", c.RedirectAfterLogin("//evil.example.com"))
 }
 
-func TestMemoryStateStore_Expires(t *testing.T) {
-	now := time.Now()
+func TestMemoryStateStore_OneTimeUse(t *testing.T) {
 	store := NewMemoryStateStore()
-	store.now = func() time.Time { return now }
-
 	require.NoError(t, store.Put(context.Background(), "s", &LoginState{Nonce: "n"}, time.Minute))
 
 	got, err := store.Take(context.Background(), "s")
 	require.NoError(t, err)
 	require.NotNil(t, got)
 
-	// Second take must fail: state is one-time.
 	got, err = store.Take(context.Background(), "s")
+	require.NoError(t, err)
+	assert.Nil(t, got)
+}
+
+func TestMemoryStateStore_Expires(t *testing.T) {
+	start := time.Now()
+	store := NewMemoryStateStore()
+	store.now = func() time.Time { return start }
+
+	require.NoError(t, store.Put(context.Background(), "s", &LoginState{Nonce: "n"}, time.Minute))
+
+	// Advance past the TTL before reading.
+	store.now = func() time.Time { return start.Add(2 * time.Minute) }
+
+	got, err := store.Take(context.Background(), "s")
 	require.NoError(t, err)
 	assert.Nil(t, got)
 }

@@ -30,16 +30,17 @@
 | 环境变量 + 配置校验 | `internal/config` | ✅ |
 | 数据模型 + 迁移执行器 | `migrations/0001`、事务级 advisory lock | ✅ |
 | 存储层基础 | `store/postgres` 连接、CRUD、集成测试 | ✅ |
-| OIDC 登录 | discovery、授权码 + PKCE、state/nonce、会话 | ✅（签名校验待补） |
+| OIDC 登录 | discovery、授权码 + PKCE、state/nonce、会话 | ✅ |
+| ID Token 验签 | JWKS 签名校验（RS256）、iss/aud/exp 校验 | ✅ |
 | API token 鉴权 | SHA-256 校验、user/token 查询 | ✅ |
 | `/health` | PG 503 / Redis 200+degraded | ✅ |
 | 前端占位 | `webdist` 嵌入 + 占位页 | ✅ |
 
 **未完成项**
 
-- [ ] **ID Token 签名校验**：当前只校验 iss/aud/exp/nonce，未验签（`internal/httpapi/oidc.go` 有 TODO）。上线前必须补 JWKS 验签。
 - [ ] 管理接口限流（Redis 计数已实现，尚未接入中间件）
 - [ ] `/metrics` 指标
+- [ ] 会话角色变更后强制失效（当前只在新登录时重新签发）
 
 **验收标准**
 

@@ -118,8 +118,7 @@ GET /api/auth/callback?code=...&state=...
        - iss == 配置的 issuer
        - aud 包含 client_id
        - exp / iat（允许 60s 时钟偏移）
-       - nonce == 登录时生成的值
-  7. 按 (issuer, subject) upsert users
+       - nonce == 登录时生成的值  7. 按 (issuer, subject) upsert users
   8. 生成新会话 ID（防会话固定），写 Redis，设置 Cookie
   9. 302 到站内 redirect
 ```
