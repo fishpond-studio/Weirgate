@@ -2,7 +2,7 @@
 
 Weirgate 是一个轻量 AI 网关：统一接收 **OpenAI / Anthropic 双协议**请求，跨协议转发到任意上游（OpenAI 兼容 / Claude / Gemini），提供可配置的渠道规则引擎、用量统计、IM 通知与 Vue3 管理面板。
 
-**技术栈**：Go 1.25+ / PostgreSQL 16+ / Redis 7+ / Vue 3
+**技术栈**：Go 1.26.10+ / PostgreSQL 16+ / Redis 7+ / Vue 3
 **范围**：不含计费系统，不含集群部署，不含多数据库方言
 **团队**：3–4 人，不设硬期限，按里程碑交付
 

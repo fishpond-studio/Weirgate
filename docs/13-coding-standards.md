@@ -8,7 +8,7 @@
 - 遵循 `go vet`
 - 遵循 [Effective Go](https://go.dev/doc/effective_go)
 - 遵循 [Go Code Review Comments](https://github.com/golang/go/wiki/CodeReviewComments)
-- Go 版本：**1.25+**
+- Go 版本：**1.26.10+**（`govulncheck` 要求已修复标准库漏洞的补丁版）
 
 ### 1.2 命名
 
