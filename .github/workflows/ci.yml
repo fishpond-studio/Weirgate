@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: weirgate_test
+          POSTGRES_USER: weirgate
+          POSTGRES_PASSWORD: test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U weirgate"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Vet protocol module
+        working-directory: protocol
+        run: go vet ./...
+
+      - name: Build
+        run: go build ./...
+
+      - name: Build protocol module
+        working-directory: protocol
+        run: go build ./...
+
+      - name: Test (unit)
+        run: go test -short -race ./...
+
+      - name: Test protocol module
+        working-directory: protocol
+        run: go test -race ./...
+
+      - name: Test (integration)
+        env:
+          WEIRGATE_TEST_DB_DSN: postgres://weirgate:test@localhost:5432/weirgate_test?sslmode=disable
+          WEIRGATE_TEST_REDIS_ADDR: localhost:6379
+        run: go test -race ./...
+
+      - name: Vulnerability check
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+      - name: Coverage
+        run: |
+          go test -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out

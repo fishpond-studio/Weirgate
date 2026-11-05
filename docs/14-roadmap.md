@@ -19,19 +19,27 @@
 
 ### M1 骨架：能登录、能建 token、能跑起来
 
+**状态：进行中**（脚手架、配置、迁移、token 鉴权、OIDC 流程、健康检查已落地；渠道/规则 API 属 M2）
+
 **目标**：项目结构、配置、迁移、OIDC 登录、API token 鉴权、健康检查。
 
-| 任务 | 产出 |
-|---|---|
-| 项目脚手架 | `go.mod`、目录结构、Makefile、CI |
-| `protocol` module 初始化 | `protocol/go.mod`、空 DTO 包 |
-| 环境变量 + 配置快照 | `internal/config` |
-| 数据模型 + 迁移执行器 | `migrations/0001_init`、advisory lock |
-| 存储层基础 | `store/postgres` 的连接、事务、迁移 |
-| OIDC 登录 | discovery、授权码 + PKCE、state/nonce、会话 |
-| API token 鉴权 | SHA-256 校验、user/token 查询 |
-| `/health`、`/metrics` 骨架 | 200/503、基础指标 |
-| 前端占位 | `web/` 初始化、登录页占位、嵌入构建 |
+| 任务 | 产出 | 状态 |
+|---|---|---|
+| 项目脚手架 | `go.mod`、目录结构、Makefile、CI | ✅ |
+| `protocol` module 初始化 | `protocol/go.mod`、DTO 包 | ✅ |
+| 环境变量 + 配置校验 | `internal/config` | ✅ |
+| 数据模型 + 迁移执行器 | `migrations/0001`、事务级 advisory lock | ✅ |
+| 存储层基础 | `store/postgres` 连接、CRUD、集成测试 | ✅ |
+| OIDC 登录 | discovery、授权码 + PKCE、state/nonce、会话 | ✅（签名校验待补） |
+| API token 鉴权 | SHA-256 校验、user/token 查询 | ✅ |
+| `/health` | PG 503 / Redis 200+degraded | ✅ |
+| 前端占位 | `webdist` 嵌入 + 占位页 | ✅ |
+
+**未完成项**
+
+- [ ] **ID Token 签名校验**：当前只校验 iss/aud/exp/nonce，未验签（`internal/httpapi/oidc.go` 有 TODO）。上线前必须补 JWKS 验签。
+- [ ] 管理接口限流（Redis 计数已实现，尚未接入中间件）
+- [ ] `/metrics` 指标
 
 **验收标准**
 
