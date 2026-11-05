@@ -2,36 +2,100 @@
 
 **Weirgate** — a lightweight AI gateway. Fishpond Studio.
 
-> 仓库原名为 `Liwai`，已改名 `Weirgate`（鱼梁 —— 引导鱼群通过的通道，与 Fishpond 同一水域意象）。
+> 名字来自"鱼梁"：在水中筑一道引导鱼群通过的通道，与 Fishpond 同一水域意象。仓库原名 `Liwai`，已改名 `Weirgate`。
 
-## ⚠️ 两份方案并存，待团队统一
+## 基准方案
 
-仓库中目前有**两套设计文档**，基于不同的需求假设，**尚未合并**：
+仓库现在只有**一套**设计文档：`docs/README.md` + `docs/01`–`14`。
 
-| | [方案 A：工程设计版](docs/README.md) | [方案 B：会议决策版](docs/Plan.md) |
-|---|---|---|
-| 团队规模 | 5 人 | 1–2 人 |
-| 工期 | 6 周 | 不赶时间 |
-| 入口协议 | OpenAI + Claude | OpenAI + Claude（含流式） |
-| 协议互转 | **不做**（同协议进出） | **完整互转** OpenAI ⇄ Claude ⇄ Gemini |
-| 上游类型 | 2 类 | 3 类（加 Gemini） |
-| 用户体系 | 无（仅 Token 管理） | OIDC / OAuth2 登录 |
-| 渠道池 | 单分组，admin 管理 | 完全共享池，user 可加渠道 |
-| 熔断 | 简单阈值（连续失败 5 次） | 可配置规则引擎（分时段/用量%/并发/上下文/冷却） |
-| 管理前端 | **不做**（仅 REST API） | 独立 Vue3 前端 |
-| 模型映射 | 不做 | 需要 |
+2026-11-04 需求会议的决策记录已归档为历史资料：[docs/archive/meeting-2026-11-04.md](docs/archive/meeting-2026-11-04.md)，**不再是基准方案**。
 
-**方案 A** 是完整的工程落地文档（14 章：架构、API 契约、数据模型、调度、适配器、流式、用量、通知、配置、安全、部署、测试、规范、路线）。
+统一后的方案是「**会议版的功能范围 + 工程设计版的工程规范**」：
 
-**方案 B** 是需求会议的决策记录与项目规划，规模更大，接近中型产品。
+| 维度 | 结论 |
+|---|---|
+| 团队 | 3–4 人 |
+| 工期 | 不设硬期限，按里程碑交付 |
+| 部署 | 单 Go 二进制 + 单台服务器 Docker（compose：gateway + PostgreSQL + Redis；前端构建后嵌入二进制） |
+| 入口协议 | OpenAI（`/v1/chat/completions`、`/v1/embeddings`）+ Anthropic（`/v1/messages`），含流式 |
+| 上游类型 | OpenAI 兼容 / Claude / Gemini |
+| 协议互转 | 完整互转：任意入口协议 → canon → 任意上游协议 |
+| 用户体系 | OIDC/OAuth2 登录；user/admin 两级角色；用户自建 `sk-` token |
+| 渠道模型 | 完全共享池：任何用户可添加渠道，用量记在调用者头上 |
+| 渠道规则 | 六类可配置规则：时段 / 用量百分比 / 并发 / 上下文长度 / 冷却 / 拒绝 |
+| 模型映射 | 对外模型名 → 上游实际模型名 |
+| 管理面 | Vue3 管理面板 + REST API |
+| 用量 | 分区明细 + 每小时预聚合 + 仪表盘与明细查询 |
+| 通知 | IM 推送（Telegram / 飞书 / 企微 / Slack） |
 
-**需要团队决定采用哪一个，再统一收敛。** 在此之前两份都保留，避免丢失任何一方的决策信息。
+**明确不做**：计费 / 额度 / 余额、多副本集群、插件系统、多数据库方言兼容、本地注册与密码登录。
 
-## Background
+## 核心工程决策
 
-- [技术方案分析](docs/lightweight-ai-gateway-design.md) — 从 new-api 提炼的设计思路与方案对比（历史存档）
+- 分层：`cmd/` → `internal/httpapi` → `internal/relay` → `internal/channel|rules|usage|notify` → `internal/store`
+- `protocol/` 是**独立 Go module**，只依赖 `uuid/lo/gjson/sjson`，不 import 主模块
+- 上下文拆成三个对象：`RequestContext`（只读）/ `AttemptState`（每次重试重建）/ `UsageRecord`（只写一次）
+- 适配器用**小接口组合**（`ChatAdaptor` + `EmbeddingAdaptor`），不用巨型接口
+- 渠道缓存用 `atomic.Pointer` 整体替换，不用 `RWMutex`
+- 配置热更新用快照原子替换，不逐条更新
+- 只支持 PostgreSQL；不用 ORM、不用 Web 框架；`net/http` + `database/sql` + 手写 SQL
+- 流式必须区分四种结局：`done` / `error` / `incomplete` / `client_gone`
+
+## 文档
+
+| 文档 | 内容 |
+|---|---|
+| [docs/README.md](docs/README.md) | 文档索引、范围、阅读顺序 |
+| [docs/01-architecture.md](docs/01-architecture.md) | 分层、请求生命周期、模块边界 |
+| [docs/02-api-contract.md](docs/02-api-contract.md) | AI 协议接口与管理接口契约 |
+| [docs/03-data-model.md](docs/03-data-model.md) | 表结构、索引、分区 |
+| [docs/04-channel-scheduling.md](docs/04-channel-scheduling.md) | 调度、缓存、规则引擎 |
+| [docs/05-protocol-adaptors.md](docs/05-protocol-adaptors.md) | 适配器、canon、协议互转 |
+| [docs/06-streaming.md](docs/06-streaming.md) | 流式互转与结局分类 |
+| [docs/07-usage-stats.md](docs/07-usage-stats.md) | 异步写入、预聚合、查询 |
+| [docs/08-notifications.md](docs/08-notifications.md) | IM 推送 |
+| [docs/09-configuration.md](docs/09-configuration.md) | 环境变量、数据库配置、热更新 |
+| [docs/10-security.md](docs/10-security.md) | OIDC、会话、密钥、限流、脱敏 |
+| [docs/11-deployment.md](docs/11-deployment.md) | 构建、部署、监控、备份 |
+| [docs/12-testing.md](docs/12-testing.md) | 测试分层、黄金用例、CI |
+| [docs/13-coding-standards.md](docs/13-coding-standards.md) | 代码风格、提交、评审 |
+| [docs/14-roadmap.md](docs/14-roadmap.md) | M1–M7 里程碑与验收 |
+
+背景资料：
+
+- [技术方案分析](docs/lightweight-ai-gateway-design.md) — 从 new-api 提炼的设计思路（历史存档）
 - [项目命名建议](docs/project-naming.md) — 命名决策过程
+- [2026-11-04 需求会议记录](docs/archive/meeting-2026-11-04.md) — 已归档
+- [2026-11-05 方案收敛决策](docs/archive/decision-2026-11-05.md) — 基准选择与拍板项
 
-## 共同边界（两份方案都认同）
+## 当前状态
 
-不做计费 / 额度 / 余额，不做多副本集群，不做插件系统，不做多数据库方言兼容。
+仓库目前只有文档，**尚无代码**。实施从 [docs/14-roadmap.md](docs/14-roadmap.md) 的 M1 开始。
+
+## 本地环境要求
+
+| 组件 | 版本 | 用途 |
+|---|---|---|
+| Go | **1.25+** | 编译网关 |
+| PostgreSQL | **16+** | 主存储；分区表等特性必须用真实 PG 验证 |
+| Redis | **7+** | 限流、并发计数、冷却状态、会话 |
+| Node.js | 20+ | 构建 Vue3 管理面板（M6 起） |
+| Docker | 24+ | 本地一键起 PG/Redis 或整套 compose |
+
+> 注意：本机若使用 Go 1.24 或缺少 PostgreSQL，请先升级/安装后再跑验收命令。
+
+## 快速开始（M1 完成后可用）
+
+```bash
+make build          # 编译
+make test           # 单元测试
+make test-integration   # 需要真实 PostgreSQL/Redis
+make run            # 启动网关
+curl http://localhost:8080/health
+```
+
+## 文档维护约定
+
+- 任何影响外部行为的变更（API 字段、表结构、配置项）**先改文档再改代码**
+- 文档中的代码片段是**契约说明**，不是可直接复制的实现
+- 每份文档末尾有"变更记录"，修改时追加一行

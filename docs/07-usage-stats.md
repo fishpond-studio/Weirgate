@@ -1,13 +1,13 @@
 # 07 · 用量统计
 
-用量统计的核心难点不是写入，而是**聚合查询的性能**和**不丢数据**。
+用量统计的核心难点不是写入，而是**聚合查询的性能**和**不丢数据**。本版本还多一个消费者：规则引擎的 `usage_percent`。
 
 ## 1. 写入路径
 
 ```
 请求结束
    ↓
-组装 UsageRecord
+组装 UsageRecord（每个请求只组装一次）
    ↓
 usageCh <- record        (buffered channel，容量 10000)
    ↓
@@ -20,31 +20,24 @@ usageCh <- record        (buffered channel，容量 10000)
 失败 → 重试 3 次 → 落盘本地文件
 ```
 
-### 为什么异步
+### 1.1 每个请求只写一条
+
+- 重试不产生多条记录；最终记录里的 `channel_id` 是最后一次尝试的渠道，`retry_count` 是重试次数
+- 被规则跳过的渠道不写记录
+- 管理端的渠道连通性测试（`POST /api/channels/:id/test`）**不写** `usage_logs`
+- 鉴权失败、限流、请求体非法等**在 relay 之前**失败的请求不写记录（没有上游用量）；如需审计，由访问日志承担
+
+### 1.2 为什么异步
 
 同步写入会让每个请求多一次 DB 往返（约 1–5ms）。对于延迟敏感的网关，这个开销不可接受。
 
-异步的代价是**可能丢数据**——进程崩溃时 channel 里的记录会丢失。权衡：
-
-- 丢几条用量记录，比每个请求多 5ms 延迟更可接受
-- 通过批量写入 + 本地落盘兜底，把丢失概率降到极低
-
-### 实现
+异步的代价是**可能丢数据**——进程崩溃时 channel 里的记录会丢失。权衡：丢几条用量记录，比每个请求多 5ms 延迟更可接受；再用批量写入 + 本地落盘兜底把概率降到极低。
 
 ```go
 type Recorder struct {
-    ch      chan UsageRecord
-    store   Store
-    logger  *slog.Logger
-}
-
-func NewRecorder(store Store, logger *slog.Logger) *Recorder {
-    r := &Recorder{
-        ch:     make(chan UsageRecord, 10000),
-        store:  store,
-        logger: logger,
-    }
-    return r
+    ch     chan UsageRecord
+    store  Store
+    logger *slog.Logger
 }
 
 func (r *Recorder) Enqueue(rec UsageRecord) {
@@ -61,7 +54,7 @@ func (r *Recorder) Enqueue(rec UsageRecord) {
 
 **注意**：channel 满时**丢弃而不是阻塞**。阻塞会让请求卡住，比丢数据更糟。
 
-### 批量写入
+### 1.3 批量写入
 
 ```go
 func (r *Recorder) Run(ctx context.Context) {
@@ -84,15 +77,13 @@ func (r *Recorder) Run(ctx context.Context) {
     for {
         select {
         case <-ctx.Done():
-            flush()  // 退出前把剩余的刷掉
+            flush()   // 退出前把剩余的刷掉
             return
-
         case rec := <-r.ch:
             batch = append(batch, rec)
             if len(batch) >= 100 {
                 flush()
             }
-
         case <-ticker.C:
             flush()
         }
@@ -100,21 +91,22 @@ func (r *Recorder) Run(ctx context.Context) {
 }
 ```
 
-**批量 INSERT 的 SQL**：
+批量 INSERT 的 SQL：
 
 ```sql
 INSERT INTO usage_logs (
-  request_id, user_id, token_id, channel_id, protocol, model,
-  is_stream, prompt_tokens, completion_tokens, status_code,
-  end_reason, latency_ms, first_token_ms, upstream_error, created_at
+  request_id, user_id, token_id, channel_id, entry_protocol, kind,
+  model, upstream_model, is_stream, prompt_tokens, completion_tokens,
+  status_code, error_code, end_reason, latency_ms, first_token_ms,
+  retry_count, upstream_error, created_at
 ) VALUES
-  ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15),
-  ($16,$17, ...)
+  ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19),
+  ($20,$21, ...)
 ```
 
-一次 100 行约 2–5ms，远快于 100 次单行插入（约 100–300ms）。
+一次 100 行约 2–5ms，远快于 100 次单行插入。
 
-### 落盘兜底
+### 1.4 落盘兜底
 
 DB 写入失败时，把记录写到本地文件：
 
@@ -138,23 +130,40 @@ func (r *Recorder) fallbackToFile(batch []UsageRecord) {
 }
 ```
 
-**恢复任务**：启动时扫描 fallback 文件，尝试重新写入 DB，成功后删除文件。
+**恢复任务**：启动时扫描 fallback 文件，尝试重新写入 DB，成功后删除文件。写入前按 `request_id` 去重，避免重复计数。
 
 **注意**：落盘也可能失败（磁盘满）。这时只能记日志并放弃——不要让网关因为统计失败而不可用。
 
 ## 2. 查询路径
 
-### 2.1 汇总查询
+### 2.1 权限范围
+
+所有查询都接受一个 `scopeUserID`：
+
+- 普通用户：强制 `scopeUserID = 当前用户 ID`，忽略客户端传的 `user_id`
+- admin：`scopeUserID = 0` 表示全量；传了 `user_id` 则按该用户过滤
+
+**这条规则在 handler 层强制注入，不能依赖前端传参。**
+
+### 2.2 汇总查询
 
 ```go
 func (s *Store) UsageSummary(
     ctx context.Context,
     start, end time.Time,
     groupBy string,
+    scopeUserID int64,
 ) (*SummaryResult, error) {
     // groupBy 白名单校验，防 SQL 注入
-    valid := map[string]bool{"model": true, "channel": true, "user": true, "protocol": true}
-    if !valid[groupBy] {
+    columns := map[string]string{
+        "model":          "model",
+        "channel":        "channel_id",
+        "user":           "user_id",
+        "entry_protocol": "entry_protocol",
+        "kind":           "kind",
+    }
+    col, ok := columns[groupBy]
+    if !ok {
         return nil, ErrInvalidGroupBy
     }
 
@@ -164,158 +173,174 @@ func (s *Store) UsageSummary(
           count(*) AS requests,
           coalesce(sum(prompt_tokens), 0) AS prompt_tokens,
           coalesce(sum(completion_tokens), 0) AS completion_tokens,
-          count(*) FILTER (WHERE status_code >= 400) AS errors,
+          count(*) FILTER (WHERE status_code >= 400 OR end_reason IN ('error', 'incomplete')) AS errors,
           coalesce(avg(latency_ms), 0) AS avg_latency_ms
         FROM usage_logs
         WHERE created_at >= $1 AND created_at < $2
+          AND ($3 = 0 OR user_id = $3)
         GROUP BY %s
         ORDER BY requests DESC
         LIMIT 100
-    `, groupBy, groupBy)
+    `, col, col)
 
     // ... 执行并组装结果
 }
 ```
 
-**注意**：`groupBy` 必须用白名单，不能直接拼用户输入。
+**注意**：`groupBy` 必须先映射到固定列名，不能直接拼用户输入。
 
-### 2.2 时间序列
+**错误口径**：`errors` 统计 `status_code >= 400` 或 `end_reason` 为 `error` / `incomplete` 的请求；`client_gone` 不计为错误。这样流式响应"HTTP 200 但中途出错"也能被仪表盘看见。
+
+### 2.3 时间序列
 
 ```go
-func (s *Store) UsageTimeseries(
-    ctx context.Context,
-    start, end time.Time,
-    interval string,
-    model string,
-) ([]TimeseriesPoint, error) {
-    var trunc string
+func (s *Store) UsageTimeseries(ctx, start, end, interval, model, channelID, scopeUserID) {
     switch interval {
     case "hour":
-        trunc = "hour"
+        // 已完成的整点读 usage_hourly；当前小时回落明细表
+        return s.timeseriesHybrid(ctx, start, end, "hour", ...)
     case "day":
-        trunc = "day"
+        // 已完成的天由 usage_hourly 聚合；当前天回落明细表
+        return s.timeseriesHybrid(ctx, start, end, "day", ...)
     default:
         return nil, ErrInvalidInterval
     }
-
-    query := fmt.Sprintf(`
-        SELECT
-          date_trunc('%s', created_at) AS bucket,
-          count(*) AS requests,
-          coalesce(sum(prompt_tokens), 0) AS prompt_tokens,
-          coalesce(sum(completion_tokens), 0) AS completion_tokens,
-          count(*) FILTER (WHERE status_code >= 400) AS errors
-        FROM usage_logs
-        WHERE created_at >= $1 AND created_at < $2
-          AND ($3 = '' OR model = $3)
-        GROUP BY bucket
-        ORDER BY bucket
-    `, trunc)
-
-    // ...
 }
 ```
 
-**性能注意**：按 `hour` 聚合 7 天的数据，如果每天 100 万请求，要扫 700 万行。这时应该读 `usage_hourly` 预聚合表。
+**数据源选择**：
 
-### 2.3 明细查询
+| 范围 | 数据源 |
+|---|---|
+| 已完成的整点 | `usage_hourly` |
+| 当前小时 | `usage_logs` |
+| 已完成的天 | `usage_hourly` 按天聚合 |
+| 当前天 | `usage_logs` |
+
+边界必须精确：`usage_hourly` 的 bucket 是 `date_trunc('hour', created_at)`；查询范围包含当前小时时，不能用预聚合数据替代。
+
+### 2.4 明细查询
 
 ```go
-func (s *Store) UsageLogs(
-    ctx context.Context,
-    filter UsageLogFilter,
-) ([]UsageLog, int64, error) {
+func (s *Store) UsageLogs(ctx context.Context, filter UsageLogFilter) ([]UsageLog, int64, error) {
     // 1. 先查总数
     // 2. 再查分页数据
     // 3. 两个查询共享相同的 WHERE 条件
 }
 ```
 
-**分页**：用 `OFFSET/LIMIT`。数据量大时用 keyset 分页（`WHERE id < last_id`），但本期不需要。
+支持过滤：`start/end`、`request_id`、`model`、`channel_id`、`status`（success/error）、`scopeUserID`。
+
+**分页**：用 `OFFSET/LIMIT`。数据量大时再改 keyset 分页（`WHERE id < last_id`），本期不做。
 
 ## 3. 预聚合
 
-### 3.1 何时启用
+### 3.1 usage_hourly
 
-| 条件 | 动作 |
-|---|---|
-| `usage_logs` < 1000 万行 | 直接查明细表 |
-| `usage_logs` ≥ 1000 万行 | 启用 `usage_hourly` |
-| 时间序列查询 > 1s | 启用 `usage_hourly` |
-
-**不要提前建这张表**——它会增加写入复杂度和存储。
-
-### 3.2 聚合任务
-
-```go
-func (a *Aggregator) Run(ctx context.Context) {
-    ticker := time.NewTicker(time.Minute)
-    defer ticker.Stop()
-
-    for {
-        select {
-        case <-ctx.Done():
-            return
-        case <-ticker.C:
-            // 聚合上一小时的数据
-            end := time.Now().UTC().Truncate(time.Hour)
-            start := end.Add(-time.Hour)
-            if err := a.aggregate(ctx, start, end); err != nil {
-                a.logger.Error("aggregate usage failed", "err", err)
-            }
-        }
-    }
-}
-```
-
-**幂等性**：用 `ON CONFLICT DO UPDATE`，重复跑不会重复累加。
+从第一版启用。聚合任务每分钟跑一次，把**上一个完整小时**的数据汇总进来：
 
 ```sql
-INSERT INTO usage_hourly (bucket, model, channel_id, protocol, requests, prompt_tokens, completion_tokens, errors, latency_sum_ms)
+INSERT INTO usage_hourly (
+  bucket, model, channel_id, entry_protocol, kind,
+  requests, prompt_tokens, completion_tokens,
+  errors, latency_sum_ms, latency_count
+)
 SELECT
-  date_trunc('hour', created_at),
-  model, channel_id, protocol,
+  date_trunc('hour', created_at) AS bucket,
+  model, channel_id, entry_protocol, kind,
   count(*),
   coalesce(sum(prompt_tokens), 0),
   coalesce(sum(completion_tokens), 0),
-  count(*) FILTER (WHERE status_code >= 400),
-  coalesce(sum(latency_ms), 0)
+  count(*) FILTER (WHERE status_code >= 400 OR end_reason IN ('error', 'incomplete')),
+  coalesce(sum(latency_ms), 0),
+  count(latency_ms)
 FROM usage_logs
 WHERE created_at >= $1 AND created_at < $2
-GROUP BY 1, 2, 3, 4
-ON CONFLICT (bucket, model, channel_id, protocol) DO UPDATE SET
+GROUP BY 1, 2, 3, 4, 5
+ON CONFLICT (bucket, model, channel_id, entry_protocol, kind) DO UPDATE SET
   requests          = EXCLUDED.requests,
   prompt_tokens     = EXCLUDED.prompt_tokens,
   completion_tokens = EXCLUDED.completion_tokens,
   errors            = EXCLUDED.errors,
-  latency_sum_ms    = EXCLUDED.latency_sum_ms;
+  latency_sum_ms    = EXCLUDED.latency_sum_ms,
+  latency_count     = EXCLUDED.latency_count;
 ```
 
-### 3.3 查询时选择数据源
+**幂等性**：`ON CONFLICT DO UPDATE` 用 `EXCLUDED` 覆盖，不是累加；重复跑不会重复计数。
+
+**延迟数据**：异步写入可能让某条记录晚于聚合任务到达。聚合任务每次回看**上一个小时和上上个小时**（两小时窗口），用覆盖写修正迟到数据。更早的迟到记录概率极低，接受误差。
+
+### 3.2 查询当前小时
+
+当前小时还没聚合，必须读明细表。实现上按 bucket 边界拆分查询：
 
 ```go
-func (s *Store) Timeseries(ctx, start, end, interval) {
-    // 如果查询范围完全在已聚合的时间段内 → 读 usage_hourly
-    if end.Before(time.Now().Truncate(time.Hour)) && interval == "hour" {
-        return s.timeseriesFromHourly(ctx, start, end)
+func (s *Store) timeseriesHybrid(ctx, start, end, trunc, ...) {
+    now := time.Now().UTC()
+    currentBucket := now.Truncate(time.Hour)
+    if trunc == "day" {
+        currentBucket = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
     }
-    // 否则读明细表（可能包含当前小时未聚合的数据）
-    return s.timeseriesFromLogs(ctx, start, end)
+
+    // 1. [start, min(end, currentBucket)) 读 usage_hourly
+    // 2. [max(start, currentBucket), end) 读 usage_logs
+    // 3. 合并相同 bucket 的结果
 }
 ```
 
-**注意边界**：当前小时的数据还没聚合，必须读明细表。
+## 4. 为规则引擎提供用量快照
 
-## 4. 分区管理
+`usage_percent` 规则需要"某渠道在日/周/月周期内的用量"。这部分由 `usage` 包计算，`rules` 包通过接口读取，避免循环依赖。
+
+```go
+// internal/rules/usage_provider.go
+type UsageProvider interface {
+    // ChannelUsage 返回指定渠道、模型、基准与周期的已用量和快照时间。
+    // model 仅在 basis=channel_model 时参与统计；timezone 决定周期边界。
+    ChannelUsage(channelID int64, model, basis, period, timezone string, now time.Time) (used int64, updatedAt time.Time, ok bool)
+}
+```
+
+`usage` 包实现该接口，并在内存中维护快照：
+
+```go
+type UsageSnapshot struct {
+    // key: channelID|basis|model|period|timezone
+    items   map[string]UsageItem
+    builtAt time.Time
+}
+
+var snapshot atomic.Pointer[UsageSnapshot]
+```
+
+**刷新频率**：60 秒。SQL 示例（`basis=channel_total`、`metric=tokens`、`period=day`）：
+
+```sql
+SELECT
+  channel_id,
+  coalesce(sum(prompt_tokens + completion_tokens), 0) AS used
+FROM usage_logs
+WHERE created_at >= $1 AND created_at < $2
+GROUP BY channel_id;
+```
+
+- `basis=channel_total`：按渠道汇总，不加模型条件
+- `basis=channel_model`：在上面的 SQL 基础上加 `AND model = $3`，快照 key 也带 model
+- `basis=custom`：分母用规则里的 `baseline`，`used` 仍按上述维度统计
+- `period` 按配置时区的自然日/周/月开始时间计算
+
+**快照过期**：`rules` 读取时若 `now - updatedAt > 5min`，该规则**放行并告警**（fail-open）。统计故障不应导致所有渠道被熔断。
+
+**为什么不用实时查询**：`usage_percent` 是分钟级精度就够的准入判断；每请求查一次聚合 SQL 会打爆 DB。60 秒快照是刻意的取舍。
+
+## 5. 分区管理
 
 ```go
 func (m *PartitionManager) Run(ctx context.Context) {
-    // 启动时立即执行一次
-    m.ensurePartitions(ctx)
+    m.ensurePartitions(ctx)   // 启动时立即执行
 
     ticker := time.NewTicker(24 * time.Hour)
     defer ticker.Stop()
-
     for {
         select {
         case <-ctx.Done():
@@ -326,46 +351,14 @@ func (m *PartitionManager) Run(ctx context.Context) {
         }
     }
 }
-
-func (m *PartitionManager) ensurePartitions(ctx context.Context) error {
-    now := time.Now().UTC()
-    for i := 0; i < 3; i++ {  // 提前建 3 个月
-        start := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, i, 0)
-        end := start.AddDate(0, 1, 0)
-        name := fmt.Sprintf("usage_logs_%s", start.Format("2006_01"))
-
-        sql := fmt.Sprintf(`
-            CREATE TABLE IF NOT EXISTS %s
-            PARTITION OF usage_logs
-            FOR VALUES FROM ('%s') TO ('%s')
-        `, name, start.Format("2006-01-02"), end.Format("2006-01-02"))
-
-        if _, err := m.db.ExecContext(ctx, sql); err != nil {
-            return fmt.Errorf("create partition %s: %w", name, err)
-        }
-    }
-    return nil
-}
-
-func (m *PartitionManager) dropOldPartitions(ctx context.Context) error {
-    cutoff := time.Now().UTC().AddDate(0, 0, -90)  // 保留 90 天
-
-    rows, err := m.db.QueryContext(ctx, `
-        SELECT tablename FROM pg_tables
-        WHERE tablename LIKE 'usage_logs_%'
-          AND tablename != 'usage_logs'
-    `)
-    // ... 解析分区名里的年月，与 cutoff 比较
-    // ... 执行 DROP TABLE
-}
 ```
 
-**注意**：
-
-- `CREATE TABLE IF NOT EXISTS ... PARTITION OF` 是幂等的，重复执行无副作用
+- 启动时确保当前月和后两个月分区存在
+- `CREATE TABLE IF NOT EXISTS ... PARTITION OF` 幂等
+- 保留 90 天：对整月早于 cutoff 的分区执行 `DROP TABLE`
 - `DROP TABLE` 分区**不可逆**，执行前确认不需要归档
 
-## 5. 监控指标
+## 6. 监控指标
 
 | 指标 | 类型 | 说明 |
 |---|---|---|
@@ -374,23 +367,30 @@ func (m *PartitionManager) dropOldPartitions(ctx context.Context) error {
 | `weirgate_usage_batch_flush_total` | Counter | 批量写入次数（按成功/失败分） |
 | `weirgate_usage_batch_size` | Histogram | 每批的行数分布 |
 | `weirgate_usage_fallback_file_total` | Counter | 落盘兜底次数 |
+| `weirgate_usage_aggregate_total` | Counter | 预聚合任务次数（按成功/失败分） |
+| `weirgate_usage_snapshot_age_seconds` | Gauge | `usage_percent` 快照年龄 |
 
 **告警阈值**：
 
 - `usage_dropped_total > 0` 持续 5 分钟 → channel 容量不足或 DB 太慢
 - `usage_batch_flush_total{status="error"} > 0` → DB 写入有问题
 - `usage_fallback_file_total > 0` → 已进入降级模式
+- `usage_snapshot_age_seconds > 300` → `usage_percent` 规则已 fail-open
 
-## 6. 常见陷阱
+## 7. 常见陷阱
 
 | 陷阱 | 后果 | 避免方式 |
 |---|---|---|
 | 同步写 usage_logs | 每请求 +5ms 延迟 | 异步 channel |
 | channel 满时阻塞 | 请求卡住 | 丢弃 + 计数 |
-| `groupBy` 直接拼 SQL | SQL 注入 | 白名单校验 |
-| 提前建 `usage_hourly` | 增加复杂度，数据量小时无收益 | 按阈值启用 |
-| 聚合任务不幂等 | 重复累加，数据虚高 | `ON CONFLICT DO UPDATE` |
-| 查询当前小时却读 `usage_hourly` | 数据缺失 | 判断边界，当前小时读明细 |
+| `groupBy` 直接拼 SQL | SQL 注入 | 白名单映射到固定列名 |
+| 每个重试写一条记录 | 用量虚高 | 每请求只写一条，`retry_count` 记次数 |
+| 聚合任务只回看一小时 | 迟到数据丢失 | 回看两小时，覆盖写 |
+| 聚合任务用累加而不是覆盖 | 重复跑数据虚高 | `ON CONFLICT DO UPDATE` + `EXCLUDED` |
+| 查询当前小时却读 `usage_hourly` | 数据缺失 | 边界拆分，当前 bucket 读明细 |
+| `usage_percent` 每请求查聚合 SQL | DB 被打爆 | 60s 内存快照 |
+| 快照过期仍按旧值熔断 | 统计故障导致全渠道停用 | fail-open + 告警 |
+| 普通用户查询不带 user_id | 越权看到他人用量 | handler 强制注入 |
 | `DROP PARTITION` 前没归档 | 数据永久丢失 | 先导出再删 |
 | 落盘文件不清理 | 磁盘占满 | 恢复后删除 |
 
@@ -400,4 +400,5 @@ func (m *PartitionManager) dropOldPartitions(ctx context.Context) error {
 
 | 日期 | 变更 |
 |---|---|
-| 2026-11-05 | 初稿 |
+| 2026-11-05 | 初稿（工程版：7 表、usage_hourly 按阈值启用） |
+| 2026-11-05 | 收敛：预聚合默认启用、每请求一条记录、权限范围、usage_percent 快照供给、迟到数据修正 |

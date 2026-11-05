@@ -196,7 +196,8 @@ func (n *SlackNotifier) Send(ctx context.Context, msg Message) error {
 | `usage_hourly` | 每小时整点 | 上一小时的总请求、token、Top 模型、Top 渠道、错误率 |
 | `usage_daily` | 每天 0 点 | 昨天的汇总 + 与前一天的对比 |
 | `error_rate` | 5 分钟窗口错误率 > 阈值 | 错误率、Top 错误码、涉及渠道 |
-| `channel_circuit` | 渠道熔断打开/恢复 | 渠道名、失败原因、持续时长 |
+| `channel_circuit` | `cooldown` 规则打开/半开/恢复 | 渠道名、触发条件（连续失败/失败率）、冷却时长 |
+| `rule_trigger` | `time_window` / `usage_percent` / `reject` 等规则开始跳过或拒绝 | 渠道、规则类型、动作、生效时段 |
 
 ### 3.1 用量汇总消息
 
@@ -234,17 +235,36 @@ func (n *SlackNotifier) Send(ctx context.Context, msg Message) error {
 
 ```markdown
 **渠道熔断**：openai-primary
-**原因**：连续 5 次失败
+**原因**：连续 5 次失败（cooldown 规则）
 **首次失败**：14:22:01
-**熔断时长**：60s
+**冷却时长**：300s
+**当前状态**：打开（半开探测将在 14:27:01 进行）
 
 **最近错误**
 upstream returned 503: Service Unavailable
 ```
 
+### 3.4 规则触发
+
+```markdown
+**规则触发**：openai-primary
+**规则**：usage_percent（渠道日用量达到 80%）
+**动作**：跳过该渠道
+**生效时间**：2026-11-05 14:30
+**当前用量**：8.12M / 10.00M tokens
+```
+
+> 规则触发类通知只发给 admin（影响面涉及共享池）。`cooldown` 同样只发 admin；用量汇总可配置发给全部或仅 admin。
+
+### 3.5 通知权限
+
+- `notify_settings` 的增删改**仅 admin**，变更写 `audit_logs`
+- 汇总数据是全量的，不包含普通用户的私有请求内容
+- 消息里只出现渠道名、模型名、聚合指标；不出现 `base_url`、`api_key`、用户邮箱
+
 ## 4. 配置
 
-`notify_settings` 表：
+`notify_settings` 表（仅 admin 可读写，变更写 `audit_logs`）：
 
 ```sql
 INSERT INTO notify_settings (scene, channel, enabled, config) VALUES
@@ -366,8 +386,10 @@ func (d *Dispatcher) SendThrottled(
 | 场景 | 窗口 |
 |---|---|
 | `usage_hourly` | 不需要（每小时本来就一次） |
+| `usage_daily` | 不需要（每天一次） |
 | `error_rate` | 5 分钟 |
 | `channel_circuit` | 10 分钟 |
+| `rule_trigger` | 10 分钟 |
 
 **Redis 故障时**：不节流，宁可多发。漏报告警比重复告警更危险。
 
@@ -441,4 +463,5 @@ var (
 
 | 日期 | 变更 |
 |---|---|
-| 2026-11-05 | 初稿 |
+| 2026-11-05 | 初稿（工程版） |
+| 2026-11-05 | 收敛：接入规则引擎场景（cooldown / rule_trigger）、通知配置仅 admin、补充权限与脱敏边界 |

@@ -10,37 +10,50 @@
 https://<host>/
 ```
 
-所有 AI 协议接口在 `/v1` 下；管理接口在 `/api` 下。
+- AI 协议接口在 `/v1` 下
+- 管理接口在 `/api` 下
+- 前端静态资源在 `/`（非 `/api`、非 `/v1` 的路径回落到 `index.html`）
 
 ### 认证
 
-AI 协议接口使用 Bearer Token：
+**AI 协议接口**（`/v1/*`）使用 Bearer Token：
 
 ```http
 Authorization: Bearer sk-xxxxxxxxxxxxxxxx
 ```
 
-管理接口使用独立的 Admin Token（环境变量配置）：
+**管理接口**（`/api/*`）使用 OIDC 登录后的会话 Cookie：
 
 ```http
-Authorization: Bearer <ADMIN_TOKEN>
+Cookie: weirgate_session=<opaque-session-id>
 ```
+
+会话 Cookie 属性：`HttpOnly; Secure; SameSite=Lax; Path=/`。会话数据存 Redis，默认 7 天滑动过期。
+
+**CSRF**：所有改变状态的 `/api/*` 请求（POST/PUT/DELETE）必须满足以下之一：
+
+- `Origin` 头存在且与网关自己的 Origin 一致
+- 或 `X-CSRF-Token` 头与 `weirgate_csrf` Cookie 的值一致（双提交）
+
+不满足返回 403 `csrf_rejected`。
 
 ### 请求头
 
 | Header | 必需 | 说明 |
 |---|---|---|
-| `Authorization` | ✅ | `Bearer <token>` |
+| `Authorization` | `/v1/*` 必需 | `Bearer <token>` |
+| `Cookie` | `/api/*` 必需 | 会话 Cookie |
 | `Content-Type` | ✅ | `application/json` |
 | `X-Request-Id` | ❌ | 客户端可自带；不传则服务端生成 |
+| `X-CSRF-Token` | 写操作二选一 | 与 CSRF Cookie 一致 |
 
 ### 响应头
 
 | Header | 说明 |
 |---|---|
 | `X-Request-Id` | 回显或新生成的请求 ID，用于排查 |
-| `X-Weirgate-Channel` | 实际服务的渠道 ID（便于排查，**不暴露渠道名**） |
-| `X-Weirgate-Attempts` | 尝试次数（1 表示未重试） |
+| `X-Weirgate-Channel` | 实际服务的渠道 ID（**不暴露渠道名、base_url、key**） |
+| `X-Weirgate-Attempts` | 上游尝试次数（1 表示未重试） |
 
 ### 统一错误格式
 
@@ -69,19 +82,36 @@ Authorization: Bearer <ADMIN_TOKEN>
 }
 ```
 
+**管理接口**：
+
+```json
+{
+  "success": false,
+  "error": {
+    "code": "forbidden",
+    "message": "only the channel owner or an admin can modify this channel"
+  }
+}
+```
+
 ### 错误码映射
 
 | 网关错误码 | HTTP Status | OpenAI `type` | Claude `type` |
 |---|---|---|---|
 | `invalid_request` | 400 | `invalid_request_error` | `invalid_request_error` |
+| `context_limit_exceeded` | 400 | `invalid_request_error` | `invalid_request_error` |
 | `unauthorized` | 401 | `authentication_error` | `authentication_error` |
-| `model_not_found` | 404 | `invalid_request_error` | `invalid_request_error` |
+| `forbidden` | 403 | `permission_error` | `permission_error` |
+| `csrf_rejected` | 403 | `permission_error` | `permission_error` |
+| `model_not_found` | 404 | `invalid_request_error` | `not_found_error` |
 | `rate_limited` | 429 | `rate_limit_error` | `rate_limit_error` |
+| `rule_rejected` | 可配置 | `api_error` | `api_error` |
+| `conversion_error` | 500 | `server_error` | `api_error` |
 | `channel_unavailable` | 503 | `server_error` | `api_error` |
 | `upstream_error` | 502 | `server_error` | `api_error` |
 | `upstream_timeout` | 504 | `server_error` | `api_error` |
 
-**透传原则**：如果上游返回了结构化错误，且状态码是 4xx，尽量原样透传上游的 `error` 体，只补 `code` 字段。5xx 则用网关自己的格式，避免泄露上游内部信息。
+**透传原则**：上游返回结构化错误且状态码是 4xx 时，尽量原样透传上游 `error` 体，只补 `code` 字段。5xx 用网关自己的格式，避免泄露上游内部信息。上游错误可能来自与入口不同的协议，必须先转换成本文定义的格式。
 
 ---
 
@@ -134,7 +164,7 @@ Authorization: Bearer <ADMIN_TOKEN>
 | `tools` | 可选；数组长度 ≤ 128 |
 | `tools[].type` | 若省略，服务端补 `"function"`；若显式提供必须是 `function` 或 `custom` |
 
-> **注意**：`max_tokens` 必须有上界。无界数值会进入上游计价和用量统计，造成溢出或异常计费。这是 new-api 踩过的坑，见其 `relay/helper/valid_request.go` 的 `maxTokensLimit`。
+> **注意**：`max_tokens` 必须有上界。无界数值会进入上游用量统计，造成溢出或异常。这是 new-api 踩过的坑。
 
 **非流式响应**
 
@@ -174,9 +204,11 @@ data: [DONE]
 ```
 
 **流式规则**：
+
 - 必须以 `data: [DONE]` 结束（除非上游异常中断）
 - 若上游中断，转发已完成的部分，然后关闭连接（**不补 `[DONE]`**）
 - 若客户端断开，立即停止转发并释放上游连接
+- 跨协议互转时，由网关按入口协议重新渲染事件序列（见 [06-streaming.md](06-streaming.md)）
 
 ### 2.2 POST /v1/embeddings
 
@@ -210,9 +242,11 @@ data: [DONE]
 }
 ```
 
+**跨协议限制**：Claude 没有 embeddings 能力。若该模型只由 Claude 渠道提供，调度时跳过这些渠道；全部跳过则返回 `model_not_found`。OpenAI 入口的 embeddings 可以转发到 OpenAI 兼容或 Gemini 上游。
+
 ### 2.3 GET /v1/models
 
-返回当前 Token 所属分组可用的模型列表。
+返回当前可用的对外模型列表（来自 `abilities`，不区分渠道）。
 
 ```json
 {
@@ -224,7 +258,7 @@ data: [DONE]
 }
 ```
 
-**实现要点**：从 `abilities` 表查 `(group_name, enabled=true)` 的模型，去重后返回。**不暴露渠道信息**。
+**实现要点**：从 `abilities` 表查 `enabled=true` 的模型，去重后返回。**不暴露渠道信息、不暴露 model_mapping 的上游名**。
 
 ---
 
@@ -266,7 +300,7 @@ data: [DONE]
 | `max_tokens` | **必填**（Claude 协议要求）；`[1, 65536]` |
 | `messages` | 必填；长度 ≤ 10000；`role` 只能是 `user` / `assistant` |
 | `messages` 首条 | 必须是 `user` |
-| `messages` 交替 | 必须 user/assistant 交替（连续同角色需合并，见下） |
+| `messages` 交替 | 必须 user/assistant 交替（连续同角色由网关合并，见下） |
 | `system` | 可选；字符串或 content block 数组 |
 | `tools` | 可选；长度 ≤ 128 |
 
@@ -309,20 +343,61 @@ event: message_stop
 data: {"type":"message_stop"}
 ```
 
-**流式规则**：必须按上述事件顺序输出；`message_stop` 是终止事件。
+**流式规则**：必须按上述事件顺序输出；`message_stop` 是终止事件。跨协议互转时由网关重新生成事件序列。
 
 ---
 
-## 4. 管理接口
+## 4. 认证接口
 
-所有管理接口需要 `Authorization: Bearer <ADMIN_TOKEN>`。
+### 4.1 GET /api/auth/login
 
-### 4.1 渠道管理
+浏览器跳转入口。生成 `state`、`nonce`、PKCE `code_verifier`，302 到 IdP 授权端点。
+
+```
+GET /api/auth/login?redirect=/channels
+```
+
+`redirect` 只允许站内相对路径（防止开放重定向）。
+
+### 4.2 GET /api/auth/callback
+
+IdP 回调。校验 `state`、用 `code` 换 token、验证 ID Token（签名、`iss`、`aud`、`exp`、`nonce`），创建/更新 `users`，写 Redis 会话，设置会话 Cookie 和 `weirgate_csrf` Cookie（非 HttpOnly，供前端读取做双提交），302 到 `redirect`。
+
+失败返回 401 并渲染一个最小错误页，不泄露 IdP 返回的敏感信息。
+
+### 4.3 POST /api/auth/logout
+
+删除 Redis 会话并清除 Cookie。需要 CSRF 校验。
+
+### 4.4 GET /api/auth/me
+
+```json
+{
+  "success": true,
+  "data": {
+    "id": 1,
+    "name": "Alice",
+    "email": "alice@example.com",
+    "role": "admin",
+    "created_at": "2026-11-01T00:00:00Z"
+  }
+}
+```
+
+`role` 取值 `user` / `admin`。
+
+---
+
+## 5. 管理接口
+
+所有 `/api/*` 接口需要有效会话。标注 **admin** 的接口还要求 `role=admin`，否则返回 403。
+
+### 5.1 渠道管理
 
 #### GET /api/channels
 
 ```
-GET /api/channels?group=default&status=1&page=1&page_size=50
+GET /api/channels?type=openai&model=gpt-4o&status=1&mine=1&page=1&page_size=50
 ```
 
 **响应**
@@ -334,16 +409,18 @@ GET /api/channels?group=default&status=1&page=1&page_size=50
     "items": [
       {
         "id": 1,
+        "owner_id": 1,
+        "owner_name": "Alice",
         "name": "openai-primary",
-        "protocol": "openai",
-        "base_url": "https://api.openai.com",
+        "type": "openai",
         "models": ["gpt-4o", "gpt-4o-mini"],
-        "group_name": "default",
         "priority": 10,
         "weight": 100,
         "status": 1,
+        "health": "ok",
         "created_at": "2026-11-01T00:00:00Z",
-        "updated_at": "2026-11-01T00:00:00Z"
+        "updated_at": "2026-11-01T00:00:00Z",
+        "can_edit": true
       }
     ],
     "total": 1,
@@ -353,18 +430,28 @@ GET /api/channels?group=default&status=1&page=1&page_size=50
 }
 ```
 
-**注意**：`api_key` 字段**永远不返回**。
+**字段可见性**：
+
+| 字段 | 普通用户 | owner / admin |
+|---|---|---|
+| `name` / `type` / `models` / `priority` / `weight` / `status` / `health` | ✅ | ✅ |
+| `base_url` / `model_mapping` | ❌ | ✅ |
+| `api_key` | ❌（永远不返回） | ❌（永远不返回） |
+
+`can_edit` 表示当前用户是否有权修改。
 
 #### POST /api/channels
+
+**任何登录用户**都可以添加渠道，渠道进入共享池。
 
 ```json
 {
   "name": "openai-primary",
-  "protocol": "openai",
-  "base_url": "https://api.openai.com",
+  "type": "openai",
+  "base_url": "https://api.openai.com/v1",
   "api_key": "sk-...",
   "models": ["gpt-4o", "gpt-4o-mini"],
-  "group_name": "default",
+  "model_mapping": {"gpt-4o": "gpt-4o-2024-08-06"},
   "priority": 10,
   "weight": 100,
   "status": 1
@@ -375,28 +462,31 @@ GET /api/channels?group=default&status=1&page=1&page_size=50
 
 | 字段 | 规则 |
 |---|---|
-| `name` | 必填，唯一，长度 ≤ 128 |
-| `protocol` | 必须是 `openai` 或 `claude` |
-| `base_url` | 必填，必须是合法 URL，且 scheme 为 `http`/`https` |
+| `name` | 必填，全局唯一，长度 ≤ 128 |
+| `type` | `openai` / `claude` / `gemini` |
+| `base_url` | 必填，合法 `http`/`https` URL，且是完整 API 根路径（含版本段） |
 | `api_key` | 必填，长度 ≥ 8 |
 | `models` | 必填，非空数组，每项长度 ≤ 255 |
-| `group_name` | 可选，默认 `default` |
+| `model_mapping` | 可选；对象；key 必须存在于 `models` |
 | `priority` | 可选，默认 0 |
 | `weight` | 可选，默认 0，范围 `[0, 1000]` |
+| `status` | 可选，默认 1 |
 
-**创建成功后**：写入 `channels` 表 + 同步写入 `abilities` 表（每个 model 一行）+ 触发缓存重建。
+**创建成功后**：同一事务写 `channels` + `abilities` + `audit_logs`；提交后触发缓存重建。
 
 #### PUT /api/channels/:id
 
-同 POST，但所有字段可选。**特殊规则**：若 `api_key` 传空字符串，表示不修改原 key。
+owner 或 admin。字段同 POST，但所有字段可选。**特殊规则**：`api_key` 传空字符串表示不修改原 key。
+
+修改 `models` / `priority` / `weight` 时，同一事务内重建该渠道的 `abilities`。
 
 #### DELETE /api/channels/:id
 
-软删除（`status = 2`），同时把 `abilities.enabled` 置为 `false`。**不物理删除**，保留历史用量关联。
+owner 或 admin。软删除（`status = 2`），同时把 `abilities.enabled` 置为 `false`。**不物理删除**，保留历史用量关联。
 
 #### POST /api/channels/:id/test
 
-测试渠道连通性。
+owner 或 admin。测试渠道连通性。
 
 ```json
 {
@@ -414,17 +504,86 @@ GET /api/channels?group=default&status=1&page=1&page_size=50
     "ok": true,
     "latency_ms": 412,
     "model": "gpt-4o",
-    "upstream_model": "gpt-4o",
+    "upstream_model": "gpt-4o-2024-08-06",
     "error": null
   }
 }
 ```
 
-**实现要点**：走完整的 relay 流程，但**不写 usage_logs**（测试请求不算业务流量）。用一个内部标记区分。
+**实现要点**：走完整的 relay 流程（含协议转换），但**不写 usage_logs**、不参与规则统计。用一个内部标记区分。
 
-### 4.2 令牌管理
+#### GET /api/models
+
+登录用户可用。返回当前 `abilities` 中启用的对外模型列表，供面板的渠道/规则表单选择。
+
+```json
+{
+  "success": true,
+  "data": {
+    "items": ["gpt-4o", "claude-sonnet-4-6", "gemini-2.5-pro"]
+  }
+}
+```
+
+与 `/v1/models` 的区别：走会话鉴权，不暴露渠道信息。
+
+### 5.2 渠道规则
+
+规则**读取权限：任意登录用户**（共享池透明，便于理解为什么某渠道被跳过）；**写入权限：渠道 owner 或 admin**。所有变更写 `audit_logs`。
+
+#### GET /api/channels/:id/rules
+
+```json
+{
+  "success": true,
+  "data": {
+    "items": [
+      {
+        "id": 3,
+        "channel_id": 1,
+        "rule_type": "concurrency",
+        "config": {"limit": 8, "action": "queue", "queue_timeout_seconds": 5},
+        "enabled": true,
+        "created_by": 1,
+        "created_at": "2026-11-01T00:00:00Z",
+        "updated_at": "2026-11-01T00:00:00Z"
+      }
+    ]
+  }
+}
+```
+
+#### POST /api/channels/:id/rules
+
+```json
+{
+  "rule_type": "cooldown",
+  "config": {
+    "consecutive_failures": 5,
+    "failure_rate": 0.5,
+    "min_requests": 10,
+    "window_seconds": 60,
+    "cooldown_seconds": 300
+  },
+  "enabled": true
+}
+```
+
+**校验**：`rule_type` 必须是六种之一；`config` 按类型校验（见 [04-channel-scheduling.md](04-channel-scheduling.md#62-各规则的-config)）。非法配置返回 400，不落库。
+
+#### PUT /api/rules/:id
+
+更新 `config` / `enabled`。规则类型不可改（改类型等价于删除新建）。
+
+#### DELETE /api/rules/:id
+
+物理删除。删除后触发缓存重建。
+
+### 5.3 令牌管理
 
 #### GET /api/tokens
+
+返回当前用户的令牌。admin 可加 `user_id` 查询他人。
 
 ```json
 {
@@ -451,11 +610,12 @@ GET /api/channels?group=default&status=1&page=1&page_size=50
 
 ```json
 {
-  "user_id": 1,
   "name": "prod-key",
   "expires_at": "2027-01-01T00:00:00Z"
 }
 ```
+
+admin 可以额外传 `user_id` 为他人创建。
 
 **响应**（唯一一次返回明文 key）
 
@@ -471,13 +631,92 @@ GET /api/channels?group=default&status=1&page=1&page_size=50
 }
 ```
 
-**实现要点**：生成 32 字节随机串 → 拼成 `sk-` 前缀 → 计算 SHA-256 → 存哈希。明文只在响应里出现一次，**不落库、不写日志**。
+**实现要点**：生成 32 字节随机串 → 拼成 `sk-` 前缀 → 计算 SHA-256 → 存哈希。明文只在响应中出现一次，**不落库、不写日志**。
 
 #### DELETE /api/tokens/:id
 
-物理删除（令牌是可再生资源，不需要保留）。已发出的请求不受影响（鉴权在请求入口已完成）。
+本人或 admin。物理删除。已发出的请求不受影响（鉴权在请求入口已完成）。
 
-### 4.3 用量查询
+### 5.4 用户管理（admin）
+
+#### GET /api/users
+
+```
+GET /api/users?role=admin&status=1&page=1&page_size=50
+```
+
+#### PUT /api/users/:id/role
+
+```json
+{"role": "admin"}
+```
+
+**限制**：不能把最后一个 admin 降级；不能修改自己的角色（避免误操作锁死）。
+
+#### PUT /api/users/:id/status
+
+```json
+{"status": 2}
+```
+
+禁用用户后，其所有 token 立即失效（鉴权时检查 `users.status`）。不能禁用最后一个 admin。
+
+### 5.5 系统配置（admin）
+
+#### GET /api/settings
+
+返回所有配置项（key/value/updated_at/updated_by）。
+
+#### PUT /api/settings
+
+```json
+{"key": "relay.max_retries", "value": 2}
+```
+
+**校验**：key 必须在白名单内；value 按配置项类型校验；写入前校验，非法拒绝。写入后写 `audit_logs` 并立即重载配置快照（不等 30s）。
+
+#### GET /api/notify-settings
+
+admin。返回 `notify_settings` 全部记录。
+
+```json
+{
+  "success": true,
+  "data": {
+    "items": [
+      {
+        "id": 1,
+        "scene": "error_rate",
+        "channel": "feishu",
+        "enabled": true,
+        "config": {"threshold": 0.1},
+        "updated_at": "2026-11-01T00:00:00Z"
+      }
+    ]
+  }
+}
+```
+
+`config` 只含非敏感配置；Bot Token / webhook secret 仍走环境变量。
+
+#### PUT /api/notify-settings
+
+admin。按 `(scene, channel)` upsert。
+
+```json
+{
+  "scene": "error_rate",
+  "channel": "feishu",
+  "enabled": true,
+  "config": {"threshold": 0.1}
+}
+```
+
+`scene` 必须是 `usage_hourly` / `usage_daily` / `error_rate` / `channel_circuit` / `rule_trigger`；`channel` 必须是 `telegram` / `feishu` / `wecom` / `slack`。写入与 `audit_logs` 同事务。
+
+### 5.6 用量查询
+
+**权限**：普通用户只能查询自己的用量；admin 可以查全量或按 `user_id` 过滤。handler 层强制注入 `user_id`，不依赖客户端传参。
 
 #### GET /api/usage/summary
 
@@ -488,7 +727,8 @@ GET /api/usage/summary?start=2026-11-01T00:00:00Z&end=2026-11-02T00:00:00Z&group
 | 参数 | 规则 |
 |---|---|
 | `start` / `end` | 必填，RFC3339；跨度 ≤ 31 天 |
-| `group_by` | 可选：`model` / `channel` / `user` / `protocol`；默认 `model` |
+| `group_by` | 可选：`model` / `channel` / `user` / `entry_protocol` / `kind`；默认 `model` |
+| `user_id` | 可选，仅 admin 有效 |
 
 **响应**
 
@@ -505,52 +745,52 @@ GET /api/usage/summary?start=2026-11-01T00:00:00Z&end=2026-11-02T00:00:00Z&group
       "avg_latency_ms": 823
     },
     "items": [
-      {"key": "gpt-4o", "requests": 8901, "prompt_tokens": 5123456, "completion_tokens": 1234567, "errors": 45, "avg_latency_ms": 712},
-      {"key": "claude-sonnet-4-6", "requests": 6333, "prompt_tokens": 3000000, "completion_tokens": 1111111, "errors": 78, "avg_latency_ms": 967}
+      {"key": "gpt-4o", "requests": 8901, "prompt_tokens": 5123456, "completion_tokens": 1234567, "errors": 45, "avg_latency_ms": 712}
     ]
   }
 }
 ```
+
+**错误口径**：`errors` 统计 `status_code >= 400` 或 `end_reason` 为 `error` / `incomplete` 的请求；`client_gone` 不计为错误。
 
 #### GET /api/usage/timeseries
 
 ```
-GET /api/usage/timeseries?start=...&end=...&interval=hour&model=gpt-4o
+GET /api/usage/timeseries?start=...&end=...&interval=hour&model=gpt-4o&channel_id=2
 ```
 
 | 参数 | 规则 |
 |---|---|
-| `interval` | `hour` / `day`；跨度与 interval 必须匹配（hour 跨度 ≤ 7 天，day 跨度 ≤ 90 天） |
+| `interval` | `hour` / `day`；hour 跨度 ≤ 7 天，day 跨度 ≤ 90 天 |
 
-**响应**
-
-```json
-{
-  "success": true,
-  "data": {
-    "points": [
-      {"bucket": "2026-11-01T00:00:00Z", "requests": 1234, "prompt_tokens": 456789, "completion_tokens": 123456, "errors": 12}
-    ]
-  }
-}
-```
+**数据源**：`hour` 查询已完成的整点读 `usage_hourly`；当前小时回落明细表。`day` 由 `usage_hourly` 聚合。
 
 #### GET /api/usage/logs
 
-明细分页查询。
-
 ```
-GET /api/usage/logs?start=...&end=...&model=gpt-4o&user_id=1&channel_id=2&status=error&page=1&page_size=100
+GET /api/usage/logs?start=...&end=...&request_id=...&model=gpt-4o&channel_id=2&status=error&page=1&page_size=100
 ```
 
 | 参数 | 规则 |
 |---|---|
 | `page_size` | 默认 100，最大 1000 |
 | `status` | `all` / `success` / `error`；默认 `all` |
+| `request_id` | 可选，精确匹配 |
+| `user_id` | 可选，仅 admin 有效 |
 
-**响应**：`usage_logs` 表的原始记录，`upstream_error` 已脱敏。
+`status=error` 匹配 `status_code >= 400` 或 `end_reason IN ('error','incomplete')`；`client_gone` 不算错误。
 
-### 4.4 健康检查
+**响应**：`usage_logs` 原始记录，`upstream_error` 已脱敏。普通用户看不到他人记录。
+
+### 5.7 审计日志（admin）
+
+```
+GET /api/audit-logs?actor_user_id=1&object_type=channel&object_id=1&start=...&end=...&page=1&page_size=100
+```
+
+返回管理操作记录（谁、何时、对什么、改前改后）。`before` / `after` 中的 `api_key` 等敏感字段已脱敏。
+
+### 5.8 健康检查与指标
 
 #### GET /health
 
@@ -569,15 +809,15 @@ GET /api/usage/logs?start=...&end=...&model=gpt-4o&user_id=1&channel_id=2&status
 }
 ```
 
-**失败时**返回 503，`status` 为 `degraded`，`checks` 里标出失败项。
+**失败时**返回 503，`status` 为 `degraded`，`checks` 里标出失败项。Redis 故障返回 `degraded` 但仍 200（AI 流量可降级运行）。
 
 #### GET /metrics
 
-Prometheus 格式。见 [11-deployment.md](11-deployment.md#metrics)。
+Prometheus 格式。**应用层不做认证**，部署时必须只监听内网或由反向代理限制访问。见 [11-deployment.md](11-deployment.md#6-监控指标)。
 
 ---
 
-## 5. 限流响应
+## 6. 限流响应
 
 超过限流时返回 429，带 `Retry-After` 头：
 
@@ -597,37 +837,61 @@ X-RateLimit-Reset: 1762300030
 }
 ```
 
-**限流维度**（见 [10-security.md](10-security.md#限流)）：
+**限流维度**（见 [10-security.md](10-security.md#3-限流)）：
 
 - 按 Token：默认 100 次/分钟
 - 按模型：默认无限制，可按模型配置
-- 按 IP：仅对未认证请求生效
+- 按 IP：仅对未认证请求和 `/api/auth/login` 生效
+- 管理接口按会话：默认 300 次/分钟
 
 ---
 
-## 6. 兼容性说明
+## 7. 兼容性与互转说明
 
-### 已支持的上游参数
+### 7.1 已支持的上游参数
 
 | 协议 | 参数 | 说明 |
 |---|---|---|
-| OpenAI | `temperature` / `top_p` / `stop` / `seed` / `presence_penalty` / `frequency_penalty` | 原样透传 |
-| OpenAI | `tools` / `tool_choice` | 原样透传 |
-| OpenAI | `response_format` | 原样透传 |
-| OpenAI | `stream_options.include_usage` | 原样透传 |
-| Claude | `temperature` / `top_p` / `top_k` / `stop_sequences` | 原样透传 |
-| Claude | `tools` / `tool_choice` | 原样透传 |
-| Claude | `thinking` | 原样透传（若上游支持） |
+| OpenAI | `temperature` / `top_p` / `stop` / `seed` / `presence_penalty` / `frequency_penalty` | 透传或映射到 canon |
+| OpenAI | `tools` / `tool_choice` | 转成 canon 工具定义 |
+| OpenAI | `response_format` | 仅在 OpenAI 上游保留；其他上游无法表达时返回 400 |
+| OpenAI | `stream_options.include_usage` | 由网关处理，不依赖上游 |
+| Claude | `temperature` / `top_p` / `top_k` / `stop_sequences` | 透传或映射 |
+| Claude | `tools` / `tool_choice` | 转成 canon 工具定义 |
+| Claude | `thinking` | 仅 Claude 上游保留；其他上游无法表达时返回 400 |
 
-### 明确不支持
+### 7.2 跨协议互转的关键规则
 
-| 参数 | 原因 |
+| 场景 | 处理 |
+|---|---|
+| OpenAI `system` 消息 → Claude | 提取为 Claude 顶层 `system`；多条 system 合并 |
+| Claude `system` → OpenAI | 转为 `role=system` 消息，放在最前 |
+| OpenAI `max_tokens` 省略 → Claude | Claude 必填；用渠道规则的 `max_output_tokens` 或全局默认 4096 |
+| Claude `max_tokens` → OpenAI/Gemini | 转为 `max_tokens` / `maxOutputTokens` |
+| OpenAI `tools` → Claude `tools` | `function.parameters` → `input_schema` |
+| OpenAI `tool_choice` → Claude | `auto`→`{"type":"auto"}`；`required`→`{"type":"any"}`；指定函数→`{"type":"tool","name":...}` |
+| Claude `stop_sequences` → OpenAI `stop` | 直接映射 |
+| 图片 content part | OpenAI `image_url` ↔ Claude `image` ↔ Gemini `inlineData`/`fileData` |
+| Gemini `functionCall` → OpenAI `tool_calls` | 生成 `tool_call_id` 并保持同一响应内一致 |
+| 上游 finish_reason 映射 | `stop`/`end_turn`/`STOP` → `stop`；`length`/`max_tokens`/`MAX_TOKENS` → `length`；内容过滤 → `content_filter` |
+
+**原则**：
+
+- 能无损映射的字段直接映射
+- 入口协议有、上游协议无法表达的字段，**不静默丢弃**，返回 400 `invalid_request` 并说明原因
+- 上游返回但入口协议无法表达的字段，可以丢弃（例如上游的思考过程在 OpenAI 非流式响应里没有位置），但要在 `usage_logs.upstream_model` 之外不做额外承诺
+- 所有转换方向必须有黄金用例测试（见 [12-testing.md](12-testing.md)）
+
+### 7.3 明确不支持
+
+| 参数/能力 | 原因 |
 |---|---|
 | `n > 1` | 本期不支持多候选，返回 400 |
 | `logprobs` | 上游支持度不一，透传可能导致上游报错 |
-| `stream_options` 之外的流式扩展 | 保持最小兼容 |
-| OpenAI 的 `functions`（旧版） | 已废弃，用 `tools` |
-| Claude 的 `betas` 参数 | 稳定性不足 |
+| OpenAI `functions`（旧版） | 已废弃，用 `tools` |
+| Claude `betas` 参数 | 稳定性不足 |
+| Realtime / WebSocket / 任务型 API | 本期范围外 |
+| Gemini 作为入口协议 | 只作为上游；入口收敛为 OpenAI/Claude |
 
 **原则**：不确定是否支持的参数，**不静默丢弃**，而是明确返回 400 并说明原因。静默丢弃会导致客户端以为生效了。
 
@@ -637,4 +901,5 @@ X-RateLimit-Reset: 1762300030
 
 | 日期 | 变更 |
 |---|---|
-| 2026-11-05 | 初稿 |
+| 2026-11-05 | 初稿（工程版：ADMIN_TOKEN、无 OIDC、无互转） |
+| 2026-11-05 | 收敛：OIDC 会话 + 角色、渠道 owner 权限、规则 CRUD、模型映射、用量权限过滤、审计日志、跨协议互转规则 |

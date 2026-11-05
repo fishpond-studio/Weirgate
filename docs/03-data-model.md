@@ -33,141 +33,71 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 func Migrate(ctx context.Context, db *sql.DB, dir string) error {
     // 1. 确保 schema_migrations 表存在
     // 2. 读取 dir 下所有 *.up.sql，按文件名排序
-    // 3. 对每个未应用的版本：
-    //    a. BEGIN
-    //    b. 执行 SQL
-    //    c. INSERT INTO schema_migrations
-    //    d. COMMIT
+    // 3. BEGIN
+    //    a. SELECT pg_advisory_xact_lock(12345678)
+    //    b. 对每个未应用的版本执行 SQL + INSERT INTO schema_migrations
+    //    c. COMMIT（advisory lock 随事务自动释放）
     // 任一步失败则 ROLLBACK 并返回错误
 }
 ```
 
-**并发保护**：多个实例同时启动时可能重复执行。用 advisory lock：
-
-```sql
-SELECT pg_advisory_lock(12345678);
--- ... 执行迁移 ...
-SELECT pg_advisory_unlock(12345678);
-```
+**并发保护**：用事务级 advisory lock（`pg_advisory_xact_lock`），而不是会话级 `pg_advisory_lock`。会话级锁在连接池里可能忘记释放，事务级锁随 `COMMIT/ROLLBACK` 自动释放。
 
 ## 2. 表结构
 
-### 2.1 channels —— 渠道
+第一版共 11 张表（含 `schema_migrations`）：
 
-```sql
-CREATE TABLE channels (
-  id          BIGSERIAL PRIMARY KEY,
-  name        TEXT NOT NULL,
-  protocol    TEXT NOT NULL,
-  base_url    TEXT NOT NULL,
-  api_key_enc BYTEA NOT NULL,
-  models      TEXT[] NOT NULL DEFAULT '{}',
-  group_name  TEXT NOT NULL DEFAULT 'default',
-  priority    BIGINT NOT NULL DEFAULT 0,
-  weight      INT NOT NULL DEFAULT 0,
-  status      SMALLINT NOT NULL DEFAULT 1,
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-
-  CONSTRAINT channels_name_unique UNIQUE (name),
-  CONSTRAINT channels_protocol_check CHECK (protocol IN ('openai', 'claude')),
-  CONSTRAINT channels_status_check CHECK (status IN (1, 2)),
-  CONSTRAINT channels_weight_check CHECK (weight >= 0 AND weight <= 1000),
-  CONSTRAINT channels_models_not_empty CHECK (array_length(models, 1) > 0)
-);
-
-CREATE INDEX idx_channels_group_status ON channels (group_name, status);
-CREATE INDEX idx_channels_models_gin ON channels USING GIN (models);
-```
-
-| 字段 | 说明 |
+| 表 | 用途 |
 |---|---|
-| `name` | 唯一标识，用于日志和运维 |
-| `protocol` | `openai` / `claude`，决定用哪个适配器 |
-| `base_url` | 上游根地址，**不含路径**（如 `https://api.openai.com`） |
-| `api_key_enc` | AES-GCM 加密后的 API Key，见 [10-security.md](10-security.md) |
-| `models` | 该渠道支持的模型列表 |
-| `group_name` | 所属分组 |
-| `priority` | 优先级，降序；越高越优先 |
-| `weight` | 同优先级内权重；0 表示"均匀" |
-| `status` | `1` 启用 / `2` 禁用 |
+| `users` | OIDC 身份与角色 |
+| `tokens` | API 访问令牌（只存哈希） |
+| `channels` | 共享渠道池 |
+| `abilities` | 模型 → 渠道的调度能力矩阵 |
+| `channel_rules` | 渠道规则引擎配置 |
+| `usage_logs` | 用量明细（按时间分区） |
+| `usage_hourly` | 每小时预聚合 |
+| `notify_settings` | IM 通知配置 |
+| `settings` | 运行期热更新配置 |
+| `audit_logs` | 管理操作审计 |
+| `schema_migrations` | 迁移记录 |
 
-**为什么 `api_key_enc` 用 BYTEA 而不是 TEXT**
-
-AES-GCM 的输出是二进制（含 nonce + 密文 + tag）。用 BYTEA 避免 base64 编解码开销和存储膨胀。
-
-**为什么 `models` 用 `TEXT[]` 而不是逗号分隔**
-
-- 可用 GIN 索引做"该模型有哪些渠道"的反查
-- 避免字符串解析，天然处理含逗号的模型名
-- `array_length` 等函数直接可用
-
-### 2.2 abilities —— 能力矩阵
-
-```sql
-CREATE TABLE abilities (
-  group_name  TEXT NOT NULL,
-  model       TEXT NOT NULL,
-  channel_id  BIGINT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
-  enabled     BOOLEAN NOT NULL DEFAULT true,
-  priority    BIGINT NOT NULL DEFAULT 0,
-  weight      INT NOT NULL DEFAULT 0,
-
-  PRIMARY KEY (group_name, model, channel_id)
-);
-
-CREATE INDEX idx_abilities_dispatch
-  ON abilities (group_name, model, priority DESC, weight DESC)
-  WHERE enabled = true;
-```
-
-| 字段 | 说明 |
-|---|---|
-| `group_name` + `model` + `channel_id` | 联合主键，保证不重复 |
-| `enabled` | 该组合是否可用；渠道禁用时同步置 false |
-| `priority` / `weight` | **冗余存储**，来自 `channels`，用于调度时避免 JOIN |
-
-**为什么冗余 priority/weight**
-
-调度是最热的路径（每请求至少一次）。如果每次都要 `JOIN channels` 才能拿到 priority，会增加 DB 压力。写入时同步（渠道变更时更新 abilities），读取时零 JOIN。
-
-**一致性保证**：`channels` 与 `abilities` 的更新必须在**同一事务**内。
-
-```go
-func (s *Store) UpdateChannel(ctx context.Context, ch *Channel) error {
-    tx, err := s.db.BeginTx(ctx, nil)
-    if err != nil { return err }
-    defer tx.Rollback()
-
-    // 1. 更新 channels
-    // 2. 删除该渠道的旧 abilities
-    // 3. 插入新 abilities
-    // 4. 更新 channels.models 数组
-
-    return tx.Commit()
-}
-```
-
-### 2.3 users —— 用户
+### 2.1 users —— 用户
 
 ```sql
 CREATE TABLE users (
-  id          BIGSERIAL PRIMARY KEY,
-  name        TEXT NOT NULL,
-  group_name  TEXT NOT NULL DEFAULT 'default',
-  status      SMALLINT NOT NULL DEFAULT 1,
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  id            BIGSERIAL PRIMARY KEY,
+  oidc_issuer   TEXT NOT NULL,
+  oidc_subject  TEXT NOT NULL,
+  email         TEXT,
+  name          TEXT NOT NULL,
+  role          SMALLINT NOT NULL DEFAULT 0,   -- 0 user / 1 admin
+  status        SMALLINT NOT NULL DEFAULT 1,   -- 1 启用 / 2 禁用
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_login_at TIMESTAMPTZ,
 
-  CONSTRAINT users_name_unique UNIQUE (name),
+  CONSTRAINT users_oidc_identity_unique UNIQUE (oidc_issuer, oidc_subject),
+  CONSTRAINT users_role_check CHECK (role IN (0, 1)),
   CONSTRAINT users_status_check CHECK (status IN (1, 2))
 );
 
-CREATE INDEX idx_users_group ON users (group_name) WHERE status = 1;
+-- 同一邮箱只允许一个账号，便于 BOOTSTRAP_ADMIN_EMAIL 唯一匹配
+CREATE UNIQUE INDEX idx_users_email_unique ON users (lower(email)) WHERE email IS NOT NULL;
 ```
 
-**注意**：本期**不含额度字段**。如果将来加计费，再新增列（`quota BIGINT NOT NULL DEFAULT 0`），不需要现在预留。
+| 字段 | 说明 |
+|---|---|
+| `oidc_issuer` + `oidc_subject` | OIDC 身份唯一键；同一 IdP 的稳定用户标识 |
+| `email` | 来自 ID Token；可为空（取决于 IdP scope） |
+| `name` | 展示名，默认取 `name` / `preferred_username` / email 前缀 |
+| `role` | `0` user / `1` admin |
+| `status` | 禁用后该用户所有 token 立即失效（鉴权时检查） |
+| `last_login_at` | 登录时更新，非热路径 |
 
-### 2.4 tokens —— 访问令牌
+**主 admin 的产生**：环境变量 `WEIRGATE_BOOTSTRAP_ADMIN_EMAIL` 指定邮箱。首次 OIDC 登录时，若 `email_verified=true` 且邮箱匹配，则创建账号并置 `role=1`。之后由 admin 在面板中把其他用户提升为 admin。主 admin 不可在面板中删除或降级（至少保留一个 admin）。
+
+**为什么不做本地注册/密码**：身份托管给 IdP，网关不存密码；用户表只保存 OIDC 身份映射。
+
+### 2.2 tokens —— 访问令牌
 
 ```sql
 CREATE TABLE tokens (
@@ -193,13 +123,113 @@ CREATE INDEX idx_tokens_user ON tokens (user_id) WHERE status = 1;
 | `expires_at` | NULL 表示永不过期 |
 | `status` | `1` 启用 / `2` 禁用 |
 
-**为什么 SHA-256 而不是 bcrypt**
+**为什么 SHA-256 而不是 bcrypt**：API Key 是 32 字节高熵随机串，不存在字典攻击；bcrypt 每次验证几十毫秒，会成为鉴权热路径瓶颈。SHA-256 验证是微秒级。
 
-API Key 是高熵随机串（32 字节），不需要抗暴力破解的慢哈希。SHA-256 足够，且验证快（bcrypt 每次验证要几十毫秒，会成为性能瓶颈）。
+### 2.3 channels —— 渠道
 
-**索引注意**：`idx_tokens_lookup` 只索引 `status = 1`，因为鉴权只查启用的 token。
+```sql
+CREATE TABLE channels (
+  id            BIGSERIAL PRIMARY KEY,
+  owner_id      BIGINT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  name          TEXT NOT NULL,
+  type          TEXT NOT NULL,
+  base_url      TEXT NOT NULL,
+  api_key_enc   BYTEA NOT NULL,
+  models        TEXT[] NOT NULL DEFAULT '{}',        -- 对外暴露的模型名
+  model_mapping JSONB NOT NULL DEFAULT '{}',         -- {"对外名": "上游实际名"}
+  priority      BIGINT NOT NULL DEFAULT 0,
+  weight        INT NOT NULL DEFAULT 0,
+  status        SMALLINT NOT NULL DEFAULT 1,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
 
-### 2.5 usage_logs —— 用量明细
+  CONSTRAINT channels_name_unique UNIQUE (name),
+  CONSTRAINT channels_type_check CHECK (type IN ('openai', 'claude', 'gemini')),
+  CONSTRAINT channels_status_check CHECK (status IN (1, 2)),
+  CONSTRAINT channels_weight_check CHECK (weight >= 0 AND weight <= 1000),
+  CONSTRAINT channels_models_not_empty CHECK (array_length(models, 1) > 0),
+  CONSTRAINT channels_mapping_object CHECK (jsonb_typeof(model_mapping) = 'object')
+);
+
+CREATE INDEX idx_channels_owner_status ON channels (owner_id, status);
+CREATE INDEX idx_channels_models_gin ON channels USING GIN (models);
+```
+
+| 字段 | 说明 |
+|---|---|
+| `owner_id` | 添加者；共享池中用于权限（owner + admin 可改）与审计 |
+| `name` | 全局唯一，用于日志和运维 |
+| `type` | `openai` / `claude` / `gemini`，决定用哪个适配器 |
+| `base_url` | 完整的 API 根路径（含版本段，如 `https://api.openai.com/v1`），不含能力路径 |
+| `api_key_enc` | AES-256-GCM 加密后的 API Key，见 [10-security.md](10-security.md) |
+| `models` | 对外暴露的模型名列表；客户端按这些名字调用 |
+| `model_mapping` | 对外名 → 上游实际名；未命中时按同名转发 |
+| `priority` | 优先级，降序；越高越优先 |
+| `weight` | 同优先级内权重；0 表示均分 |
+| `status` | `1` 启用 / `2` 禁用 |
+
+**为什么 `api_key_enc` 用 BYTEA**：AES-GCM 输出是二进制（nonce + 密文 + tag），用 BYTEA 避免 base64 编解码开销和存储膨胀。
+
+**为什么 `models` 用 `TEXT[]`**：可用 GIN 索引反查"该模型有哪些渠道"；避免字符串解析；天然处理含逗号的模型名。
+
+**共享池语义**：任何登录用户都可以添加渠道，渠道进入共享池供所有人调度使用。但渠道的 `base_url`、`api_key` 只在 owner/admin 的响应里出现；普通用户只看到渠道名、类型、模型、优先级、健康状态。
+
+### 2.4 abilities —— 能力矩阵
+
+```sql
+CREATE TABLE abilities (
+  model       TEXT NOT NULL,
+  channel_id  BIGINT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+  enabled     BOOLEAN NOT NULL DEFAULT true,
+  priority    BIGINT NOT NULL DEFAULT 0,
+  weight      INT NOT NULL DEFAULT 0,
+
+  PRIMARY KEY (model, channel_id)
+);
+
+CREATE INDEX idx_abilities_dispatch
+  ON abilities (model, priority DESC, weight DESC)
+  WHERE enabled = true;
+```
+
+| 字段 | 说明 |
+|---|---|
+| `model` + `channel_id` | 联合主键，保证不重复 |
+| `enabled` | 该组合是否可用；渠道禁用时同步置 false |
+| `priority` / `weight` | **冗余存储**，来自 `channels`，用于调度时避免 JOIN |
+
+**为什么冗余 priority/weight**：调度是最热路径（每请求至少一次）。每次 JOIN `channels` 会增加 DB 压力。写入时在同一事务内同步，读取时零 JOIN。
+
+**一致性保证**：`channels` 与 `abilities` 的更新必须在**同一事务**内。
+
+### 2.5 channel_rules —— 规则引擎配置
+
+```sql
+CREATE TABLE channel_rules (
+  id          BIGSERIAL PRIMARY KEY,
+  channel_id  BIGINT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+  rule_type   TEXT NOT NULL,
+  config      JSONB NOT NULL,
+  enabled     BOOLEAN NOT NULL DEFAULT true,
+  created_by  BIGINT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  CONSTRAINT channel_rules_type_check CHECK (rule_type IN (
+    'time_window', 'usage_percent', 'concurrency',
+    'context_limit', 'cooldown', 'reject'
+  )),
+  CONSTRAINT channel_rules_config_object CHECK (jsonb_typeof(config) = 'object')
+);
+
+CREATE INDEX idx_channel_rules_channel ON channel_rules (channel_id) WHERE enabled = true;
+```
+
+同一渠道可以挂多条同类规则（例如多个停用时段），引擎逐条评估。`config` 的结构由 `rule_type` 决定，见 [04-channel-scheduling.md](04-channel-scheduling.md#6-规则引擎)。
+
+**权限**：渠道 owner 和 admin 可以增删改该渠道的规则；每次变更写 `audit_logs`。
+
+### 2.6 usage_logs —— 用量明细
 
 ```sql
 CREATE TABLE usage_logs (
@@ -208,15 +238,19 @@ CREATE TABLE usage_logs (
   user_id           BIGINT NOT NULL,
   token_id          BIGINT,
   channel_id        BIGINT,
-  protocol          TEXT NOT NULL,
-  model             TEXT NOT NULL,
+  entry_protocol    TEXT NOT NULL,      -- openai | anthropic
+  kind              TEXT NOT NULL,      -- chat | embeddings
+  model             TEXT NOT NULL,      -- 对外模型名
+  upstream_model    TEXT,               -- 映射后的上游模型名
   is_stream         BOOLEAN NOT NULL DEFAULT false,
   prompt_tokens     INT NOT NULL DEFAULT 0,
   completion_tokens INT NOT NULL DEFAULT 0,
   status_code       INT NOT NULL,
+  error_code        TEXT,
   end_reason        TEXT,
   latency_ms        INT,
   first_token_ms    INT,
+  retry_count       INT NOT NULL DEFAULT 0,
   upstream_error    TEXT,
   created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
 
@@ -226,19 +260,19 @@ CREATE TABLE usage_logs (
 
 | 字段 | 说明 |
 |---|---|
+| `entry_protocol` | 客户端入口协议：`openai` / `anthropic` |
+| `kind` | `chat` / `embeddings` |
+| `model` / `upstream_model` | 对外名与映射后的上游名，便于排查"模型映射是否生效" |
 | `end_reason` | `done` / `error` / `incomplete` / `client_gone` |
 | `first_token_ms` | 流式首字延迟；非流式为 NULL |
+| `retry_count` | 该请求的重试次数 |
 | `upstream_error` | 脱敏后的上游错误摘要，长度 ≤ 512 |
 
-**为什么分区**
+**为什么分区**：`usage_logs` 是增长最快的表。按时间分区后，范围查询只扫相关分区，老数据 `DROP PARTITION` 是 O(1)。
 
-`usage_logs` 是增长最快的表（每请求一行）。按时间分区后：
-- 查询"最近 7 天"只扫 1–2 个分区，不扫全表
-- 老数据 `DROP PARTITION` 是 O(1)，`DELETE` 是 O(n) 且产生大量死元组
+**分区表主键必须含分区键**（`PRIMARY KEY (id, created_at)`）——PostgreSQL 的硬约束。
 
-**分区表主键必须含分区键**（`PRIMARY KEY (id, created_at)`）——这是 PostgreSQL 的硬约束。
-
-**分区管理**：启动时确保当前月和下个月的分区存在。
+**分区管理**：启动时及每天确保当前月和后两个月分区存在。
 
 ```go
 func EnsurePartitions(ctx context.Context, db *sql.DB, months int) error {
@@ -250,57 +284,37 @@ func EnsurePartitions(ctx context.Context, db *sql.DB, months int) error {
         // CREATE TABLE IF NOT EXISTS ... PARTITION OF usage_logs
         //   FOR VALUES FROM (start) TO (end)
     }
+    return nil
 }
 ```
 
-### 2.6 usage_hourly —— 预聚合
+### 2.7 usage_hourly —— 预聚合
 
 ```sql
 CREATE TABLE usage_hourly (
   bucket            TIMESTAMPTZ NOT NULL,
   model             TEXT NOT NULL,
   channel_id        BIGINT NOT NULL,
-  protocol          TEXT NOT NULL,
+  entry_protocol    TEXT NOT NULL,
+  kind              TEXT NOT NULL,
   requests          BIGINT NOT NULL DEFAULT 0,
   prompt_tokens     BIGINT NOT NULL DEFAULT 0,
   completion_tokens BIGINT NOT NULL DEFAULT 0,
   errors            BIGINT NOT NULL DEFAULT 0,
   latency_sum_ms    BIGINT NOT NULL DEFAULT 0,
+  latency_count     BIGINT NOT NULL DEFAULT 0,
 
-  PRIMARY KEY (bucket, model, channel_id, protocol)
+  PRIMARY KEY (bucket, model, channel_id, entry_protocol, kind)
 );
 
 CREATE INDEX idx_usage_hourly_bucket ON usage_hourly (bucket DESC);
 ```
 
-**何时启用**：`usage_logs` 超过 1000 万行，或 `/api/usage/timeseries` 超过 1 秒。**在此之前不需要这张表**。
+聚合任务每分钟把上一小时的 `usage_logs` 汇总进来，用 `ON CONFLICT DO UPDATE` 保证幂等。`latency_count` 只统计 `latency_ms IS NOT NULL` 的行，避免把 NULL 当 0 拉低平均值。
 
-聚合任务每分钟跑一次，把上一小时的 `usage_logs` 汇总进来：
+**这张表从第一版就启用**：仪表盘的 `interval=hour` 查询直接读它；当前未完成的小时回落到明细表。
 
-```sql
-INSERT INTO usage_hourly (bucket, model, channel_id, protocol, requests, prompt_tokens, completion_tokens, errors, latency_sum_ms)
-SELECT
-  date_trunc('hour', created_at) AS bucket,
-  model, channel_id, protocol,
-  count(*),
-  sum(prompt_tokens),
-  sum(completion_tokens),
-  count(*) FILTER (WHERE status_code >= 400),
-  sum(latency_ms)
-FROM usage_logs
-WHERE created_at >= $1 AND created_at < $2
-GROUP BY 1, 2, 3, 4
-ON CONFLICT (bucket, model, channel_id, protocol) DO UPDATE SET
-  requests = EXCLUDED.requests,
-  prompt_tokens = EXCLUDED.prompt_tokens,
-  completion_tokens = EXCLUDED.completion_tokens,
-  errors = EXCLUDED.errors,
-  latency_sum_ms = EXCLUDED.latency_sum_ms;
-```
-
-用 `ON CONFLICT DO UPDATE` 保证幂等——重复跑不会重复累加。
-
-### 2.7 notify_settings —— 通知配置
+### 2.8 notify_settings —— 通知配置
 
 ```sql
 CREATE TABLE notify_settings (
@@ -309,12 +323,13 @@ CREATE TABLE notify_settings (
   channel     TEXT NOT NULL,
   enabled     BOOLEAN NOT NULL DEFAULT true,
   config      JSONB NOT NULL DEFAULT '{}',
+  updated_by  BIGINT REFERENCES users(id) ON DELETE SET NULL,
   updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
 
   CONSTRAINT notify_settings_unique UNIQUE (scene, channel),
-  CONSTRAINT notify_settings_scene_check CHECK (
-    scene IN ('usage_hourly', 'usage_daily', 'error_rate', 'channel_circuit')
-  ),
+  CONSTRAINT notify_settings_scene_check CHECK (scene IN (
+    'usage_hourly', 'usage_daily', 'error_rate', 'channel_circuit', 'rule_trigger'
+  )),
   CONSTRAINT notify_settings_channel_check CHECK (
     channel IN ('telegram', 'feishu', 'wecom', 'slack')
   )
@@ -325,13 +340,46 @@ CREATE TABLE notify_settings (
 |---|---|
 | `scene` | 告警场景 |
 | `channel` | 推送渠道 |
-| `config` | JSONB，各渠道自己的配置（webhook URL、token 等） |
+| `config` | JSONB，各渠道自己的非敏感配置（chat_id、threshold 等） |
 
-**为什么用 JSONB 而不是拆表**
+**为什么用 JSONB**：不同渠道的配置字段完全不同（Telegram 要 token + chat_id，飞书要 webhook + secret）。为每种渠道建表不划算。**凭据仍走环境变量**，`config` 只存非敏感项。
 
-不同渠道的配置字段完全不同（Telegram 要 token + chat_id，飞书要 webhook + secret）。用 JSONB 避免为每种渠道建一张表。
+### 2.9 settings —— 运行期配置
 
-**注意**：`config` 里的 webhook URL 本身是凭据，读取时需限制权限（见 [10-security.md](10-security.md)）。
+```sql
+CREATE TABLE settings (
+  key         TEXT PRIMARY KEY,
+  value       JSONB NOT NULL,
+  updated_by  BIGINT REFERENCES users(id) ON DELETE SET NULL,
+  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+运行期可热更新的全局参数（限流、超时、缓存间隔、通知阈值等）。加载时逐项覆盖代码默认值，然后做整体校验，成功后用 `atomic.Pointer` 整体替换。配置项清单见 [09-configuration.md](09-configuration.md)。
+
+### 2.10 audit_logs —— 管理操作审计
+
+```sql
+CREATE TABLE audit_logs (
+  id            BIGSERIAL PRIMARY KEY,
+  actor_user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
+  action        TEXT NOT NULL,          -- channel.create / rule.update / ...
+  object_type   TEXT NOT NULL,          -- channel / rule / token / user / setting
+  object_id     TEXT NOT NULL,
+  before        JSONB,
+  after         JSONB,
+  ip            INET,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX idx_audit_logs_created ON audit_logs (created_at DESC);
+CREATE INDEX idx_audit_logs_object ON audit_logs (object_type, object_id, created_at DESC);
+CREATE INDEX idx_audit_logs_actor ON audit_logs (actor_user_id, created_at DESC);
+```
+
+**为什么需要**：共享池下任何用户改渠道规则都会影响所有人，必须能追溯"谁在何时改了什么"。写入与业务变更在同一事务内，避免"改了但没审计"。
+
+保留 180 天，每天清理一次。
 
 ## 3. 索引策略
 
@@ -339,33 +387,34 @@ CREATE TABLE notify_settings (
 
 | 表 | 索引 | 用途 |
 |---|---|---|
-| `channels` | `(group_name, status)` | 按分组查启用渠道 |
-| `channels` | GIN `models` | 反查"哪些渠道支持某模型" |
-| `abilities` | `(group_name, model, priority DESC, weight DESC) WHERE enabled` | 调度热路径 |
-| `users` | `(group_name) WHERE status=1` | 按分组查用户 |
+| `users` | `UNIQUE(lower(email)) WHERE email IS NOT NULL` | BOOTSTRAP admin 匹配 |
 | `tokens` | `(key_hash) WHERE status=1` | 鉴权热路径 |
 | `tokens` | `(user_id) WHERE status=1` | 查用户令牌列表 |
+| `channels` | `(owner_id, status)` | 我的渠道 |
+| `channels` | GIN `models` | 反查"哪些渠道支持某模型" |
+| `abilities` | `(model, priority DESC, weight DESC) WHERE enabled` | 调度热路径 |
+| `channel_rules` | `(channel_id) WHERE enabled` | 缓存重建 |
 | `usage_logs` | `(created_at DESC)` | 时间范围查询 |
 | `usage_logs` | `(model, created_at DESC)` | 按模型查询 |
-| `usage_logs` | `(user_id, created_at DESC)` | 按用户查询 |
+| `usage_logs` | `(user_id, created_at DESC)` | 按用户查询（普通用户只看自己） |
+| `usage_logs` | `(channel_id, created_at DESC)` | 按渠道查询、`usage_percent` 统计 |
+| `usage_logs` | `(request_id, created_at DESC)` | 明细按 request_id 排查 |
+| `usage_hourly` | `(bucket DESC)` | 仪表盘时间序列 |
+| `audit_logs` | `(created_at DESC)` / `(object_type, object_id, created_at DESC)` / `(actor_user_id, created_at DESC)` | 审计查询 |
 
 ### 不建索引的地方
 
 | 场景 | 原因 |
 |---|---|
-| `usage_logs.channel_id` | 按渠道查用量是低频操作；分区后扫单分区可接受 |
-| `usage_logs.request_id` | 只在排查单个请求时用，全表扫可接受 |
 | `channels.base_url` | 不按 URL 查询 |
+| `channels.model_mapping` | 只在渠道被选中后于内存中读取 |
+| `usage_logs.status_code` | 错误率查询总带时间范围，靠时间索引 + 过滤 |
 
 **原则**：每个索引都有写入成本。只在热路径建索引，冷查询容忍慢。
 
 ### 部分索引的用法
 
-`WHERE enabled = true` / `WHERE status = 1` 这类部分索引：
-
-- 索引体积小（只含有效数据）
-- 查询必须带相同条件才能命中
-- 适合"软删除"模型（大量历史数据 + 少量活跃数据）
+`WHERE enabled = true` / `WHERE status = 1` 这类部分索引体积小，适合"软删除"模型（大量历史 + 少量活跃）。查询必须带相同条件才能命中。
 
 ## 4. 事务边界
 
@@ -373,17 +422,21 @@ CREATE TABLE notify_settings (
 
 | 操作 | 涉及表 |
 |---|---|
-| 创建渠道 | `channels` + `abilities` |
-| 更新渠道模型列表 | `channels` + `abilities`（删旧插新） |
-| 禁用渠道 | `channels.status` + `abilities.enabled` |
+| 创建渠道 | `channels` + `abilities` + `audit_logs` |
+| 更新渠道（模型/优先级/权重/映射） | `channels` + `abilities` + `audit_logs` |
+| 禁用渠道 | `channels.status` + `abilities.enabled` + `audit_logs` |
+| 创建/修改/删除规则 | `channel_rules` + `audit_logs` |
 | 创建令牌 | `tokens`（单表，但需唯一性检查） |
+| 修改用户角色/状态 | `users` + `audit_logs` |
+| 修改系统配置 | `settings` + `audit_logs` |
 
 ### 不需要事务
 
 | 操作 | 原因 |
 |---|---|
-| 写 `usage_logs` | 单行插入，失败可丢弃 |
+| 写 `usage_logs` | 单行/批量插入，失败可丢弃 |
 | 更新 `usage_hourly` | 单条 upsert |
+| 更新 `users.last_login_at` | 单行，失败不影响登录 |
 | 读操作 | 无 |
 
 ### 事务注意事项
@@ -391,54 +444,56 @@ CREATE TABLE notify_settings (
 - **不要在事务内发 HTTP 请求**（会长时间持有锁）
 - 事务尽量短，超过 100ms 要审视
 - 用 `context.Context` 传递超时
+- 渠道变更后**提交成功再触发缓存重建**，避免缓存读到未提交数据
 
 ## 5. 数据保留策略
 
 | 表 | 保留期 | 处理方式 |
 |---|---|---|
 | `usage_logs` | 90 天 | 按月 `DROP PARTITION` |
-| `usage_hourly` | 永久 | 数据量小，不需要清理 |
-| `channels` / `abilities` / `users` / `tokens` | 永久 | 软删除 |
-| `schema_migrations` | 永久 | — |
+| `usage_hourly` | 永久 | 数据量小，不清理 |
+| `audit_logs` | 180 天 | 每天 `DELETE WHERE created_at < cutoff` |
+| `channels` / `abilities` / `users` / `tokens` / `channel_rules` | 永久 | 软删除（status/disabled） |
+| `settings` / `schema_migrations` | 永久 | — |
 
-**分区清理任务**（每天跑一次）：
-
-```go
-func DropOldPartitions(ctx context.Context, db *sql.DB, retainDays int) error {
-    cutoff := time.Now().UTC().AddDate(0, 0, -retainDays)
-    // 查出所有 usage_logs_* 分区
-    // 对 start < cutoff 的分区执行 DROP TABLE
-}
-```
-
-**注意**：`DROP TABLE` 分区是不可逆的。执行前检查分区是否已被归档（如果需要长期保留，先导出到对象存储）。
+**分区清理任务**（每天跑一次）：解析 `usage_logs_*` 分区名里的年月，对整月早于 cutoff 的分区执行 `DROP TABLE`。执行前确认不需要归档。
 
 ## 6. 查询模式
 
 ### 鉴权（最热，每请求一次）
 
 ```sql
-SELECT t.id, t.user_id, t.expires_at, u.name, u.group_name, u.status
+SELECT t.id AS token_id, t.user_id, t.expires_at,
+       u.name, u.role, u.status AS user_status
 FROM tokens t
 JOIN users u ON u.id = t.user_id
 WHERE t.key_hash = $1 AND t.status = 1
 LIMIT 1;
 ```
 
-命中 `idx_tokens_lookup`，预期 < 1ms。
+命中 `idx_tokens_lookup`，预期 < 1ms。`role` 一并取出，供管理端权限判断。
 
-### 调度（每请求 1–3 次，随重试次数）
+### 模型列表
 
 ```sql
-SELECT channel_id, priority, weight
+SELECT DISTINCT model
 FROM abilities
-WHERE group_name = $1 AND model = $2 AND enabled = true
-ORDER BY priority DESC, weight DESC;
+WHERE enabled = true
+ORDER BY model;
 ```
 
-命中 `idx_abilities_dispatch`。
+日志明细的 `model` 列表也可从 `usage_logs` 聚合，但 `/v1/models` 应以 `abilities` 为准。
 
-**但实际不查 DB**——渠道信息走进程内缓存（见 [04-channel-scheduling.md](04-channel-scheduling.md)）。这条 SQL 只在缓存重建时执行。
+### 调度（缓存重建时执行）
+
+```sql
+SELECT channel_id, model, priority, weight
+FROM abilities
+WHERE enabled = true
+ORDER BY model, priority DESC, weight DESC;
+```
+
+**请求路径不查 DB**——渠道信息走进程内缓存（见 [04-channel-scheduling.md](04-channel-scheduling.md)）。
 
 ### 用量汇总
 
@@ -452,6 +507,7 @@ SELECT
   avg(latency_ms) AS avg_latency_ms
 FROM usage_logs
 WHERE created_at >= $1 AND created_at < $2
+  AND ($3 = 0 OR user_id = $3)   -- 非 admin 强制过滤自己
 GROUP BY model
 ORDER BY requests DESC;
 ```
@@ -468,6 +524,9 @@ ORDER BY requests DESC;
 | 忘写 `WHERE status=1` 导致部分索引不命中 | 退化为全表扫 | 查询条件与索引条件一致 |
 | 用 `DELETE` 清理分区数据 | 大量死元组，需要 VACUUM | 用 `DROP PARTITION` |
 | `array_length` 在空数组上返回 NULL | CHECK 约束失效 | 用 `array_length(models, 1) > 0` 配合 NOT NULL DEFAULT '{}' |
+| 渠道与 abilities 分开提交 | 调度读到不一致数据 | 同一事务，提交后再重建缓存 |
+| 规则变更不写审计 | 共享池下无法追溯 | 与业务变更同事务写 `audit_logs` |
+| 普通用户查询用量不过滤 user_id | 越权看到他人用量 | handler 层强制 `user_id = 当前用户` |
 
 ---
 
@@ -475,4 +534,5 @@ ORDER BY requests DESC;
 
 | 日期 | 变更 |
 |---|---|
-| 2026-11-05 | 初稿 |
+| 2026-11-05 | 初稿（工程版，7 表，group 三元组） |
+| 2026-11-05 | 收敛：去掉 group/usage_hourly 可选化；新增 OIDC users、owner_id、model_mapping、channel_rules、audit_logs、settings；abilities 改二元组；usage_logs 增加协议/映射/重试字段 |
