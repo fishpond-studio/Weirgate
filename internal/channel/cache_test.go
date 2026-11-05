@@ -40,6 +40,13 @@ func (f *fakeStore) ListEnabledRules(context.Context) (map[int64][]Rule, error) 
 	return f.rules, nil
 }
 
+// callCount reads the call counter under the same lock the writer holds.
+func (f *fakeStore) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
 type fakeCipher struct{ failFor int64 }
 
 func (c fakeCipher) Decrypt(data []byte) (string, error) {
@@ -161,7 +168,7 @@ func TestManager_RunRebuildsOnTrigger(t *testing.T) {
 
 	m.NotifyChange()
 	require.Eventually(t, func() bool {
-		return store.calls >= 2
+		return store.callCount() >= 2
 	}, 2*time.Second, 10*time.Millisecond)
 
 	cancel()
