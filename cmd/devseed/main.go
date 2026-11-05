@@ -53,6 +53,7 @@ RETURNING id`, userID, hash).Scan(&tokenID)
 	err = db.QueryRowContext(ctx, `
 INSERT INTO channels (owner_id, name, type, base_url, api_key_enc, models)
 VALUES ($1, 'dev-openai', 'openai', 'https://api.openai.com/v1', '\x00', ARRAY['gpt-4o','gpt-4o-mini'])
+ON CONFLICT (name) DO UPDATE SET updated_at = now()
 RETURNING id`, userID).Scan(&channelID)
 	if err != nil {
 		panic(err)
@@ -60,7 +61,8 @@ RETURNING id`, userID).Scan(&channelID)
 
 	_, err = db.ExecContext(ctx, `
 INSERT INTO abilities (model, channel_id, enabled)
-SELECT m, $1, true FROM unnest(ARRAY['gpt-4o','gpt-4o-mini']) AS m`, channelID)
+SELECT m, $1, true FROM unnest(ARRAY['gpt-4o','gpt-4o-mini']) AS m
+ON CONFLICT (model, channel_id) DO UPDATE SET enabled = true`, channelID)
 	if err != nil {
 		panic(err)
 	}

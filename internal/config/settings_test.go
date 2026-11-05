@@ -1,0 +1,139 @@
+package config
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type fakeStore struct {
+	raw map[string]json.RawMessage
+	err error
+}
+
+func (f *fakeStore) LoadSettings(context.Context) (map[string]json.RawMessage, error) {
+	return f.raw, f.err
+}
+
+func TestDefaultSettings_Valid(t *testing.T) {
+	s := DefaultSettings()
+	require.NoError(t, s.Validate())
+	assert.Equal(t, 100, s.RateLimit.TokenPerMinute)
+	assert.Equal(t, 300, s.RateLimit.AdminPerMinute)
+	assert.Equal(t, 10, s.Auth.LoginIPPerMinute)
+}
+
+func TestManager_StartsWithDefaults(t *testing.T) {
+	m := NewManager(&fakeStore{})
+	assert.Equal(t, 100, m.Get().RateLimit.TokenPerMinute)
+}
+
+func TestManager_AppliesOverrides(t *testing.T) {
+	store := &fakeStore{raw: map[string]json.RawMessage{
+		"rate_limit.token_per_minute": json.RawMessage(`50`),
+		"auth.session_ttl":            json.RawMessage(`"2h"`),
+	}}
+	m := NewManager(store)
+	require.NoError(t, m.Reload(context.Background()))
+
+	assert.Equal(t, 50, m.Get().RateLimit.TokenPerMinute)
+	assert.Equal(t, 2*time.Hour, m.Get().Auth.SessionTTL.Std())
+	// Untouched keys keep defaults.
+	assert.Equal(t, 300, m.Get().RateLimit.AdminPerMinute)
+}
+
+func TestManager_InvalidValueKeepsPrevious(t *testing.T) {
+	store := &fakeStore{raw: map[string]json.RawMessage{
+		"rate_limit.token_per_minute": json.RawMessage(`0`),
+	}}
+	m := NewManager(store)
+
+	err := m.Reload(context.Background())
+	require.Error(t, err)
+	assert.Equal(t, 100, m.Get().RateLimit.TokenPerMinute, "invalid settings must not replace the snapshot")
+}
+
+func TestManager_BadJSONKeepsPrevious(t *testing.T) {
+	store := &fakeStore{raw: map[string]json.RawMessage{
+		"auth.session_ttl": json.RawMessage(`30`), // number, not a duration string
+	}}
+	m := NewManager(store)
+
+	err := m.Reload(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "auth.session_ttl")
+}
+
+func TestManager_StoreErrorKeepsPrevious(t *testing.T) {
+	m := NewManager(&fakeStore{err: errors.New("db down")})
+	err := m.Reload(context.Background())
+	require.Error(t, err)
+	assert.Equal(t, 100, m.Get().RateLimit.TokenPerMinute)
+}
+
+func TestManager_UnknownKeysIgnored(t *testing.T) {
+	store := &fakeStore{raw: map[string]json.RawMessage{
+		"some.future.key": json.RawMessage(`true`),
+	}}
+	m := NewManager(store)
+	require.NoError(t, m.Reload(context.Background()))
+	assert.Equal(t, 100, m.Get().RateLimit.TokenPerMinute)
+}
+
+func TestManager_ConcurrentReadsDuringReload(t *testing.T) {
+	m := NewManager(&fakeStore{raw: map[string]json.RawMessage{
+		"rate_limit.token_per_minute": json.RawMessage(`50`),
+	}})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 1000; i++ {
+			_ = m.Reload(context.Background())
+		}
+	}()
+
+	for i := 0; i < 1000; i++ {
+		s := m.Get()
+		// Every snapshot must be internally consistent.
+		assert.Contains(t, []int{50, 100}, s.RateLimit.TokenPerMinute)
+		assert.Equal(t, 300, s.RateLimit.AdminPerMinute)
+	}
+	<-done
+}
+
+func TestValidate_RejectsNonPositive(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Settings)
+	}{
+		{"token", func(s *Settings) { s.RateLimit.TokenPerMinute = 0 }},
+		{"admin", func(s *Settings) { s.RateLimit.AdminPerMinute = -1 }},
+		{"ip", func(s *Settings) { s.RateLimit.IPPerMinute = 0 }},
+		{"login", func(s *Settings) { s.Auth.LoginIPPerMinute = 0 }},
+		{"session ttl", func(s *Settings) { s.Auth.SessionTTL = Duration(0) }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := DefaultSettings()
+			tt.mutate(&s)
+			require.Error(t, s.Validate())
+		})
+	}
+}
+
+func TestDuration_JSONRoundTrip(t *testing.T) {
+	var d Duration
+	require.NoError(t, json.Unmarshal([]byte(`"90s"`), &d))
+	assert.Equal(t, 90*time.Second, d.Std())
+
+	out, err := json.Marshal(d)
+	require.NoError(t, err)
+	assert.Equal(t, `"1m30s"`, string(out))
+}

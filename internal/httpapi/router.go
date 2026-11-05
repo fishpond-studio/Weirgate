@@ -13,6 +13,10 @@ type RouterConfig struct {
 	SessionMiddleware func(http.Handler) http.Handler
 	// Tokens authenticates /v1/* requests.
 	TokenMiddleware func(http.Handler) http.Handler
+	// Rate limits. Any may be nil to disable that scope.
+	TokenRateLimit   func(http.Handler) http.Handler
+	SessionRateLimit func(http.Handler) http.Handler
+	LoginRateLimit   func(http.Handler) http.Handler
 	// PublicOrigin is the expected Origin header value for CSRF checks.
 	PublicOrigin string
 	// Static serves the embedded frontend; may be nil.
@@ -30,19 +34,36 @@ func NewRouter(cfg RouterConfig) http.Handler {
 		mux.Handle("GET /metrics", cfg.Metrics)
 	}
 
-	// Auth: login/callback are public, me/logout require a session.
-	cfg.Auth.RegisterPublicRoutes(mux)
+	// Login and callback are public but IP rate limited.
+	public := http.NewServeMux()
+	cfg.Auth.RegisterPublicRoutes(public)
+	loginHandler := http.Handler(public)
+	if cfg.LoginRateLimit != nil {
+		loginHandler = cfg.LoginRateLimit(public)
+	}
+	// Register the two public paths individually so they do not shadow
+	// other /api/auth/* routes handled by the session-protected mux.
+	mux.Handle("/api/auth/login", loginHandler)
+	mux.Handle("/api/auth/callback", loginHandler)
 
-	// /v1/* requires a Bearer token.
+	// /v1/* requires a Bearer token, then a per-token rate limit.
 	v1 := http.NewServeMux()
 	cfg.AI.RegisterRoutes(v1)
-	mux.Handle("/v1/", cfg.TokenMiddleware(v1))
+	var v1Handler http.Handler = v1
+	if cfg.TokenRateLimit != nil {
+		v1Handler = cfg.TokenRateLimit(v1Handler)
+	}
+	mux.Handle("/v1/", cfg.TokenMiddleware(v1Handler))
 
-	// /api/* requires a session; state-changing methods also require CSRF.
-	// Protected routes are registered on the inner mux so they inherit both.
+	// /api/* requires a session and CSRF; the rest is per-session rate limited.
 	protected := http.NewServeMux()
 	cfg.Auth.RegisterProtectedRoutes(protected)
-	mux.Handle("/api/", cfg.SessionMiddleware(CSRFMiddleware(cfg.PublicOrigin)(protected)))
+	var apiHandler http.Handler = protected
+	if cfg.SessionRateLimit != nil {
+		apiHandler = cfg.SessionRateLimit(apiHandler)
+	}
+	apiHandler = CSRFMiddleware(cfg.PublicOrigin)(apiHandler)
+	mux.Handle("/api/", cfg.SessionMiddleware(apiHandler))
 
 	if cfg.Static != nil {
 		mux.Handle("/", cfg.Static)

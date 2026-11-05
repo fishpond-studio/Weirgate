@@ -25,7 +25,7 @@ func (f *fakeTokenStore) FindTokenByHash(_ context.Context, hash string) (*Token
 }
 
 type fakeSessionStore struct {
-	mu   sync.Mutex
+	mu    sync.Mutex
 	items map[string]*Session
 }
 

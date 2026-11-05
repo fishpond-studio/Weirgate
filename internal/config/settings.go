@@ -1,0 +1,202 @@
+// Package config loads startup configuration from the environment and
+// runtime-tunable configuration from the settings table.
+package config
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync/atomic"
+	"time"
+)
+
+// Settings is the runtime-tunable configuration snapshot.
+//
+// It is replaced wholesale on reload so a reader never observes a half-applied
+// update, which is the failure mode of updating individual keys in place.
+type Settings struct {
+	Auth struct {
+		SessionTTL       Duration `json:"session_ttl"`
+		LoginIPPerMinute int      `json:"login_ip_per_minute"`
+	} `json:"auth"`
+
+	RateLimit struct {
+		TokenPerMinute int            `json:"token_per_minute"`
+		ModelPerMinute map[string]int `json:"model_per_minute"`
+		AdminPerMinute int            `json:"admin_per_minute"`
+		IPPerMinute    int            `json:"ip_per_minute"`
+	} `json:"rate_limit"`
+}
+
+// Duration is a time.Duration that marshals as a Go duration string ("30s").
+type Duration time.Duration
+
+// UnmarshalJSON parses a duration string.
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return fmt.Errorf("duration must be a string like \"30s\": %w", err)
+	}
+	parsed, err := time.ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	*d = Duration(parsed)
+	return nil
+}
+
+// MarshalJSON writes a duration string.
+func (d Duration) MarshalJSON() ([]byte, error) {
+	return json.Marshal(time.Duration(d).String())
+}
+
+// Std returns the value as a time.Duration.
+func (d Duration) Std() time.Duration { return time.Duration(d) }
+
+// DefaultSettings returns the values used when the settings table is empty.
+func DefaultSettings() Settings {
+	var s Settings
+	s.Auth.SessionTTL = Duration(7 * 24 * time.Hour)
+	s.Auth.LoginIPPerMinute = 10
+	s.RateLimit.TokenPerMinute = 100
+	s.RateLimit.ModelPerMinute = map[string]int{}
+	s.RateLimit.AdminPerMinute = 300
+	s.RateLimit.IPPerMinute = 20
+	return s
+}
+
+// Validate rejects values that would disable protection or break behaviour.
+func (s *Settings) Validate() error {
+	if s.Auth.SessionTTL.Std() < time.Hour || s.Auth.SessionTTL.Std() > 720*time.Hour {
+		return errors.New("auth.session_ttl must be between 1h and 720h")
+	}
+	if s.Auth.LoginIPPerMinute <= 0 {
+		return errors.New("auth.login_ip_per_minute must be positive")
+	}
+	if s.RateLimit.TokenPerMinute <= 0 {
+		return errors.New("rate_limit.token_per_minute must be positive")
+	}
+	if s.RateLimit.AdminPerMinute <= 0 {
+		return errors.New("rate_limit.admin_per_minute must be positive")
+	}
+	if s.RateLimit.IPPerMinute <= 0 {
+		return errors.New("rate_limit.ip_per_minute must be positive")
+	}
+	for model, limit := range s.RateLimit.ModelPerMinute {
+		if model == "" || limit <= 0 {
+			return fmt.Errorf("rate_limit.model_per_minute has an invalid entry %q", model)
+		}
+	}
+	return nil
+}
+
+// SettingsStore loads raw settings rows.
+type SettingsStore interface {
+	LoadSettings(ctx context.Context) (map[string]json.RawMessage, error)
+}
+
+// Manager holds the current settings snapshot.
+type Manager struct {
+	store   SettingsStore
+	current atomic.Pointer[Settings]
+	trigger chan struct{}
+	now     func() time.Time
+}
+
+// NewManager builds a Manager seeded with defaults.
+func NewManager(store SettingsStore) *Manager {
+	m := &Manager{store: store, trigger: make(chan struct{}, 1), now: time.Now}
+	def := DefaultSettings()
+	m.current.Store(&def)
+	return m
+}
+
+// Get returns the current snapshot. It never returns nil.
+func (m *Manager) Get() *Settings { return m.current.Load() }
+
+// Reload loads settings and swaps the snapshot atomically.
+// A validation failure keeps the previous snapshot in place.
+func (m *Manager) Reload(ctx context.Context) error {
+	s, err := m.load(ctx)
+	if err != nil {
+		return err
+	}
+	m.current.Store(s)
+	return nil
+}
+
+func (m *Manager) load(ctx context.Context) (*Settings, error) {
+	raw, err := m.store.LoadSettings(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load settings: %w", err)
+	}
+
+	s := DefaultSettings()
+	apply := func(key string, dst any) error {
+		v, ok := raw[key]
+		if !ok {
+			return nil
+		}
+		if err := json.Unmarshal(v, dst); err != nil {
+			return fmt.Errorf("decode setting %s: %w", key, err)
+		}
+		return nil
+	}
+
+	keys := map[string]any{
+		"auth.session_ttl":            &s.Auth.SessionTTL,
+		"auth.login_ip_per_minute":    &s.Auth.LoginIPPerMinute,
+		"rate_limit.token_per_minute": &s.RateLimit.TokenPerMinute,
+		"rate_limit.model_per_minute": &s.RateLimit.ModelPerMinute,
+		"rate_limit.admin_per_minute": &s.RateLimit.AdminPerMinute,
+		"rate_limit.ip_per_minute":    &s.RateLimit.IPPerMinute,
+	}
+	for key, dst := range keys {
+		if err := apply(key, dst); err != nil {
+			return nil, err
+		}
+	}
+	for key := range raw {
+		if _, known := keys[key]; !known {
+			slog.Warn("ignoring unknown setting", "key", key)
+		}
+	}
+
+	if err := s.Validate(); err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+// NotifyChange asks the reload loop to refresh immediately.
+func (m *Manager) NotifyChange() {
+	select {
+	case m.trigger <- struct{}{}:
+	default:
+	}
+}
+
+// Run refreshes settings periodically and on demand until ctx is cancelled.
+func (m *Manager) Run(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.reloadAndLog(ctx)
+		case <-m.trigger:
+			m.reloadAndLog(ctx)
+		}
+	}
+}
+
+func (m *Manager) reloadAndLog(ctx context.Context) {
+	if err := m.Reload(ctx); err != nil {
+		slog.Error("settings reload failed, keeping previous", "err", err)
+	}
+}

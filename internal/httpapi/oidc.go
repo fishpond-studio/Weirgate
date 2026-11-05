@@ -59,6 +59,7 @@ type StateStore interface {
 	Put(ctx context.Context, state string, st *LoginState, ttl time.Duration) error
 	Take(ctx context.Context, state string) (*LoginState, error)
 }
+
 // LoginState is what must survive the round trip to the IdP.
 type LoginState struct {
 	Verifier string

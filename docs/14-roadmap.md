@@ -32,15 +32,17 @@
 | 存储层基础 | `store/postgres` 连接、CRUD、集成测试 | ✅ |
 | OIDC 登录 | discovery、授权码 + PKCE、state/nonce、会话 | ✅ |
 | ID Token 验签 | JWKS 签名校验（RS256）、iss/aud/exp 校验 | ✅ |
+| 限流 | Token / 会话 / 登录 IP 三档，Redis + 本地降级 | ✅ |
+| `/metrics` | Prometheus 指标与 handler | ✅ |
 | API token 鉴权 | SHA-256 校验、user/token 查询 | ✅ |
 | `/health` | PG 503 / Redis 200+degraded | ✅ |
 | 前端占位 | `webdist` 嵌入 + 占位页 | ✅ |
 
 **未完成项**
 
-- [ ] 管理接口限流（Redis 计数已实现，尚未接入中间件）
-- [ ] `/metrics` 指标
 - [ ] 会话角色变更后强制失效（当前只在新登录时重新签发）
+- [ ] 系统配置的写接口（`PUT /api/settings`）：settings 表与快照已就绪，尚无管理端点
+- [ ] `/metrics` 与 `settings` 的热更新目前只覆盖 `auth` / `rate_limit` 两组；其余配置项在 M2–M5 引入时一并接入
 
 **验收标准**
 

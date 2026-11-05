@@ -17,6 +17,7 @@ import (
 	"github.com/fishpond-studio/Weirgate/internal/auth"
 	"github.com/fishpond-studio/Weirgate/internal/config"
 	"github.com/fishpond-studio/Weirgate/internal/httpapi"
+	"github.com/fishpond-studio/Weirgate/internal/metrics"
 	"github.com/fishpond-studio/Weirgate/internal/store/postgres"
 	"github.com/fishpond-studio/Weirgate/internal/store/redisstore"
 	"github.com/fishpond-studio/Weirgate/internal/webdist"
@@ -72,6 +73,23 @@ func run() error {
 	sessions := auth.NewSessionManager(redisstore.NewSessionStore(rdb), env.SessionSecret, env.SessionTTL())
 	authenticator := auth.NewAuthenticator(store)
 
+	settings := config.NewManager(store)
+	if err := settings.Reload(ctx); err != nil {
+		// Missing or invalid rows are not fatal: defaults keep the gateway up.
+		logger.Warn("settings load failed, using defaults", "err", err)
+	}
+	go settings.Run(ctx, 30*time.Second)
+
+	// Redis backs the limiter; the local limiter is used when Redis fails.
+	limiter := httpapi.NewFallbackLimiter(redisstore.NewSessionStore(rdb), httpapi.NewLocalLimiter())
+	reg := metrics.New()
+
+	rateCfg := httpapi.RateLimitConfig{
+		Settings: settings.Get,
+		Now:      time.Now,
+		OnReject: func(scope string) { reg.RateLimited.WithLabelValues(scope).Inc() },
+	}
+
 	oidcClient := &httpapi.OIDCClient{
 		Issuer:        env.OIDCIssuerURL,
 		ClientID:      env.OIDCClientID,
@@ -100,13 +118,18 @@ func run() error {
 		AI:                &httpapi.AIHandler{Models: store},
 		SessionMiddleware: httpapi.SessionMiddleware(sessions),
 		TokenMiddleware:   httpapi.AuthMiddleware(authenticator),
+		TokenRateLimit:    httpapi.RateLimitByToken(limiter, rateCfg),
+		SessionRateLimit:  httpapi.RateLimitBySession(limiter, rateCfg),
+		LoginRateLimit:    httpapi.RateLimitLogin(limiter, rateCfg, env.TrustProxy),
 		PublicOrigin:      env.PublicBaseURL,
 		Static:            staticHandler(),
+		Metrics:           reg.Handler(),
 	})
 
 	handler = httpapi.Chain(handler,
 		httpapi.Recovery(logger),
 		httpapi.RequestID,
+		httpapi.Metrics(reg),
 		httpapi.AccessLog(logger),
 	)
 

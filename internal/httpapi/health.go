@@ -14,11 +14,11 @@ type HealthChecker interface {
 
 // HealthHandler serves GET /health.
 type HealthHandler struct {
-	DB         Pinger
-	Redis      Pinger
-	CacheAge   func() time.Duration
-	Version    string
-	StartedAt  time.Time
+	DB        Pinger
+	Redis     Pinger
+	CacheAge  func() time.Duration
+	Version   string
+	StartedAt time.Time
 }
 
 // Pinger is the minimal interface a dependency must satisfy.

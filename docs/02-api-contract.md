@@ -815,6 +815,8 @@ GET /api/audit-logs?actor_user_id=1&object_type=channel&object_id=1&start=...&en
 
 Prometheus 格式。**应用层不做认证**，部署时必须只监听内网或由反向代理限制访问。见 [11-deployment.md](11-deployment.md#6-监控指标)。
 
+M1 已实现的指标：`weirgate_http_requests_total`、`weirgate_http_request_duration_seconds`、`weirgate_auth_token_total`、`weirgate_auth_session_total`、`weirgate_auth_oidc_login_total`、`weirgate_rate_limited_total`。渠道、规则、用量、通知相关指标随对应模块在 M2–M7 接入。
+
 ---
 
 ## 6. 限流响应
