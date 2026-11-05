@@ -1,0 +1,122 @@
+package channel
+
+import (
+	"errors"
+	"time"
+)
+
+// Persistence-facing types live here so both the store and the HTTP layer can
+// depend on them without importing each other.
+
+// Record is the stored form of a channel.
+type Record struct {
+	ID           int64
+	OwnerID      int64
+	OwnerName    string
+	Name         string
+	Type         string
+	BaseURL      string
+	KeyEncrypted []byte
+	Models       []string
+	ModelMapping map[string]string
+	Priority     int64
+	Weight       int
+	Status       int
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+}
+
+// AuditEntry is a management action recorded alongside the change.
+type AuditEntry struct {
+	ActorUserID int64
+	Action      string
+	ObjectType  string
+	ObjectID    string
+	Before      any
+	After       any
+	IP          string
+}
+
+// CreateParams carries a validated channel create request.
+type CreateParams struct {
+	OwnerID      int64
+	Name         string
+	Type         string
+	BaseURL      string
+	KeyEncrypted []byte
+	Models       []string
+	ModelMapping map[string]string
+	Priority     int64
+	Weight       int
+	Status       int
+	Audit        AuditEntry
+}
+
+// UpdateParams carries a partial update; nil fields are unchanged.
+type UpdateParams struct {
+	Name         *string
+	BaseURL      *string
+	KeyEncrypted []byte // nil means keep the existing key
+	Models       []string
+	ModelMapping map[string]string
+	Priority     *int64
+	Weight       *int
+	Status       *int
+	Audit        AuditEntry
+}
+
+// Filter narrows a channel listing.
+type Filter struct {
+	Type   string
+	Model  string
+	Status *int
+	Owner  *int64
+	Page   int
+	Size   int
+}
+
+// Limit returns the effective page size.
+func (f Filter) Limit() int {
+	if f.Size <= 0 || f.Size > 100 {
+		return 50
+	}
+	return f.Size
+}
+
+// Offset returns the row offset for the requested page.
+func (f Filter) Offset() int {
+	if f.Page <= 1 {
+		return 0
+	}
+	return (f.Page - 1) * f.Limit()
+}
+
+// Repository errors surfaced to handlers.
+var (
+	ErrNameTaken    = errors.New("channel name already exists")
+	ErrNotFound     = errors.New("channel not found")
+	ErrRuleNotFound = errors.New("rule not found")
+)
+
+// AsChannel converts a stored record into the request-path form.
+func (r *Record) AsChannel() *Channel {
+	mapping := r.ModelMapping
+	if mapping == nil {
+		mapping = map[string]string{}
+	}
+	return &Channel{
+		ID:           r.ID,
+		OwnerID:      r.OwnerID,
+		Name:         r.Name,
+		Type:         Protocol(r.Type),
+		BaseURL:      r.BaseURL,
+		KeyEncrypted: r.KeyEncrypted,
+		Models:       r.Models,
+		ModelMapping: mapping,
+		Priority:     r.Priority,
+		Weight:       r.Weight,
+		Status:       r.Status,
+		CreatedAt:    r.CreatedAt,
+		UpdatedAt:    r.UpdatedAt,
+	}
+}

@@ -1,0 +1,413 @@
+package postgres
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/fishpond-studio/Weirgate/internal/channel"
+)
+
+// CreateChannel inserts a channel and its abilities in one transaction.
+func (s *Store) CreateChannel(ctx context.Context, p channel.CreateParams) (*channel.Record, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin create channel: %w", err)
+	}
+	defer tx.Rollback()
+
+	mapping, err := marshalMapping(p.ModelMapping)
+	if err != nil {
+		return nil, err
+	}
+
+	var rec channel.Record
+	var modelsJSON []byte
+	var storedMapping []byte
+	err = tx.QueryRowContext(ctx, `
+INSERT INTO channels (owner_id, name, type, base_url, api_key_enc, models, model_mapping, priority, weight, status)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING id, owner_id, name, type, base_url, api_key_enc, array_to_json(models)::text, model_mapping,
+          priority, weight, status, created_at, updated_at`,
+		p.OwnerID, p.Name, p.Type, p.BaseURL, p.KeyEncrypted, p.Models, mapping, p.Priority, p.Weight, p.Status,
+	).Scan(&rec.ID, &rec.OwnerID, &rec.Name, &rec.Type, &rec.BaseURL, &rec.KeyEncrypted, &modelsJSON,
+		&storedMapping, &rec.Priority, &rec.Weight, &rec.Status, &rec.CreatedAt, &rec.UpdatedAt)
+	if err != nil {
+		return nil, translateChannelErr(err)
+	}
+	if err := json.Unmarshal(modelsJSON, &rec.Models); err != nil {
+		return nil, fmt.Errorf("decode models: %w", err)
+	}
+	rec.ModelMapping = p.ModelMapping
+	rec.KeyEncrypted = p.KeyEncrypted
+
+	if err := insertAbilities(ctx, tx, rec.ID, p.Models, p.Priority, p.Weight, p.Status); err != nil {
+		return nil, err
+	}
+
+	p.Audit.ObjectType = "channel"
+	p.Audit.ObjectID = fmt.Sprint(rec.ID)
+	p.Audit.After = auditChannelView(rec)
+	if err := insertAudit(ctx, tx, p.Audit); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit create channel: %w", err)
+	}
+	return &rec, nil
+}
+
+// UpdateChannel applies a partial update and rebuilds abilities atomically.
+func (s *Store) UpdateChannel(ctx context.Context, id int64, p channel.UpdateParams) (*channel.Record, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin update channel: %w", err)
+	}
+	defer tx.Rollback()
+
+	current, err := loadChannelForUpdate(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	before := auditChannelView(*current)
+
+	if p.Name != nil {
+		current.Name = *p.Name
+	}
+	if p.BaseURL != nil {
+		current.BaseURL = *p.BaseURL
+	}
+	if p.KeyEncrypted != nil {
+		current.KeyEncrypted = p.KeyEncrypted
+	}
+	if p.Models != nil {
+		current.Models = p.Models
+	}
+	if p.ModelMapping != nil {
+		current.ModelMapping = p.ModelMapping
+	}
+	if p.Priority != nil {
+		current.Priority = *p.Priority
+	}
+	if p.Weight != nil {
+		current.Weight = *p.Weight
+	}
+	if p.Status != nil {
+		current.Status = *p.Status
+	}
+
+	mapping, err := marshalMapping(current.ModelMapping)
+	if err != nil {
+		return nil, err
+	}
+
+	_, err = tx.ExecContext(ctx, `
+UPDATE channels SET
+  name = $2, base_url = $3, api_key_enc = $4, models = $5, model_mapping = $6,
+  priority = $7, weight = $8, status = $9, updated_at = now()
+WHERE id = $1`,
+		id, current.Name, current.BaseURL, current.KeyEncrypted, current.Models, mapping,
+		current.Priority, current.Weight, current.Status)
+	if err != nil {
+		return nil, translateChannelErr(err)
+	}
+
+	// Abilities mirror the channel's model list, priority, weight and status.
+	if err := replaceAbilities(ctx, tx, id, current.Models, current.Priority, current.Weight, current.Status); err != nil {
+		return nil, err
+	}
+
+	updated, err := loadChannelForUpdate(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+
+	p.Audit.ObjectType = "channel"
+	p.Audit.ObjectID = fmt.Sprint(id)
+	p.Audit.Before = before
+	p.Audit.After = auditChannelView(*updated)
+	if err := insertAudit(ctx, tx, p.Audit); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit update channel: %w", err)
+	}
+	return updated, nil
+}
+
+// DisableChannel soft-deletes a channel and disables its abilities.
+func (s *Store) DisableChannel(ctx context.Context, id int64, audit channel.AuditEntry) (*channel.Record, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin disable channel: %w", err)
+	}
+	defer tx.Rollback()
+
+	current, err := loadChannelForUpdate(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	before := auditChannelView(*current)
+
+	_, err = tx.ExecContext(ctx, `
+UPDATE channels SET status = $2, updated_at = now() WHERE id = $1`, id, channel.StatusDisabled)
+	if err != nil {
+		return nil, fmt.Errorf("disable channel: %w", err)
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE abilities SET enabled = false WHERE channel_id = $1`, id)
+	if err != nil {
+		return nil, fmt.Errorf("disable abilities: %w", err)
+	}
+
+	current.Status = channel.StatusDisabled
+
+	audit.ObjectType = "channel"
+	audit.ObjectID = fmt.Sprint(id)
+	audit.Before = before
+	audit.After = auditChannelView(*current)
+	if err := insertAudit(ctx, tx, audit); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit disable channel: %w", err)
+	}
+	return current, nil
+}
+
+// GetChannel loads one channel with its owner name.
+func (s *Store) GetChannel(ctx context.Context, id int64) (*channel.Record, error) {
+	return s.scanChannel(s.db.QueryRowContext(ctx, channelSelect+` WHERE c.id = $1`, id))
+}
+
+// ListRecords returns channels matching the filter.
+func (s *Store) ListRecords(ctx context.Context, f channel.Filter) ([]*channel.Record, int64, error) {
+	where, args := buildChannelWhere(f)
+
+	var total int64
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM channels c`+where, args...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count channels: %w", err)
+	}
+
+	args = append(args, f.Limit(), f.Offset())
+	rows, err := s.db.QueryContext(ctx,
+		channelSelect+where+` ORDER BY c.id LIMIT $`+fmt.Sprint(len(args)-1)+` OFFSET $`+fmt.Sprint(len(args)), args...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("list channels: %w", err)
+	}
+	defer rows.Close()
+
+	var out []*channel.Record
+	for rows.Next() {
+		rec, err := s.scanChannel(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, rec)
+	}
+	return out, total, rows.Err()
+}
+
+// buildChannelWhere turns a filter into a WHERE clause with numbered placeholders.
+func buildChannelWhere(f channel.Filter) (string, []any) {
+	var conds []string
+	var args []any
+
+	add := func(cond string, value any) {
+		args = append(args, value)
+		conds = append(conds, fmt.Sprintf(cond, len(args)))
+	}
+
+	if f.Type != "" {
+		add("c.type = $%d", f.Type)
+	}
+	if f.Model != "" {
+		add("c.models @> ARRAY[$%d]::text[]", f.Model)
+	}
+	if f.Status != nil {
+		add("c.status = $%d", *f.Status)
+	}
+	if f.Owner != nil {
+		add("c.owner_id = $%d", *f.Owner)
+	}
+
+	if len(conds) == 0 {
+		return "", args
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
+}
+
+const channelSelect = `
+SELECT c.id, c.owner_id, COALESCE(u.name, ''), c.name, c.type, c.base_url, c.api_key_enc,
+       array_to_json(c.models)::text, c.model_mapping, c.priority, c.weight, c.status, c.created_at, c.updated_at
+FROM channels c
+LEFT JOIN users u ON u.id = c.owner_id`
+
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+func (s *Store) scanChannel(row scanner) (*channel.Record, error) {
+	rec, err := scanChannelRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, channel.ErrNotFound
+	}
+	return rec, err
+}
+
+// loadChannelForUpdate locks the channel row for the duration of the transaction.
+//
+// FOR UPDATE cannot be used with the owner join (PostgreSQL rejects it on the
+// nullable side), so the row is locked first and then read through the join.
+func loadChannelForUpdate(ctx context.Context, tx *sql.Tx, id int64) (*channel.Record, error) {
+	if _, err := tx.ExecContext(ctx, `SELECT id FROM channels WHERE id = $1 FOR UPDATE`, id); err != nil {
+		if isNoRows(err) {
+			return nil, channel.ErrNotFound
+		}
+		return nil, fmt.Errorf("lock channel: %w", err)
+	}
+
+	row := tx.QueryRowContext(ctx, channelSelect+` WHERE c.id = $1`, id)
+	rec, err := scanChannelRow(row)
+	if isNoRows(err) {
+		return nil, channel.ErrNotFound
+	}
+	return rec, err
+}
+
+// isNoRows reports whether err wraps sql.ErrNoRows.
+func isNoRows(err error) bool {
+	return err != nil && errors.Is(err, sql.ErrNoRows)
+}
+
+// scanChannelRow decodes one channel row.
+//
+// TEXT[] columns cannot be scanned straight into []string through
+// database/sql, so they go through pgtype.FlatArray.
+func scanChannelRow(row scanner) (*channel.Record, error) {
+	var rec channel.Record
+	var modelsJSON []byte
+	var mapping []byte
+
+	err := row.Scan(&rec.ID, &rec.OwnerID, &rec.OwnerName, &rec.Name, &rec.Type, &rec.BaseURL,
+		&rec.KeyEncrypted, &modelsJSON, &mapping, &rec.Priority, &rec.Weight, &rec.Status,
+		&rec.CreatedAt, &rec.UpdatedAt)
+	if err != nil {
+		return nil, fmt.Errorf("scan channel: %w", err)
+	}
+	if err := json.Unmarshal(modelsJSON, &rec.Models); err != nil {
+		return nil, fmt.Errorf("decode models: %w", err)
+	}
+
+	if err := json.Unmarshal(mapping, &rec.ModelMapping); err != nil {
+		return nil, fmt.Errorf("decode model_mapping: %w", err)
+	}
+	if rec.ModelMapping == nil {
+		rec.ModelMapping = map[string]string{}
+	}
+	return &rec, nil
+}
+
+func insertAbilities(ctx context.Context, tx *sql.Tx, channelID int64, models []string, priority int64, weight, status int) error {
+	enabled := status == channel.StatusEnabled
+	for _, m := range models {
+		_, err := tx.ExecContext(ctx, `
+INSERT INTO abilities (model, channel_id, enabled, priority, weight) VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (model, channel_id) DO UPDATE SET
+  enabled = EXCLUDED.enabled, priority = EXCLUDED.priority, weight = EXCLUDED.weight`,
+			m, channelID, enabled, priority, weight)
+		if err != nil {
+			return fmt.Errorf("insert ability %s: %w", m, err)
+		}
+	}
+	return nil
+}
+
+// replaceAbilities makes the abilities table match the channel exactly:
+// models removed from the channel are deleted, the rest are upserted with the
+// channel's current priority, weight and status.
+func replaceAbilities(ctx context.Context, tx *sql.Tx, channelID int64, models []string, priority int64, weight, status int) error {
+	_, err := tx.ExecContext(ctx, `
+DELETE FROM abilities WHERE channel_id = $1 AND NOT (model = ANY($2))`, channelID, models)
+	if err != nil {
+		return fmt.Errorf("prune abilities: %w", err)
+	}
+
+	enabled := status == channel.StatusEnabled
+	for _, m := range models {
+		_, err := tx.ExecContext(ctx, `
+INSERT INTO abilities (model, channel_id, enabled, priority, weight) VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (model, channel_id) DO UPDATE SET
+  enabled = EXCLUDED.enabled, priority = EXCLUDED.priority, weight = EXCLUDED.weight`,
+			m, channelID, enabled, priority, weight)
+		if err != nil {
+			return fmt.Errorf("upsert ability %s: %w", m, err)
+		}
+	}
+	return nil
+}
+
+func insertAudit(ctx context.Context, tx *sql.Tx, e channel.AuditEntry) error {
+	before, err := json.Marshal(e.Before)
+	if err != nil {
+		return fmt.Errorf("encode audit before: %w", err)
+	}
+	after, err := json.Marshal(e.After)
+	if err != nil {
+		return fmt.Errorf("encode audit after: %w", err)
+	}
+
+	_, err = tx.ExecContext(ctx, `
+INSERT INTO audit_logs (actor_user_id, action, object_type, object_id, before, after, ip)
+VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::inet)`,
+		e.ActorUserID, e.Action, e.ObjectType, e.ObjectID, nullJSON(e.Before, before), nullJSON(e.After, after), e.IP)
+	if err != nil {
+		return fmt.Errorf("insert audit: %w", err)
+	}
+	return nil
+}
+
+func nullJSON(v any, encoded []byte) any {
+	if v == nil {
+		return nil
+	}
+	return encoded
+}
+
+func marshalMapping(m map[string]string) ([]byte, error) {
+	if m == nil {
+		return []byte("{}"), nil
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return nil, fmt.Errorf("encode model_mapping: %w", err)
+	}
+	return b, nil
+}
+
+// auditChannelView is the redacted shape stored in audit_logs: never the key.
+func auditChannelView(rec channel.Record) map[string]any {
+	return map[string]any{
+		"name":          rec.Name,
+		"type":          rec.Type,
+		"base_url":      rec.BaseURL,
+		"models":        rec.Models,
+		"model_mapping": rec.ModelMapping,
+		"priority":      rec.Priority,
+		"weight":        rec.Weight,
+		"status":        rec.Status,
+	}
+}
+
+func translateChannelErr(err error) error {
+	msg := err.Error()
+	if strings.Contains(msg, "channels_name_unique") {
+		return channel.ErrNameTaken
+	}
+	return fmt.Errorf("channel write: %w", err)
+}

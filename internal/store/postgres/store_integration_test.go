@@ -7,7 +7,6 @@ import (
 
 	"github.com/fishpond-studio/Weirgate/internal/auth"
 	"github.com/fishpond-studio/Weirgate/internal/cryptox"
-	"github.com/fishpond-studio/Weirgate/internal/httpapi"
 	"github.com/fishpond-studio/Weirgate/migrations"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -53,7 +52,7 @@ func TestUpsertOIDCUser(t *testing.T) {
 	store := NewStore(db)
 	ctx := context.Background()
 
-	id := httpapi.OIDCIdentity{
+	id := auth.OIDCIdentity{
 		Issuer: "https://idp.test", Subject: "sub-1",
 		Email: "alice@example.com", Name: "Alice", EmailVerified: true,
 	}
@@ -65,7 +64,7 @@ func TestUpsertOIDCUser(t *testing.T) {
 	assert.Equal(t, auth.RoleUser, u.Role)
 
 	// Second login updates rather than creates.
-	u2, created2, err := store.UpsertOIDCUser(ctx, httpapi.OIDCIdentity{
+	u2, created2, err := store.UpsertOIDCUser(ctx, auth.OIDCIdentity{
 		Issuer: "https://idp.test", Subject: "sub-1", Email: "alice@example.com", Name: "Alice B.",
 	})
 	require.NoError(t, err)
@@ -79,7 +78,7 @@ func TestTokenLifecycle(t *testing.T) {
 	store := NewStore(db)
 	ctx := context.Background()
 
-	u, _, err := store.UpsertOIDCUser(ctx, httpapi.OIDCIdentity{
+	u, _, err := store.UpsertOIDCUser(ctx, auth.OIDCIdentity{
 		Issuer: "https://idp.test", Subject: "sub-1", Name: "Alice",
 	})
 	require.NoError(t, err)
@@ -110,7 +109,7 @@ func TestFindTokenByHash_DisabledUserRejected(t *testing.T) {
 	store := NewStore(db)
 	ctx := context.Background()
 
-	u, _, err := store.UpsertOIDCUser(ctx, httpapi.OIDCIdentity{
+	u, _, err := store.UpsertOIDCUser(ctx, auth.OIDCIdentity{
 		Issuer: "https://idp.test", Subject: "sub-1", Name: "Alice",
 	})
 	require.NoError(t, err)
@@ -136,7 +135,7 @@ func TestListModels(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, models)
 
-	u, _, err := store.UpsertOIDCUser(ctx, httpapi.OIDCIdentity{
+	u, _, err := store.UpsertOIDCUser(ctx, auth.OIDCIdentity{
 		Issuer: "https://idp.test", Subject: "sub-1", Name: "Alice",
 	})
 	require.NoError(t, err)

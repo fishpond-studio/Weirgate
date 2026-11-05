@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+
+	"github.com/fishpond-studio/Weirgate/internal/auth"
 	"time"
 )
 
@@ -128,18 +130,18 @@ func (c *OIDCClient) BeginLogin(ctx context.Context) (string, error) {
 }
 
 // CompleteLogin exchanges the code and validates the ID Token.
-func (c *OIDCClient) CompleteLogin(ctx context.Context, code, state string) (OIDCIdentity, error) {
+func (c *OIDCClient) CompleteLogin(ctx context.Context, code, state string) (auth.OIDCIdentity, error) {
 	st, err := c.States.Take(ctx, state)
 	if err != nil {
-		return OIDCIdentity{}, fmt.Errorf("consume login state: %w", err)
+		return auth.OIDCIdentity{}, fmt.Errorf("consume login state: %w", err)
 	}
 	if st == nil {
-		return OIDCIdentity{}, errors.New("unknown or expired login state")
+		return auth.OIDCIdentity{}, errors.New("unknown or expired login state")
 	}
 
 	doc, err := c.discover(ctx)
 	if err != nil {
-		return OIDCIdentity{}, err
+		return auth.OIDCIdentity{}, err
 	}
 
 	form := url.Values{}
@@ -152,34 +154,34 @@ func (c *OIDCClient) CompleteLogin(ctx context.Context, code, state string) (OID
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, doc.TokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return OIDCIdentity{}, err
+		return auth.OIDCIdentity{}, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return OIDCIdentity{}, fmt.Errorf("token request: %w", err)
+		return auth.OIDCIdentity{}, fmt.Errorf("token request: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return OIDCIdentity{}, fmt.Errorf("token endpoint returned %d", resp.StatusCode)
+		return auth.OIDCIdentity{}, fmt.Errorf("token endpoint returned %d", resp.StatusCode)
 	}
 
 	var tr struct {
 		IDToken string `json:"id_token"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tr); err != nil {
-		return OIDCIdentity{}, fmt.Errorf("decode token response: %w", err)
+		return auth.OIDCIdentity{}, fmt.Errorf("decode token response: %w", err)
 	}
 	if tr.IDToken == "" {
-		return OIDCIdentity{}, errors.New("token response missing id_token")
+		return auth.OIDCIdentity{}, errors.New("token response missing id_token")
 	}
 
 	claims, err := c.verifyIDToken(ctx, tr.IDToken, st.Nonce)
 	if err != nil {
-		return OIDCIdentity{}, err
+		return auth.OIDCIdentity{}, err
 	}
 
 	name := claims.Name
@@ -190,7 +192,7 @@ func (c *OIDCClient) CompleteLogin(ctx context.Context, code, state string) (OID
 		name = claims.Email
 	}
 
-	return OIDCIdentity{
+	return auth.OIDCIdentity{
 		Issuer:        c.Issuer,
 		Subject:       claims.Subject,
 		Email:         strings.ToLower(claims.Email),

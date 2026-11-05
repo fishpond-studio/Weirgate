@@ -1,0 +1,155 @@
+package channel
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Store is the persistence surface the cache needs.
+type Store interface {
+	// ListChannels returns every channel, including disabled ones.
+	ListChannels(ctx context.Context) ([]*Channel, error)
+	// ListEnabledAbilities returns channel ID -> enabled public model names.
+	ListEnabledAbilities(ctx context.Context) (map[int64][]string, error)
+	// ListEnabledRules returns enabled rules grouped by channel ID.
+	ListEnabledRules(ctx context.Context) (map[int64][]Rule, error)
+}
+
+// Decrypter decrypts a stored channel key.
+type Decrypter interface {
+	Decrypt(data []byte) (string, error)
+}
+
+// Manager owns the cache snapshot and its rebuild loop.
+type Manager struct {
+	store   Store
+	cipher  Decrypter
+	logger  *slog.Logger
+	current atomic.Pointer[Cache]
+	trigger chan struct{}
+	now     func() time.Time
+
+	mu      sync.Mutex
+	lastErr error
+}
+
+// NewManager builds a Manager with an empty cache.
+func NewManager(store Store, cipher Decrypter, logger *slog.Logger) *Manager {
+	m := &Manager{
+		store:   store,
+		cipher:  cipher,
+		logger:  logger,
+		trigger: make(chan struct{}, 1),
+		now:     time.Now,
+	}
+	m.current.Store(&Cache{byModel: map[string][]*Channel{}, byID: map[int64]*Channel{}, builtAt: time.Time{}})
+	return m
+}
+
+// Get returns the current snapshot. It never returns nil.
+func (m *Manager) Get() *Cache { return m.current.Load() }
+
+// Age reports how long ago the snapshot was built.
+func (m *Manager) Age() time.Duration {
+	built := m.Get().BuiltAt()
+	if built.IsZero() {
+		return time.Duration(1<<63 - 1)
+	}
+	return m.now().Sub(built)
+}
+
+// Rebuild loads routing data and swaps the snapshot atomically.
+func (m *Manager) Rebuild(ctx context.Context) error {
+	channels, err := m.store.ListChannels(ctx)
+	if err != nil {
+		return m.fail(err)
+	}
+
+	abilities, err := m.store.ListEnabledAbilities(ctx)
+	if err != nil {
+		return m.fail(err)
+	}
+
+	rules, err := m.store.ListEnabledRules(ctx)
+	if err != nil {
+		return m.fail(err)
+	}
+
+	// Only channels that are enabled and decryptable can be routed to.
+	routable := make([]*Channel, 0, len(channels))
+	for _, ch := range channels {
+		if ch.Status != StatusEnabled {
+			continue
+		}
+		key, err := m.cipher.Decrypt(ch.KeyEncrypted)
+		if err != nil {
+			m.logger.Error("decrypt channel key failed", "channel_id", ch.ID, "err", err)
+			continue
+		}
+		ch.APIKey = key
+		ch.Rules = rules[ch.ID]
+		routable = append(routable, ch)
+	}
+
+	m.current.Store(Build(routable, abilities, m.now()))
+
+	m.mu.Lock()
+	m.lastErr = nil
+	m.mu.Unlock()
+	return nil
+}
+
+// LastError returns the error from the most recent failed rebuild, if any.
+func (m *Manager) LastError() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastErr
+}
+
+func (m *Manager) fail(err error) error {
+	m.mu.Lock()
+	m.lastErr = err
+	m.mu.Unlock()
+	m.logger.Error("channel cache rebuild failed, keeping previous", "err", err)
+	return err
+}
+
+// NotifyChange asks the rebuild loop to refresh immediately.
+//
+// Concurrent notifications collapse into one pending rebuild.
+func (m *Manager) NotifyChange() {
+	select {
+	case m.trigger <- struct{}{}:
+	default:
+	}
+}
+
+// Run rebuilds periodically and on demand until ctx is cancelled.
+func (m *Manager) Run(ctx context.Context, interval time.Duration) {
+	if err := m.Rebuild(ctx); err != nil {
+		// A failed initial rebuild leaves an empty cache; requests will
+		// report model_not_found until a later rebuild succeeds.
+		m.logger.Error("initial channel cache rebuild failed", "err", err)
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_ = m.Rebuild(ctx)
+		case <-m.trigger:
+			_ = m.Rebuild(ctx)
+		}
+	}
+}
+
+// ErrNoStore is returned when the manager has no store configured.
+var ErrNoStore = errors.New("channel store is nil")
