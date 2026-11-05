@@ -21,6 +21,7 @@ import (
 	"github.com/fishpond-studio/Weirgate/internal/httpapi"
 	"github.com/fishpond-studio/Weirgate/internal/metrics"
 	"github.com/fishpond-studio/Weirgate/internal/relay"
+	"github.com/fishpond-studio/Weirgate/internal/rules"
 	"github.com/fishpond-studio/Weirgate/internal/store/postgres"
 	"github.com/fishpond-studio/Weirgate/internal/store/redisstore"
 	"github.com/fishpond-studio/Weirgate/internal/webdist"
@@ -121,9 +122,17 @@ func run() error {
 	defer cancelCache()
 	go channelCache.Run(cacheCtx, 30*time.Second)
 
+	ruleEngine := rules.NewEngine(rules.Config{
+		Redis:      rdb.Client,
+		Metrics:    reg,
+		Logger:     logger,
+		StaleAfter: settings.Get().Rules.UsageSnapshotStaleAfter.Std(),
+	})
+
 	rly := relay.New(relay.Config{
 		Cache:    channelCache.Get,
 		Settings: settings.Get,
+		Rules:    relay.NewRuleEngineAdapter(ruleEngine),
 		Logger:   logger,
 	})
 

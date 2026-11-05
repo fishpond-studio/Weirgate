@@ -62,6 +62,13 @@ func CanonToGeminiRequest(req *canon.ChatRequest) (*dto.GeminiRequest, error) {
 			Parts: parts,
 		})
 	}
+	if len(out.Contents) > 0 && out.Contents[0].Role != "user" {
+		empty := ""
+		out.Contents = append([]dto.GeminiContent{{
+			Role:  "user",
+			Parts: []dto.GeminiPart{{Text: &empty}},
+		}}, out.Contents...)
+	}
 
 	if req.Temperature != nil || req.TopP != nil || req.TopK != nil || req.MaxTokens != nil || len(req.Stop) > 0 {
 		out.GenerationConfig = &dto.GeminiGenerationConfig{

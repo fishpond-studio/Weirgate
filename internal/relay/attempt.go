@@ -135,12 +135,10 @@ func (r *Relay) executeChatAttempt(
 	}
 
 	if !reqCtx.IsStream {
-		bodyTimer := time.AfterFunc(opts.streamIdleTimeout, func() {
+		respBody, readErr := readResponseBodyWithTimeout(resp.Body, maxNonStreamResponseBytes, opts.nonStreamTimeout, func() {
 			timedOut.Store(true)
 			cancelUpstream()
 		})
-		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxNonStreamResponseBytes))
-		bodyTimer.Stop()
 		if readErr != nil {
 			gwErr := classifyTransportError(readErr, clientCtx.Err() != nil, timedOut.Load())
 			reason := EndReasonError
@@ -378,12 +376,19 @@ func (r *Relay) executeEmbeddingAttempt(
 		}
 	}
 
-	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxNonStreamResponseBytes))
+	respBody, readErr := readResponseBodyWithTimeout(resp.Body, maxNonStreamResponseBytes, opts.nonStreamTimeout, func() {
+		timedOut.Store(true)
+		cancelUpstream()
+	})
 	if readErr != nil {
 		gwErr := classifyTransportError(readErr, clientCtx.Err() != nil, timedOut.Load())
+		reason := EndReasonError
+		if gwErr.Code == "client_gone" {
+			reason = EndReasonClientGone
+		}
 		return attemptResult{
 			statusCode: gwErr.Status,
-			endReason:  EndReasonError,
+			endReason:  reason,
 			err:        gwErr,
 		}
 	}
@@ -466,4 +471,33 @@ func writeRawJSONResponse(w http.ResponseWriter, channelID int64, attempts int, 
 	h.Set("X-Weirgate-Attempts", strconv.Itoa(attempts))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+type progressTimeoutReader struct {
+	r       io.Reader
+	timer   *time.Timer
+	timeout time.Duration
+}
+
+func (p *progressTimeoutReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		resetTimer(p.timer, p.timeout)
+	}
+	return n, err
+}
+
+func readResponseBodyWithTimeout(body io.Reader, maxBytes int64, timeout time.Duration, onTimeout func()) ([]byte, error) {
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	timer := time.AfterFunc(timeout, onTimeout)
+	defer timer.Stop()
+
+	pr := &progressTimeoutReader{
+		r:       io.LimitReader(body, maxBytes),
+		timer:   timer,
+		timeout: timeout,
+	}
+	return io.ReadAll(pr)
 }

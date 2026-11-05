@@ -63,6 +63,7 @@ type runtimeOptions struct {
 	defaultMaxOutputTokens int
 	connectTimeout         time.Duration
 	firstByteTimeout       time.Duration
+	nonStreamTimeout       time.Duration
 	streamIdleTimeout      time.Duration
 	maxRequestBodyBytes    int64
 }
@@ -130,11 +131,16 @@ func (r *Relay) options() runtimeOptions {
 		def := config.DefaultSettings()
 		s = &def
 	}
+	nonStreamTimeout := s.Relay.NonStreamTimeout.Std()
+	if nonStreamTimeout <= 0 {
+		nonStreamTimeout = 5 * time.Minute
+	}
 	return runtimeOptions{
 		maxRetries:             s.Relay.MaxRetries,
 		defaultMaxOutputTokens: s.Relay.DefaultMaxOutputTokens,
 		connectTimeout:         s.Relay.UpstreamConnectTimeout.Std(),
 		firstByteTimeout:       s.Relay.UpstreamFirstByteTimeout.Std(),
+		nonStreamTimeout:       nonStreamTimeout,
 		streamIdleTimeout:      s.Relay.StreamIdleTimeout.Std(),
 		maxRequestBodyBytes:    s.Relay.MaxRequestBodyBytes,
 	}

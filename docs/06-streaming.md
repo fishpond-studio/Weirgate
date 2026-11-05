@@ -356,6 +356,7 @@ func (r *UsageRecorder) RecordStreamUsage(status *StreamStatus, finalUsage *cano
 |---|---|---|
 | 建立连接 | 10s | 连不上上游就换渠道 |
 | 首字节 | 30s | 上游响应慢，可重试（此时还没向客户端输出） |
+| 非流式读取 | 5m | 非流式（chat / embeddings）响应体读取空闲超时（`relay.non_stream_timeout`），有读取进展时重置，避免长输出被 60s 流空闲超时截断，也防止上游先回 200 头再挂住 body |
 | 流空闲 | 60s | 两个 chunk 之间超过 60s 视为卡死 |
 | 总时长 | 无上限 | 长文本生成可能几分钟 |
 
@@ -455,3 +456,4 @@ func (f *flushRecorder) Flush() {
 |---|---|
 | 2026-11-05 | 初稿（工程版：同协议流式） |
 | 2026-11-05 | 收敛：canon 事件管线、三协议渲染、Gemini EOF 语义、跨协议测试矩阵、重试边界 |
+| 2026-11-06 | 补充非流式响应体读取超时（`relay.non_stream_timeout`，带读取进展重置） |

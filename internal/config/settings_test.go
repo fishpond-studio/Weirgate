@@ -121,8 +121,11 @@ func TestValidate_RejectsNonPositive(t *testing.T) {
 		{"default max tokens", func(s *Settings) { s.Relay.DefaultMaxOutputTokens = 0 }},
 		{"connect timeout", func(s *Settings) { s.Relay.UpstreamConnectTimeout = Duration(100 * time.Millisecond) }},
 		{"first byte timeout", func(s *Settings) { s.Relay.UpstreamFirstByteTimeout = Duration(0) }},
+		{"non stream timeout", func(s *Settings) { s.Relay.NonStreamTimeout = Duration(5 * time.Second) }},
 		{"stream idle timeout", func(s *Settings) { s.Relay.StreamIdleTimeout = Duration(5 * time.Second) }},
 		{"max body bytes", func(s *Settings) { s.Relay.MaxRequestBodyBytes = 100 }},
+		{"usage snapshot interval", func(s *Settings) { s.Rules.UsageSnapshotInterval = Duration(0) }},
+		{"usage snapshot stale", func(s *Settings) { s.Rules.UsageSnapshotStaleAfter = Duration(time.Second) }},
 	}
 
 	for _, tt := range tests {

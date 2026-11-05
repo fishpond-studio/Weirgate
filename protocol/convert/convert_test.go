@@ -101,6 +101,30 @@ func TestClaudePrependUserWhenFirstIsAssistant(t *testing.T) {
 	require.Len(t, c.Messages, 2)
 	assert.Equal(t, canon.RoleUser, c.Messages[0].Role)
 	assert.Equal(t, canon.RoleAssistant, c.Messages[1].Role)
+
+	// Also verify CanonToGeminiRequest guarantees contents[0].role == "user"
+	// even when the canonical request starts with an assistant prefill turn
+	// (e.g. from OpenAI entry or direct canon construction).
+	oaPrefill, err := ParseOpenAIChatRequest([]byte(`{
+		"model": "gemini-2.5-pro",
+		"messages": [
+			{"role": "system", "content": "Return JSON"},
+			{"role": "assistant", "content": "{"}
+		]
+	}`))
+	require.NoError(t, err)
+	canonPrefill, err := OpenAIChatRequestToCanon(oaPrefill)
+	require.NoError(t, err)
+	require.Len(t, canonPrefill.Messages, 1)
+	assert.Equal(t, canon.RoleAssistant, canonPrefill.Messages[0].Role)
+
+	gemReq, err := CanonToGeminiRequest(canonPrefill)
+	require.NoError(t, err)
+	require.Len(t, gemReq.Contents, 2)
+	assert.Equal(t, "user", gemReq.Contents[0].Role)
+	assert.Equal(t, "model", gemReq.Contents[1].Role)
+	require.NotNil(t, gemReq.Contents[1].Parts[0].Text)
+	assert.Equal(t, "{", *gemReq.Contents[1].Parts[0].Text)
 }
 
 func TestUnsupportedCrossProtocolParametersReturn400(t *testing.T) {

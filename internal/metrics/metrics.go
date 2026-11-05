@@ -13,24 +13,25 @@ import (
 type Registry struct {
 	reg *prometheus.Registry
 
-	HTTPRequests     *prometheus.CounterVec
-	HTTPDuration     *prometheus.HistogramVec
-	AuthToken        *prometheus.CounterVec
-	AuthSession      *prometheus.CounterVec
-	OIDCLogin        *prometheus.CounterVec
-	RateLimited      *prometheus.CounterVec
-	ChannelCacheAge  prometheus.Gauge
-	ChannelRebuilds  *prometheus.CounterVec
-	SelectTotal      *prometheus.CounterVec
-	SelectNoChannel  prometheus.Counter
-	RuleFilter       *prometheus.CounterVec
-	RuleCooldownOpen prometheus.Gauge
-	UsageRecords     prometheus.Counter
-	UsageDropped     prometheus.Counter
-	UsageFlush       *prometheus.CounterVec
-	UsageFallback    prometheus.Counter
-	UsageAggregate   *prometheus.CounterVec
-	NotifyTotal      *prometheus.CounterVec
+	HTTPRequests            *prometheus.CounterVec
+	HTTPDuration            *prometheus.HistogramVec
+	AuthToken               *prometheus.CounterVec
+	AuthSession             *prometheus.CounterVec
+	OIDCLogin               *prometheus.CounterVec
+	RateLimited             *prometheus.CounterVec
+	ChannelCacheAge         prometheus.Gauge
+	ChannelRebuilds         *prometheus.CounterVec
+	SelectTotal             *prometheus.CounterVec
+	SelectNoChannel         prometheus.Counter
+	RuleFilter              *prometheus.CounterVec
+	RuleCooldownOpen        prometheus.Gauge
+	RuleConcurrencyInflight *prometheus.GaugeVec
+	UsageRecords            prometheus.Counter
+	UsageDropped            prometheus.Counter
+	UsageFlush              *prometheus.CounterVec
+	UsageFallback           prometheus.Counter
+	UsageAggregate          *prometheus.CounterVec
+	NotifyTotal             *prometheus.CounterVec
 }
 
 // New builds a registry with every collector registered.
@@ -98,6 +99,11 @@ func New() *Registry {
 		Help: "Channels currently in cooldown.",
 	})
 
+	r.RuleConcurrencyInflight = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "weirgate_rule_concurrency_inflight",
+		Help: "Active concurrent requests per channel.",
+	}, []string{"channel_id"})
+
 	r.UsageRecords = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "weirgate_usage_records_total",
 		Help: "Usage records enqueued.",
@@ -132,7 +138,7 @@ func New() *Registry {
 		r.HTTPRequests, r.HTTPDuration,
 		r.AuthToken, r.AuthSession, r.OIDCLogin, r.RateLimited,
 		r.ChannelCacheAge, r.ChannelRebuilds, r.SelectTotal, r.SelectNoChannel,
-		r.RuleFilter, r.RuleCooldownOpen,
+		r.RuleFilter, r.RuleCooldownOpen, r.RuleConcurrencyInflight,
 		r.UsageRecords, r.UsageDropped, r.UsageFlush, r.UsageFallback, r.UsageAggregate,
 		r.NotifyTotal,
 	)
@@ -148,6 +154,26 @@ func (r *Registry) Handler() http.Handler {
 		ErrorHandling: promhttp.ContinueOnError,
 		Timeout:       10 * time.Second,
 	})
+}
+
+// RecordRuleFilter records an admission filter event.
+func (r *Registry) RecordRuleFilter(ruleType, action string) {
+	r.RuleFilter.WithLabelValues(ruleType, action).Inc()
+}
+
+// SetCooldownOpen updates the count of channels currently cooling down.
+func (r *Registry) SetCooldownOpen(count float64) {
+	r.RuleCooldownOpen.Set(count)
+}
+
+// IncrConcurrencyInflight increments the active in-flight requests for channelID.
+func (r *Registry) IncrConcurrencyInflight(channelID string) {
+	r.RuleConcurrencyInflight.WithLabelValues(channelID).Inc()
+}
+
+// DecrConcurrencyInflight decrements the active in-flight requests for channelID.
+func (r *Registry) DecrConcurrencyInflight(channelID string) {
+	r.RuleConcurrencyInflight.WithLabelValues(channelID).Dec()
 }
 
 // ObserveRequest records one completed request.
