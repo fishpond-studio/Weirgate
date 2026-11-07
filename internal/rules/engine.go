@@ -2,6 +2,7 @@ package rules
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"time"
@@ -194,19 +195,25 @@ func (e *Engine) Check(ctx context.Context, ch *channel.Channel, meta RequestMet
 	}
 
 	// 5. concurrency (Acquire lease last among admission checks)
-	for _, r := range concurrencyRules {
-		allowed, lease, err := e.concurrency.Acquire(ctx, ch.ID, r.Config)
+	//
+	// A channel may carry several concurrency rules. The request holds exactly
+	// one slot; every limit is checked against that same slot, otherwise an idle
+	// channel with two limit=1 rules could never admit a single request.
+	if len(concurrencyRules) > 0 {
+		limit, action, queueTimeout, err := strictestConcurrency(concurrencyRules)
 		if err != nil {
-			e.logger.Error("eval concurrency failed", "channel_id", ch.ID, "rule_id", r.ID, "err", err)
-			continue
-		}
-		if !allowed {
-			releaseLeases()
-			e.recordFilter(string(r.Type), "skip")
-			return Decision{Allowed: false}
-		}
-		if lease != nil {
-			leases = append(leases, lease)
+			e.logger.Error("decode concurrency config failed", "channel_id", ch.ID, "err", err)
+		} else {
+			allowed, lease, acqErr := e.concurrency.AcquireLimit(ctx, ch.ID, limit, action, queueTimeout)
+			if acqErr != nil {
+				e.logger.Error("eval concurrency failed", "channel_id", ch.ID, "err", acqErr)
+			} else if !allowed {
+				releaseLeases()
+				e.recordFilter(string(channel.RuleConcurrency), "skip")
+				return Decision{Allowed: false}
+			} else if lease != nil {
+				leases = append(leases, lease)
+			}
 		}
 	}
 
@@ -261,4 +268,34 @@ func (e *Engine) recordFilter(ruleType, action string) {
 	if e.metrics != nil {
 		e.metrics.RecordRuleFilter(ruleType, action)
 	}
+}
+
+// strictestConcurrency merges every concurrency rule on a channel into the
+// single constraint the request must satisfy: the lowest limit wins, and a
+// reject action takes precedence over queueing.
+func strictestConcurrency(rules []channel.Rule) (limit int, action string, queueTimeout time.Duration, err error) {
+	limit = -1
+	for _, r := range rules {
+		var cfg concurrencyConfig
+		if decodeErr := json.Unmarshal(r.Config, &cfg); decodeErr != nil {
+			err = decodeErr
+			continue
+		}
+		if cfg.Limit <= 0 {
+			continue
+		}
+		if limit < 0 || cfg.Limit < limit {
+			limit = cfg.Limit
+		}
+		if cfg.Action == "reject" {
+			action = "reject"
+		}
+		if timeout := time.Duration(cfg.QueueTimeoutSeconds) * time.Second; timeout > queueTimeout {
+			queueTimeout = timeout
+		}
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	return limit, action, queueTimeout, err
 }

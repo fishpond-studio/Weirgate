@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -18,6 +19,30 @@ type concurrencyConfig struct {
 	QueueTimeoutSeconds int    `json:"queue_timeout_seconds"`
 }
 
+const (
+	// concurrencyKeyTTL bounds how long a Redis counter may outlive a crashed
+	// process. It is NOT used to decide admission correctness: leases are
+	// removed individually by member ID, so an expired key never lets a stale
+	// lease decrement a newer generation.
+	concurrencyKeyTTL = 10 * time.Minute
+)
+
+// ConcurrencyLimiter tracks in-flight requests per channel.
+//
+// The in-process map is always authoritative, so a Redis failure mid-flight
+// still accounts for leases acquired through Redis. Redis holds a sorted set of
+// live lease members used as an additional cross-restart guard.
+type ConcurrencyLimiter struct {
+	rdb     *redis.Client
+	metrics Metrics
+	logger  *slog.Logger
+
+	localMu sync.Mutex
+	local   map[int64]map[uint64]time.Time
+
+	nextLeaseID atomic.Uint64
+}
+
 type concurrencyLease struct {
 	once    sync.Once
 	release func()
@@ -25,15 +50,6 @@ type concurrencyLease struct {
 
 func (l *concurrencyLease) Release() {
 	l.once.Do(l.release)
-}
-
-// ConcurrencyLimiter manages concurrent in-flight requests per channel.
-type ConcurrencyLimiter struct {
-	rdb     *redis.Client
-	metrics Metrics
-	logger  *slog.Logger
-	localMu sync.Mutex
-	local   map[int64]int64
 }
 
 // NewConcurrencyLimiter builds a ConcurrencyLimiter.
@@ -45,7 +61,7 @@ func NewConcurrencyLimiter(rdb *redis.Client, m Metrics, logger *slog.Logger) *C
 		rdb:     rdb,
 		metrics: m,
 		logger:  logger,
-		local:   make(map[int64]int64),
+		local:   make(map[int64]map[uint64]time.Time),
 	}
 }
 
@@ -55,28 +71,27 @@ func (cl *ConcurrencyLimiter) Acquire(ctx context.Context, channelID int64, raw 
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return false, nil, fmt.Errorf("decode concurrency config: %w", err)
 	}
+	return cl.AcquireLimit(ctx, channelID, cfg.Limit, cfg.Action, time.Duration(cfg.QueueTimeoutSeconds)*time.Second)
+}
 
-	limit := cfg.Limit
+// AcquireLimit acquires a slot against an explicit limit, letting the engine
+// merge several rules on one channel into a single acquisition.
+func (cl *ConcurrencyLimiter) AcquireLimit(ctx context.Context, channelID int64, limit int, action string, queueTimeout time.Duration) (bool, Lease, error) {
 	if limit <= 0 {
 		return true, nil, nil
 	}
-
-	queueTimeout := time.Duration(cfg.QueueTimeoutSeconds) * time.Second
-	if cfg.Action == "queue" && queueTimeout > 0 {
+	if action == "queue" && queueTimeout > 0 {
 		return cl.acquireWithQueue(ctx, channelID, limit, queueTimeout)
 	}
-
 	return cl.tryAcquire(ctx, channelID, limit)
 }
 
 func (cl *ConcurrencyLimiter) acquireWithQueue(ctx context.Context, channelID int64, limit int, timeout time.Duration) (bool, Lease, error) {
-	// First immediate try
 	allowed, lease, err := cl.tryAcquire(ctx, channelID, limit)
 	if err != nil || allowed {
 		return allowed, lease, err
 	}
 
-	// Queue polling
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
@@ -102,61 +117,111 @@ func (cl *ConcurrencyLimiter) acquireWithQueue(ctx context.Context, channelID in
 }
 
 func (cl *ConcurrencyLimiter) tryAcquire(ctx context.Context, channelID int64, limit int) (bool, Lease, error) {
-	key := fmt.Sprintf("rule:conc:%d", channelID)
-	chIDStr := strconv.FormatInt(channelID, 10)
+	leaseID := cl.nextLeaseID.Add(1)
+	now := time.Now()
 
-	if cl.rdb != nil {
-		val, err := cl.rdb.Incr(ctx, key).Result()
-		if err == nil {
-			if val == 1 {
-				_ = cl.rdb.Expire(ctx, key, 10*time.Minute).Err()
-			}
-			if val <= int64(limit) {
-				if cl.metrics != nil {
-					cl.metrics.IncrConcurrencyInflight(chIDStr)
-				}
-				lease := &concurrencyLease{
-					release: func() {
-						_ = cl.rdb.Decr(context.Background(), key).Err()
-						if cl.metrics != nil {
-							cl.metrics.DecrConcurrencyInflight(chIDStr)
-						}
-					},
-				}
-				return true, lease, nil
-			}
-			// Exceeded limit: rollback increment
-			_ = cl.rdb.Decr(ctx, key).Err()
-			return false, nil, nil
-		}
-		cl.logger.Warn("redis concurrency incr failed, falling back to local counter", "channel_id", channelID, "err", err)
+	localCount := cl.addLocal(channelID, leaseID, now)
+	if localCount > limit {
+		cl.removeLocal(channelID, leaseID)
+		return false, nil, nil
 	}
 
-	// Fallback to local in-memory counter
+	chIDStr := strconv.FormatInt(channelID, 10)
+	redisCount, redisErr := cl.addRedis(ctx, channelID, leaseID, now)
+	if redisErr != nil {
+		// Redis is unavailable: the in-process map is authoritative and already
+		// includes leases acquired through Redis before the failure.
+		cl.logger.Warn("redis concurrency unavailable, using local counter",
+			"channel_id", channelID, "err", redisErr)
+	} else if redisCount > int64(limit) {
+		cl.removeRedis(channelID, leaseID)
+		cl.removeLocal(channelID, leaseID)
+		return false, nil, nil
+	}
+
+	if cl.metrics != nil {
+		cl.metrics.IncrConcurrencyInflight(chIDStr)
+	}
+
+	lease := &concurrencyLease{release: func() {
+		cl.removeLocal(channelID, leaseID)
+		if redisErr == nil {
+			cl.removeRedis(channelID, leaseID)
+		}
+		if cl.metrics != nil {
+			cl.metrics.DecrConcurrencyInflight(chIDStr)
+		}
+	}}
+	return true, lease, nil
+}
+
+// addLocal registers a lease and returns the number of live leases.
+func (cl *ConcurrencyLimiter) addLocal(channelID int64, leaseID uint64, now time.Time) int {
 	cl.localMu.Lock()
 	defer cl.localMu.Unlock()
 
-	cur := cl.local[channelID]
-	if cur < int64(limit) {
-		cl.local[channelID] = cur + 1
-		if cl.metrics != nil {
-			cl.metrics.IncrConcurrencyInflight(chIDStr)
+	leases, ok := cl.local[channelID]
+	if !ok {
+		leases = make(map[uint64]time.Time)
+		cl.local[channelID] = leases
+	}
+	cl.pruneLocalLocked(leases, now)
+	leases[leaseID] = now
+	return len(leases)
+}
+
+func (cl *ConcurrencyLimiter) removeLocal(channelID int64, leaseID uint64) {
+	cl.localMu.Lock()
+	defer cl.localMu.Unlock()
+
+	leases, ok := cl.local[channelID]
+	if !ok {
+		return
+	}
+	delete(leases, leaseID)
+	if len(leases) == 0 {
+		delete(cl.local, channelID)
+	}
+}
+
+// pruneLocalLocked drops leases older than the safety TTL so a leaked lease
+// cannot block a channel forever.
+func (cl *ConcurrencyLimiter) pruneLocalLocked(leases map[uint64]time.Time, now time.Time) {
+	cutoff := now.Add(-concurrencyKeyTTL)
+	for id, at := range leases {
+		if at.Before(cutoff) {
+			delete(leases, id)
 		}
-		lease := &concurrencyLease{
-			release: func() {
-				cl.localMu.Lock()
-				defer cl.localMu.Unlock()
-				cl.local[channelID]--
-				if cl.local[channelID] <= 0 {
-					delete(cl.local, channelID)
-				}
-				if cl.metrics != nil {
-					cl.metrics.DecrConcurrencyInflight(chIDStr)
-				}
-			},
-		}
-		return true, lease, nil
+	}
+}
+
+// addRedis records the lease as a sorted-set member and returns the live count.
+//
+// Members carry the lease ID, so a lease that outlives the key TTL can only
+// ever remove itself, never a newer generation's counter.
+func (cl *ConcurrencyLimiter) addRedis(ctx context.Context, channelID int64, leaseID uint64, now time.Time) (int64, error) {
+	if cl.rdb == nil {
+		return 0, nil
 	}
 
-	return false, nil, nil
+	key := fmt.Sprintf("rule:conc:%d", channelID)
+	member := strconv.FormatUint(leaseID, 10)
+
+	if err := cl.rdb.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(now.Add(-concurrencyKeyTTL).UnixNano(), 10)).Err(); err != nil {
+		return 0, err
+	}
+	if err := cl.rdb.ZAdd(ctx, key, redis.Z{Score: float64(now.UnixNano()), Member: member}).Err(); err != nil {
+		return 0, err
+	}
+	_ = cl.rdb.Expire(ctx, key, concurrencyKeyTTL).Err()
+	return cl.rdb.ZCard(ctx, key).Result()
+}
+
+func (cl *ConcurrencyLimiter) removeRedis(channelID int64, leaseID uint64) {
+	if cl.rdb == nil {
+		return
+	}
+	key := fmt.Sprintf("rule:conc:%d", channelID)
+	member := strconv.FormatUint(leaseID, 10)
+	_ = cl.rdb.ZRem(context.Background(), key, member).Err()
 }

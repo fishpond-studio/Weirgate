@@ -190,12 +190,13 @@ func TestContextLimit_Checks(t *testing.T) {
 	assert.True(t, hit)
 	assert.Equal(t, 11000, total)
 
-	// Fallback heuristic: RawBodyBytes = 20000 -> promptTokens ~ 10000 + output 2000 = 12000 > 10000
+	// Raw JSON size alone must never drive the estimate: without a parsed
+	// prompt estimate the check stays conservative and lets the request through.
 	hit, _, _, err = evalContextLimit(cfg, RequestMeta{
 		RawBodyBytes: 20000,
 	})
 	require.NoError(t, err)
-	assert.True(t, hit)
+	assert.False(t, hit, "raw body bytes must not be treated as prompt tokens")
 
 	// Disabled limit (max_context_tokens <= 0)
 	hit, _, _, err = evalContextLimit([]byte(`{"max_context_tokens": 0}`), RequestMeta{})
@@ -592,17 +593,27 @@ func TestEngine_PriorityEvaluationOrderAndLeaseCleanup(t *testing.T) {
 	assert.False(t, dUsage.Allowed)
 	assert.Equal(t, 503, dUsage.StatusCode)
 
-	// Concurrency slot blocked releases preceding acquired leases
+	// Several concurrency rules on one channel share a single slot: the idle
+	// channel admits the first request instead of rejecting itself.
 	chMultiConc := &channel.Channel{
 		ID: 304,
 		Rules: []channel.Rule{
 			{ID: 6, Type: channel.RuleConcurrency, Config: []byte(`{"limit": 1, "action": "reject"}`), Enabled: true},
-			{ID: 7, Type: channel.RuleConcurrency, Config: []byte(`{"limit": 1, "action": "reject"}`), Enabled: true}, // second limit on same channel blocks
+			{ID: 7, Type: channel.RuleConcurrency, Config: []byte(`{"limit": 1, "action": "reject"}`), Enabled: true},
 		},
 	}
 	dConc := engine.Check(context.Background(), chMultiConc, RequestMeta{})
-	assert.False(t, dConc.Allowed)
-	assert.Empty(t, dConc.Leases)
+	require.True(t, dConc.Allowed)
+	require.Len(t, dConc.Leases, 1, "duplicate rules must consume exactly one slot")
+
+	// A second request is rejected because the single slot is taken.
+	dConc2 := engine.Check(context.Background(), chMultiConc, RequestMeta{})
+	assert.False(t, dConc2.Allowed)
+	assert.Empty(t, dConc2.Leases)
+
+	for _, l := range dConc.Leases {
+		l.Release()
+	}
 
 	// Cooldown active blocks and releases preceding leases
 	chConcCooldown := &channel.Channel{

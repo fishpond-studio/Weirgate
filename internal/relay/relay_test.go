@@ -19,6 +19,8 @@ import (
 
 	"github.com/fishpond-studio/Weirgate/internal/channel"
 	"github.com/fishpond-studio/Weirgate/internal/config"
+	"github.com/fishpond-studio/Weirgate/internal/rules"
+	"github.com/fishpond-studio/Weirgate/protocol/canon"
 )
 
 type flushRecorder struct {
@@ -787,4 +789,42 @@ func TestClaudePassthroughStreamTimeoutRetryAndErrorPaths(t *testing.T) {
 	failRes := rly.TestChannel(context.Background(), failCh, "", "")
 	assert.False(t, failRes.OK)
 	assert.NotNil(t, failRes.Error)
+}
+
+func TestBuildRuleMeta_EstimatesFromParsedContent(t *testing.T) {
+	t.Parallel()
+
+	chat := &canon.ChatRequest{
+		Model: "gpt-4o",
+		Messages: []canon.Message{{
+			Role:    canon.RoleUser,
+			Content: []canon.ContentBlock{canon.TextBlock("hi")},
+		}},
+	}
+	chatCtx := &RequestContext{
+		Capability: CapabilityChat,
+		CanonChat:  chat,
+		RawBody:    []byte(`{"model":"gpt-4o",` + strings.Repeat(" ", 22*1024) + `"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	meta := buildRuleMeta(chatCtx, 4096)
+	assert.False(t, meta.MaxOutputTokensSet, "an omitted max_tokens must not be reported as set")
+	assert.Less(t, meta.EstimatedPromptTokens, 100, "22KB of JSON whitespace must not become prompt tokens")
+	assert.Equal(t, rules.CapabilityChat, meta.Capability)
+
+	// An explicit max_tokens is forwarded as set.
+	maxTok := 512
+	chat.MaxTokens = &maxTok
+	meta = buildRuleMeta(chatCtx, 4096)
+	assert.True(t, meta.MaxOutputTokensSet)
+	assert.Equal(t, 512, meta.MaxOutputTokens)
+
+	// Embeddings reserve no output budget.
+	embCtx := &RequestContext{
+		Capability: CapabilityEmbeddings,
+		CanonEmbed: &canon.EmbeddingRequest{Model: "text-embedding-3-small", Inputs: []string{"hello"}},
+	}
+	embMeta := buildRuleMeta(embCtx, 4096)
+	assert.Equal(t, rules.CapabilityEmbeddings, embMeta.Capability)
+	assert.False(t, embMeta.MaxOutputTokensSet)
+	assert.Greater(t, embMeta.EstimatedPromptTokens, 0)
 }

@@ -342,7 +342,7 @@ func upstreamModel(ch *Channel, publicModel string) string {
 ```
 
 - `days` 支持 `mon`–`sun`；为空表示每天
-- 支持跨天窗口（`start > end`，如 23:00–02:00）
+- 支持跨天窗口（`start > end`，如 23:00–02:00）；**跨天窗口的凌晨部分按窗口开始日匹配 `days`**（`fri 23:00–02:00` 覆盖周六 00:00–02:00，但不覆盖周五 00:00–02:00）
 - 时区默认 `Asia/Shanghai`；显式配置避免服务器时区影响
 - `action`：`skip`（默认）或 `reject`
 
@@ -380,10 +380,13 @@ func upstreamModel(ch *Channel, publicModel string) string {
 }
 ```
 
-- Redis 键：`rule:conc:{channel_id}`，`INCR` 获取，`DECR` 释放；键 TTL 10 分钟，防止进程崩溃后计数泄漏
+- 进程内租约表是**权威记账**：每次获取都先登记本地租约，再登记 Redis
+- Redis 键：`rule:conc:{channel_id}`，使用**有序集合**，member 为唯一租约 ID、score 为获取时间戳；释放时按 member 精确删除，**不使用 `DECR`**
+- 键 TTL 10 分钟只是崩溃兜底，不承担正确性：即使键过期，进程内租约仍占用槽位；旧租约只能删除自己的 member，不会误减新一代计数
 - `action=queue`：每 50ms 重试获取，超时则跳过该渠道
 - `action=reject`：立即跳过该渠道
-- Redis 故障时降级为进程内计数（单实例下仍准确），并记录告警
+- Redis 故障时只依赖进程内租约表（已包含此前经 Redis 获取的租约），因此故障切换不会超发，并记录告警
+- **同一渠道的多条 `concurrency` 规则合并为一次获取**：请求只占一个槽位，取所有规则中最低的 `limit`；任一规则为 `reject` 时优先拒绝而非排队
 
 **context_limit**
 
@@ -394,7 +397,9 @@ func upstreamModel(ch *Channel, publicModel string) string {
 }
 ```
 
-- 预估 prompt tokens + 请求里的 `max_tokens`（Claude 必填；OpenAI 缺省时用 `max_output_tokens`）
+- 预估 prompt tokens + 请求里的 `max_tokens`（Claude 必填；OpenAI 缺省时用渠道的 `max_output_tokens`，再缺省才用全局默认）
+- **embeddings 请求不预留输出预算**（不产生生成内容）
+- **prompt tokens 从解析后的消息内容估算**，不使用原始 JSON 字节数：空白、转义与图片 base64 载荷都不得计入文本 token；图片按固定块计算
 - 超过 `max_context_tokens` → 400 `context_limit_exceeded`，不转发
 - token 预估用保守启发式：ASCII 约 4 字符/token，CJK 约 1 字符/token，再加每条消息的固定开销。**这是估算，不是精确分词**；规则目的是拦截明显超限的请求，不追求逐 token 精确。
 
@@ -414,6 +419,7 @@ func upstreamModel(ch *Channel, publicModel string) string {
 - 触发条件（满足任一）：连续失败 ≥ `consecutive_failures`；窗口内请求数 ≥ `min_requests` 且失败率 ≥ `failure_rate`
 - 冷却状态写 Redis：`rule:cooldown:{channel_id}`，TTL = `cooldown_seconds`
 - 冷却到期后进入**半开**：允许 1 个探测请求；成功则关闭并清零，失败则重新打开，时长翻倍（上限 `max_cooldown_seconds`）
+- **探测请求被客户端取消（`client_gone`）时释放探测占位**，但既不计成功也不计失败——否则渠道会因占位未释放而永久阻塞
 - **`client_gone` 不计为失败**；`incomplete` 计为失败；`done` 计为成功
 
 **reject**
@@ -555,3 +561,4 @@ for tier := 0; tier <= maxTier; tier++ {
 |---|---|
 | 2026-11-05 | 初稿（工程版，group 三元组，简单熔断） |
 | 2026-11-05 | 收敛：去掉 group；加入 model_mapping、六类规则引擎、规则租约、健康快照 |
+| 2026-11-08 | 按 PR #6 审核意见修正规则语义：并发改为租约成员集合记账并合并同渠道多条规则、半开探测被取消时释放占位、跨天窗口按开始日匹配星期、context_limit 区分输出额度来源并从解析内容估算 prompt |

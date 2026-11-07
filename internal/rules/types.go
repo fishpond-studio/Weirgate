@@ -15,13 +15,25 @@ type Lease interface {
 	Release()
 }
 
+// Capability identifies the AI operation a request performs.
+type Capability string
+
+const (
+	CapabilityChat       Capability = "chat"
+	CapabilityEmbeddings Capability = "embeddings"
+)
+
 // RequestMeta carries metadata needed for admission decisions.
 type RequestMeta struct {
 	Model                 string
 	IsStream              bool
 	RawBodyBytes          int
-	MaxOutputTokens       int
 	EstimatedPromptTokens int
+	Capability            Capability
+	// MaxOutputTokens is the output budget the caller asked for. It only applies
+	// when MaxOutputTokensSet is true; otherwise the channel rule decides.
+	MaxOutputTokens    int
+	MaxOutputTokensSet bool
 }
 
 // Decision represents the outcome of an admission check.

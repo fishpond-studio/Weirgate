@@ -45,23 +45,9 @@ func evalTimeWindow(raw []byte, now time.Time) (hit bool, action string, err err
 	}
 
 	nowInLoc := now.In(loc)
-	curDay := weekdayMap[nowInLoc.Weekday()]
 	curMinute := nowInLoc.Hour()*60 + nowInLoc.Minute()
 
 	for _, w := range cfg.Windows {
-		if len(w.Days) > 0 {
-			dayMatched := false
-			for _, d := range w.Days {
-				if strings.EqualFold(d, curDay) {
-					dayMatched = true
-					break
-				}
-			}
-			if !dayMatched {
-				continue
-			}
-		}
-
 		startMin, err := parseClockMinutes(w.Start)
 		if err != nil {
 			continue
@@ -71,16 +57,38 @@ func evalTimeWindow(raw []byte, now time.Time) (hit bool, action string, err err
 			continue
 		}
 
-		if inWindow(curMinute, startMin, endMin) {
-			act := cfg.Action
-			if act == "" {
-				act = "skip"
-			}
-			return true, act, nil
+		if !inWindow(curMinute, startMin, endMin) {
+			continue
 		}
+
+		// An overnight window (start > end) that is currently in its after-midnight
+		// tail belongs to the previous day, so `days` must match that day.
+		dayRef := nowInLoc
+		if startMin > endMin && curMinute < endMin {
+			dayRef = nowInLoc.AddDate(0, 0, -1)
+		}
+
+		if len(w.Days) > 0 && !dayMatches(w.Days, weekdayMap[dayRef.Weekday()]) {
+			continue
+		}
+
+		act := cfg.Action
+		if act == "" {
+			act = "skip"
+		}
+		return true, act, nil
 	}
 
 	return false, "", nil
+}
+
+func dayMatches(days []string, day string) bool {
+	for _, d := range days {
+		if strings.EqualFold(d, day) {
+			return true
+		}
+	}
+	return false
 }
 
 func inWindow(cur, start, end int) bool {

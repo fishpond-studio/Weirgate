@@ -21,10 +21,13 @@ func NewRuleEngineAdapter(e *rules.Engine) RuleEngine {
 
 func (a *engineAdapter) Check(ctx context.Context, ch *channel.Channel, meta RuleRequestMeta) RuleDecision {
 	d := a.engine.Check(ctx, ch, rules.RequestMeta{
-		Model:           meta.Model,
-		IsStream:        meta.IsStream,
-		RawBodyBytes:    meta.RawBodyBytes,
-		MaxOutputTokens: meta.MaxOutputTokens,
+		Model:                 meta.Model,
+		IsStream:              meta.IsStream,
+		RawBodyBytes:          meta.RawBodyBytes,
+		EstimatedPromptTokens: meta.EstimatedPromptTokens,
+		Capability:            meta.Capability,
+		MaxOutputTokens:       meta.MaxOutputTokens,
+		MaxOutputTokensSet:    meta.MaxOutputTokensSet,
 	})
 
 	var gwErr *GatewayError

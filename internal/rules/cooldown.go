@@ -141,8 +141,16 @@ func (cm *CooldownManager) IsCoolingDown(channelID int64, raw []byte, now time.T
 
 // ReportOutcome updates circuit state based on the result of an upstream attempt.
 func (cm *CooldownManager) ReportOutcome(channelID int64, raw []byte, outcome Outcome, now time.Time) error {
-	// Client cancellation must NOT be counted as failure or success!
+	// Client cancellation is neither a success nor a failure, but it still ends
+	// the attempt: a half-open probe that was cancelled must free the probe slot
+	// so the channel is not blocked forever.
 	if outcome.EndReason == "client_gone" {
+		st := cm.getChannelState(channelID)
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		if st.state == stateHalfOpen && st.halfOpenInFlight {
+			st.halfOpenInFlight = false
+		}
 		return nil
 	}
 

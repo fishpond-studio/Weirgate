@@ -20,6 +20,7 @@ import (
 	"github.com/fishpond-studio/Weirgate/internal/channel"
 	"github.com/fishpond-studio/Weirgate/internal/config"
 	"github.com/fishpond-studio/Weirgate/internal/relay/adaptor"
+	"github.com/fishpond-studio/Weirgate/internal/rules"
 	"github.com/fishpond-studio/Weirgate/protocol/canon"
 	"github.com/fishpond-studio/Weirgate/protocol/convert"
 	"github.com/fishpond-studio/Weirgate/protocol/dto"
@@ -554,16 +555,106 @@ func (r *Relay) pickFromTier(
 }
 
 func buildRuleMeta(reqCtx *RequestContext, defaultMaxTokens int) RuleRequestMeta {
-	maxOut := defaultMaxTokens
-	if reqCtx.CanonChat != nil && reqCtx.CanonChat.MaxTokens != nil {
-		maxOut = *reqCtx.CanonChat.MaxTokens
+	meta := RuleRequestMeta{
+		Model:        reqCtx.Model,
+		IsStream:     reqCtx.IsStream,
+		RawBodyBytes: len(reqCtx.RawBody),
 	}
-	return RuleRequestMeta{
-		Model:           reqCtx.Model,
-		IsStream:        reqCtx.IsStream,
-		RawBodyBytes:    len(reqCtx.RawBody),
-		MaxOutputTokens: maxOut,
+
+	switch reqCtx.Capability {
+	case CapabilityEmbeddings:
+		meta.Capability = rules.CapabilityEmbeddings
+		// Embeddings generate no output, so no output budget applies.
+		if reqCtx.CanonEmbed != nil {
+			meta.EstimatedPromptTokens = estimateEmbeddingPromptTokens(reqCtx.CanonEmbed.Inputs)
+		}
+	default:
+		meta.Capability = rules.CapabilityChat
+		if reqCtx.CanonChat != nil {
+			meta.EstimatedPromptTokens = estimateChatPromptTokens(reqCtx.CanonChat)
+			// Only forward the output budget when the caller actually asked for
+			// one; otherwise the channel rule's default must apply.
+			if reqCtx.CanonChat.MaxTokens != nil {
+				meta.MaxOutputTokens = *reqCtx.CanonChat.MaxTokens
+				meta.MaxOutputTokensSet = true
+			}
+		}
 	}
+	_ = defaultMaxTokens
+	return meta
+}
+
+// estimateChatPromptTokens approximates the prompt size from parsed content.
+//
+// Text is counted with a conservative bytes-per-token ratio; images count as a
+// fixed block rather than their encoded length, so a base64 payload cannot
+// inflate the estimate.
+func estimateChatPromptTokens(req *canon.ChatRequest) int {
+	if req == nil {
+		return 0
+	}
+	tokens := 0
+	tokens += estimateBlocks(req.System)
+	for _, m := range req.Messages {
+		tokens += 4 // per-message overhead
+		tokens += estimateBlocks(m.Content)
+	}
+	if tokens == 0 {
+		tokens = 1
+	}
+	return tokens
+}
+
+func estimateBlocks(blocks []canon.ContentBlock) int {
+	tokens := 0
+	for _, b := range blocks {
+		switch b.Type {
+		case canon.BlockText:
+			tokens += estimateTextTokens(b.Text)
+		case canon.BlockImage:
+			// A vision input costs a roughly constant number of tokens regardless
+			// of the encoded payload size.
+			tokens += 256
+		case canon.BlockToolUse:
+			if b.ToolUse != nil {
+				tokens += estimateTextTokens(b.ToolUse.Name)
+				tokens += estimateTextTokens(string(b.ToolUse.Input))
+			}
+		case canon.BlockToolResult:
+			if b.ToolResult != nil {
+				tokens += estimateBlocks(b.ToolResult.Content)
+			}
+		case canon.BlockThinking:
+			if b.Thinking != nil {
+				tokens += estimateTextTokens(b.Thinking.Text)
+			}
+		}
+	}
+	return tokens
+}
+
+// estimateTextTokens uses the documented heuristic: roughly 4 ASCII bytes or 1
+// CJK character per token. Mixing both, a 2-byte average is a safe middle.
+func estimateTextTokens(s string) int {
+	if s == "" {
+		return 0
+	}
+	tokens := len(s) / 2
+	if tokens == 0 {
+		tokens = 1
+	}
+	return tokens
+}
+
+func estimateEmbeddingPromptTokens(inputs []string) int {
+	tokens := 0
+	for _, in := range inputs {
+		tokens += estimateTextTokens(in)
+	}
+	if tokens == 0 {
+		tokens = 1
+	}
+	return tokens
 }
 
 func (r *Relay) recordUsage(

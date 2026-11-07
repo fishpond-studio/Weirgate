@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/fishpond-studio/Weirgate/internal/channel"
+	"github.com/fishpond-studio/Weirgate/internal/rules"
 	"github.com/fishpond-studio/Weirgate/protocol/canon"
 )
 
@@ -109,10 +110,15 @@ type RuleLease interface {
 
 // RuleRequestMeta summarizes a request for rule admission checks.
 type RuleRequestMeta struct {
-	Model           string
-	IsStream        bool
-	RawBodyBytes    int
-	MaxOutputTokens int
+	Model                 string
+	IsStream              bool
+	RawBodyBytes          int
+	EstimatedPromptTokens int
+	Capability            rules.Capability
+	// MaxOutputTokens is only meaningful when MaxOutputTokensSet is true, so the
+	// channel rule's default applies when the caller omitted it.
+	MaxOutputTokens    int
+	MaxOutputTokensSet bool
 }
 
 // RuleDecision is the admission result returned by RuleEngine.Check.
