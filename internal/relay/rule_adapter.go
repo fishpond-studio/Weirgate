@@ -21,13 +21,14 @@ func NewRuleEngineAdapter(e *rules.Engine) RuleEngine {
 
 func (a *engineAdapter) Check(ctx context.Context, ch *channel.Channel, meta RuleRequestMeta) RuleDecision {
 	d := a.engine.Check(ctx, ch, rules.RequestMeta{
-		Model:                 meta.Model,
-		IsStream:              meta.IsStream,
-		RawBodyBytes:          meta.RawBodyBytes,
-		EstimatedPromptTokens: meta.EstimatedPromptTokens,
-		Capability:            meta.Capability,
-		MaxOutputTokens:       meta.MaxOutputTokens,
-		MaxOutputTokensSet:    meta.MaxOutputTokensSet,
+		Model:                        meta.Model,
+		IsStream:                     meta.IsStream,
+		RawBodyBytes:                 meta.RawBodyBytes,
+		EstimatedPromptTokens:        meta.EstimatedPromptTokens,
+		Capability:                   meta.Capability,
+		MaxOutputTokens:              meta.MaxOutputTokens,
+		MaxOutputTokensSet:           meta.MaxOutputTokensSet,
+		GlobalDefaultMaxOutputTokens: meta.GlobalDefaultMaxOutputTokens,
 	})
 
 	var gwErr *GatewayError
@@ -47,10 +48,13 @@ func (a *engineAdapter) Check(ctx context.Context, ch *channel.Channel, meta Rul
 	}
 
 	return RuleDecision{
-		Allowed:    d.Allowed,
-		HardReject: d.HardReject,
-		Error:      gwErr,
-		Leases:     leases,
+		Allowed:      d.Allowed,
+		HardReject:   d.HardReject,
+		Error:        gwErr,
+		Leases:       leases,
+		IsProbe:      d.IsProbe,
+		ProbeID:      d.ProbeID,
+		OutputBudget: d.OutputBudget,
 	}
 }
 
@@ -61,4 +65,14 @@ func (a *engineAdapter) Report(channelID int64, o AttemptOutcome) {
 		Latency:    o.Latency,
 		Err:        o.Err,
 	})
+}
+
+// ReportForProbe reports an outcome attributed to a specific probe admission.
+func (a *engineAdapter) ReportForProbe(channelID int64, o AttemptOutcome, probeID uint64) {
+	a.engine.ReportForProbe(channelID, rules.Outcome{
+		StatusCode: o.StatusCode,
+		EndReason:  string(o.EndReason),
+		Latency:    o.Latency,
+		Err:        o.Err,
+	}, probeID)
 }

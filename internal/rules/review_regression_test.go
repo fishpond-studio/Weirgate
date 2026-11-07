@@ -32,21 +32,21 @@ func TestReview_HalfOpenProbeClientGoneReleasesSlot(t *testing.T) {
 
 	// Cooldown elapses; the first probe is admitted.
 	probeAt := base.Add(61 * time.Second)
-	cooling, admitted, err := cm.IsCoolingDown(1, cfg, probeAt)
+	probeState, err := cm.EvaluateCooldown(1, []cooldownRuleConfig{{raw: cfg}}, 42, probeAt)
 	require.NoError(t, err)
-	require.False(t, cooling)
-	require.True(t, admitted, "first request after cooldown must be admitted as probe")
+	require.False(t, probeState.CoolingDown)
+	require.True(t, probeState.IsProbe, "first request after cooldown must be admitted as probe")
 
 	// The probe is aborted by the client. It must not count as success or failure,
 	// but it MUST release the probe slot.
-	require.NoError(t, cm.ReportOutcome(1, cfg, Outcome{EndReason: "client_gone"}, probeAt))
+	require.NoError(t, cm.ReportOutcomeForProbe(1, cfg, Outcome{EndReason: "client_gone"}, probeAt, 42))
 
 	// A later request must be admitted again as a fresh probe.
 	later := probeAt.Add(24 * time.Hour)
-	cooling, admitted, err = cm.IsCoolingDown(1, cfg, later)
+	next, err := cm.EvaluateCooldown(1, []cooldownRuleConfig{{raw: cfg}}, 43, later)
 	require.NoError(t, err)
-	assert.False(t, cooling, "channel must not stay blocked after a cancelled probe")
-	assert.True(t, admitted, "a new probe must be admitted after the cancelled one")
+	assert.False(t, next.CoolingDown, "channel must not stay blocked after a cancelled probe")
+	assert.True(t, next.IsProbe, "a new probe must be admitted after the cancelled one")
 }
 
 // ---------------------------------------------------------------------------
@@ -236,4 +236,141 @@ func TestReview_ConcurrencyFallbackCountsInflightRedisLeases(t *testing.T) {
 		leaseB.Release()
 	}
 	leaseA.Release()
+}
+
+// ---------------------------------------------------------------------------
+// Round 2 (PR #6): findings from the second review pass.
+// ---------------------------------------------------------------------------
+
+// [P1] Several cooldown rules on one channel must not fight over the single
+// half-open probe. A request that is admitted as the probe must actually run.
+func TestRound2_MultipleCooldownRulesShareOneProbe(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	now := base
+	engine := NewEngine(Config{Now: func() time.Time { return now }})
+
+	cfg := []byte(`{"consecutive_failures": 1, "cooldown_seconds": 60}`)
+	ch := &channel.Channel{
+		ID: 800,
+		Rules: []channel.Rule{
+			{ID: 1, Type: channel.RuleCooldown, Config: cfg, Enabled: true},
+			{ID: 2, Type: channel.RuleCooldown, Config: cfg, Enabled: true},
+		},
+	}
+
+	// Open the circuit through a real failed attempt.
+	require.True(t, engine.Check(context.Background(), ch, RequestMeta{}).Allowed)
+	engine.ReportWithRules(ch, Outcome{StatusCode: 500, EndReason: "error"})
+
+	d := engine.Check(context.Background(), ch, RequestMeta{})
+	require.False(t, d.Allowed, "circuit must be open after a failure")
+
+	// Cooldown elapses: exactly one probe must be admitted, even with two rules.
+	now = base.Add(61 * time.Second)
+	probe := engine.Check(context.Background(), ch, RequestMeta{})
+	assert.True(t, probe.Allowed, "duplicate cooldown rules must not reject the probe request")
+	assert.Equal(t, 0, len(probe.Leases))
+
+	// A concurrent request is still blocked while the probe is in flight.
+	assert.False(t, engine.Check(context.Background(), ch, RequestMeta{}).Allowed)
+
+	// The probe fails: circuit reopens.
+	engine.ReportWithRules(ch, Outcome{StatusCode: 500, EndReason: "error"})
+	assert.False(t, engine.Check(context.Background(), ch, RequestMeta{}).Allowed)
+}
+
+// [P2] Merging concurrency rules must preserve the queue action.
+func TestRound2_MergedConcurrencyKeepsQueueAction(t *testing.T) {
+	t.Parallel()
+
+	engine := NewEngine(Config{Now: func() time.Time { return time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC) }})
+	ch := &channel.Channel{
+		ID: 801,
+		Rules: []channel.Rule{
+			{ID: 1, Type: channel.RuleConcurrency, Config: []byte(`{"limit": 1, "action": "queue", "queue_timeout_seconds": 1}`), Enabled: true},
+		},
+	}
+
+	first := engine.Check(context.Background(), ch, RequestMeta{})
+	require.True(t, first.Allowed)
+	require.Len(t, first.Leases, 1)
+
+	// The second request must wait for the slot instead of being rejected at once.
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		for _, l := range first.Leases {
+			l.Release()
+		}
+	}()
+
+	start := time.Now()
+	second := engine.Check(context.Background(), ch, RequestMeta{})
+	elapsed := time.Since(start)
+
+	assert.True(t, second.Allowed, "a queue rule must wait for the slot, not skip immediately")
+	assert.Greater(t, elapsed, 50*time.Millisecond, "the request must actually wait for the slot")
+	for _, l := range second.Leases {
+		l.Release()
+	}
+}
+
+// [P2] A live lease must never be evicted by age: a long-running stream can
+// legitimately exceed any safety TTL.
+func TestRound2_LongRunningLeaseIsNotEvicted(t *testing.T) {
+	t.Parallel()
+
+	limiter := NewConcurrencyLimiter(nil, nil, nil)
+	cfg := []byte(`{"limit": 1, "action": "reject"}`)
+
+	ok1, lease1, err := limiter.Acquire(context.Background(), 802, cfg)
+	require.NoError(t, err)
+	require.True(t, ok1)
+	require.NotNil(t, lease1)
+
+	// A lease acquired an hour ago is still live: nothing may evict it by age.
+	// Reach into the ledger to age it without waiting in real time.
+	limiter.localMu.Lock()
+	for id := range limiter.local[802] {
+		limiter.local[802][id] = time.Now().Add(-time.Hour)
+	}
+	limiter.localMu.Unlock()
+
+	ok2, lease2, err := limiter.Acquire(context.Background(), 802, cfg)
+	require.NoError(t, err)
+	assert.False(t, ok2, "a lease that is still running must keep occupying the slot")
+	if ok2 {
+		lease2.Release()
+	}
+	lease1.Release()
+}
+
+// [P2] A cancellation from a request that is not the probe must not release the
+// probe slot.
+func TestRound2_NonProbeCancellationKeepsProbe(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	cm := NewCooldownManager(nil, nil, nil)
+	cfg := []byte(`{"consecutive_failures": 1, "cooldown_seconds": 60}`)
+
+	// Open the circuit.
+	require.NoError(t, cm.ReportOutcome(803, cfg, Outcome{StatusCode: 500, EndReason: "error"}, base))
+
+	// A probe is admitted after the cooldown.
+	probeAt := base.Add(61 * time.Second)
+	_, admitted, err := cm.IsCoolingDown(803, cfg, probeAt)
+	require.NoError(t, err)
+	require.True(t, admitted)
+
+	// Some other in-flight request (not the probe) is cancelled. It must not
+	// release the probe owned by a different request.
+	require.NoError(t, cm.ReportOutcomeForProbe(803, cfg, Outcome{EndReason: "client_gone"}, probeAt, 999))
+
+	// The probe must still be the only admitted request.
+	cooling, admitted2, err := cm.IsCoolingDown(803, cfg, probeAt)
+	require.NoError(t, err)
+	assert.True(t, cooling, "a non-probe cancellation must not free the probe slot")
+	assert.False(t, admitted2)
 }

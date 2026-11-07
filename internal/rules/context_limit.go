@@ -10,13 +10,29 @@ type contextLimitConfig struct {
 	MaxOutputTokens  int `json:"max_output_tokens"`
 }
 
+// ResolveOutputBudget picks the output-token budget for a request.
+//
+// The order is: the caller's explicit value, then the channel rule's default,
+// then the global default. Admission and forwarding both call this so they can
+// never disagree about the budget.
+func ResolveOutputBudget(meta RequestMeta, channelDefault int) int {
+	if meta.Capability == CapabilityEmbeddings {
+		return 0
+	}
+	switch {
+	case meta.MaxOutputTokensSet && meta.MaxOutputTokens > 0:
+		return meta.MaxOutputTokens
+	case channelDefault > 0:
+		return channelDefault
+	case meta.GlobalDefaultMaxOutputTokens > 0:
+		return meta.GlobalDefaultMaxOutputTokens
+	default:
+		return 4096
+	}
+}
+
 // evalContextLimit checks whether the estimated prompt tokens plus the output
 // budget exceed the channel's context limit.
-//
-// The output budget resolves in this order:
-//  1. the value the caller explicitly asked for (MaxOutputTokensSet)
-//  2. requests that generate no output (embeddings) reserve nothing
-//  3. the channel rule's max_output_tokens
 func evalContextLimit(raw []byte, meta RequestMeta) (hit bool, total, limit int, err error) {
 	var cfg contextLimitConfig
 	if err := json.Unmarshal(raw, &cfg); err != nil {
@@ -28,18 +44,7 @@ func evalContextLimit(raw []byte, meta RequestMeta) (hit bool, total, limit int,
 	}
 
 	promptTokens := estimatePromptTokens(meta)
-
-	var maxOutput int
-	switch {
-	case meta.Capability == CapabilityEmbeddings:
-		maxOutput = 0
-	case meta.MaxOutputTokensSet && meta.MaxOutputTokens > 0:
-		maxOutput = meta.MaxOutputTokens
-	case cfg.MaxOutputTokens > 0:
-		maxOutput = cfg.MaxOutputTokens
-	default:
-		maxOutput = 4096
-	}
+	maxOutput := ResolveOutputBudget(meta, cfg.MaxOutputTokens)
 
 	total = promptTokens + maxOutput
 	if total > cfg.MaxContextTokens {

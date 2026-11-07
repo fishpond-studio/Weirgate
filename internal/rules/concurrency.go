@@ -156,6 +156,10 @@ func (cl *ConcurrencyLimiter) tryAcquire(ctx context.Context, channelID int64, l
 }
 
 // addLocal registers a lease and returns the number of live leases.
+//
+// Leases are only removed when the request releases them. A long-running stream
+// may legitimately hold a slot far longer than any safety TTL, so age must never
+// evict a live lease.
 func (cl *ConcurrencyLimiter) addLocal(channelID int64, leaseID uint64, now time.Time) int {
 	cl.localMu.Lock()
 	defer cl.localMu.Unlock()
@@ -165,7 +169,6 @@ func (cl *ConcurrencyLimiter) addLocal(channelID int64, leaseID uint64, now time
 		leases = make(map[uint64]time.Time)
 		cl.local[channelID] = leases
 	}
-	cl.pruneLocalLocked(leases, now)
 	leases[leaseID] = now
 	return len(leases)
 }
@@ -184,21 +187,11 @@ func (cl *ConcurrencyLimiter) removeLocal(channelID int64, leaseID uint64) {
 	}
 }
 
-// pruneLocalLocked drops leases older than the safety TTL so a leaked lease
-// cannot block a channel forever.
-func (cl *ConcurrencyLimiter) pruneLocalLocked(leases map[uint64]time.Time, now time.Time) {
-	cutoff := now.Add(-concurrencyKeyTTL)
-	for id, at := range leases {
-		if at.Before(cutoff) {
-			delete(leases, id)
-		}
-	}
-}
-
 // addRedis records the lease as a sorted-set member and returns the live count.
 //
 // Members carry the lease ID, so a lease that outlives the key TTL can only
-// ever remove itself, never a newer generation's counter.
+// ever remove itself, never a newer generation's counter. Live members are never
+// evicted by age: the score is informational only.
 func (cl *ConcurrencyLimiter) addRedis(ctx context.Context, channelID int64, leaseID uint64, now time.Time) (int64, error) {
 	if cl.rdb == nil {
 		return 0, nil
@@ -207,9 +200,6 @@ func (cl *ConcurrencyLimiter) addRedis(ctx context.Context, channelID int64, lea
 	key := fmt.Sprintf("rule:conc:%d", channelID)
 	member := strconv.FormatUint(leaseID, 10)
 
-	if err := cl.rdb.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(now.Add(-concurrencyKeyTTL).UnixNano(), 10)).Err(); err != nil {
-		return 0, err
-	}
 	if err := cl.rdb.ZAdd(ctx, key, redis.Z{Score: float64(now.UnixNano()), Member: member}).Err(); err != nil {
 		return 0, err
 	}

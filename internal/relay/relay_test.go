@@ -828,3 +828,81 @@ func TestBuildRuleMeta_EstimatesFromParsedContent(t *testing.T) {
 	assert.False(t, embMeta.MaxOutputTokensSet)
 	assert.Greater(t, embMeta.EstimatedPromptTokens, 0)
 }
+
+// [Round 2 #5] Tool definitions are model input and must count toward the
+// prompt estimate.
+func TestRound2_ToolDefinitionsCountTowardPrompt(t *testing.T) {
+	t.Parallel()
+
+	hugeSchema := json.RawMessage(`{"type":"object","properties":{"q":{"type":"string","description":"` +
+		strings.Repeat("x", 170*1024) + `"}}}`)
+	req := &canon.ChatRequest{
+		Model: "gpt-4o",
+		Messages: []canon.Message{{
+			Role:    canon.RoleUser,
+			Content: []canon.ContentBlock{canon.TextBlock("hi")},
+		}},
+		Tools: []canon.Tool{{
+			Name:        "search",
+			Description: "look things up",
+			InputSchema: hugeSchema,
+		}},
+	}
+	est := estimateChatPromptTokens(req)
+	assert.Greater(t, est, 1000, "a 170KB tool schema must be reflected in the prompt estimate")
+
+	// A short request with no tools stays small.
+	bare := &canon.ChatRequest{
+		Model: "gpt-4o",
+		Messages: []canon.Message{{
+			Role:    canon.RoleUser,
+			Content: []canon.ContentBlock{canon.TextBlock("hi")},
+		}},
+	}
+	assert.Less(t, estimateChatPromptTokens(bare), 100)
+}
+
+// [Round 2 #4] Admission and forwarding must agree on the output budget.
+func TestRound2_OutputBudgetSharedByAdmissionAndForwarding(t *testing.T) {
+	t.Parallel()
+
+	var gotMaxTokens int64 = -1
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotMaxTokens = gjson.GetBytes(body, "max_tokens").Int()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"id":"msg_x","type":"message","role":"assistant","model":"claude-sonnet-4-6",
+			"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
+			"usage":{"input_tokens":3,"output_tokens":1}
+		}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	ch := &channel.Channel{
+		ID: 900, Type: channel.ProtocolClaude, BaseURL: srv.URL + "/v1",
+		APIKey: "k", Models: []string{"claude-alias"},
+		ModelMapping: map[string]string{"claude-alias": "claude-sonnet-4-6"},
+		Priority:     10, Status: 1,
+	}
+	cache := buildTestCache(ch)
+
+	settings := config.DefaultSettings()
+	settings.Relay.DefaultMaxOutputTokens = 64
+
+	engine := rules.NewEngine(rules.Config{Now: time.Now})
+	rly := New(Config{
+		Cache:    func() *channel.Cache { return cache },
+		Settings: func() *config.Settings { return &settings },
+		Rules:    NewRuleEngineAdapter(engine),
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
+		"model":"claude-alias","messages":[{"role":"user","content":"hi"}]
+	}`))
+	rly.ServeOpenAIChat(w, req, CallerMeta{RequestID: "budget"})
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, int64(64), gotMaxTokens, "forwarding must use the same global default admission resolved")
+}

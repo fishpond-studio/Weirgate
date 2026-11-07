@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/fishpond-studio/Weirgate/internal/channel"
@@ -30,6 +31,7 @@ type Engine struct {
 	staleAfter  time.Duration
 	concurrency *ConcurrencyLimiter
 	cooldown    *CooldownManager
+	nextProbeID atomic.Uint64
 }
 
 // NewEngine constructs a ready-to-use rule Engine.
@@ -71,7 +73,9 @@ func (e *Engine) Check(ctx context.Context, ch *channel.Channel, meta RequestMet
 	}
 
 	now := e.now()
+	probeID := e.nextProbeID.Add(1)
 	var leases []Lease
+	isProbe := false
 
 	releaseLeases := func() {
 		for _, l := range leases {
@@ -152,7 +156,19 @@ func (e *Engine) Check(ctx context.Context, ch *channel.Channel, meta RequestMet
 	}
 
 	// 3. context_limit (Hard reject: returns 400 immediately, stopping retry loop)
+	//
+	// The output budget is resolved once here and returned in the decision, so
+	// the forwarding path reuses exactly the value admission checked against.
+	outputBudget := ResolveOutputBudget(meta, 0)
 	for _, r := range contextLimitRules {
+		var cfg contextLimitConfig
+		if decodeErr := json.Unmarshal(r.Config, &cfg); decodeErr != nil {
+			e.logger.Error("eval context_limit failed", "channel_id", ch.ID, "rule_id", r.ID, "err", decodeErr)
+			continue
+		}
+		if cfg.MaxOutputTokens > 0 {
+			outputBudget = ResolveOutputBudget(meta, cfg.MaxOutputTokens)
+		}
 		hit, total, limit, err := evalContextLimit(r.Config, meta)
 		if err != nil {
 			e.logger.Error("eval context_limit failed", "channel_id", ch.ID, "rule_id", r.ID, "err", err)
@@ -218,48 +234,62 @@ func (e *Engine) Check(ctx context.Context, ch *channel.Channel, meta RequestMet
 	}
 
 	// 6. cooldown
-	for _, r := range cooldownRules {
-		coolingDown, _, err := e.cooldown.IsCoolingDown(ch.ID, r.Config, now)
-		if err != nil {
-			e.logger.Error("eval cooldown failed", "channel_id", ch.ID, "rule_id", r.ID, "err", err)
-			continue
+	//
+	// All cooldown rules on a channel share one circuit state keyed by channel,
+	// so they are evaluated in a single pass. Evaluating them one by one would
+	// let the first rule claim the half-open probe and the second reject the
+	// same request, leaving the channel permanently blocked.
+	if len(cooldownRules) > 0 {
+		ruleConfigs := make([]cooldownRuleConfig, 0, len(cooldownRules))
+		for _, r := range cooldownRules {
+			ruleConfigs = append(ruleConfigs, cooldownRuleConfig{raw: r.Config})
 		}
-		if coolingDown {
+		state, coolErr := e.cooldown.EvaluateCooldown(ch.ID, ruleConfigs, probeID, now)
+		if coolErr != nil {
+			e.logger.Error("eval cooldown failed", "channel_id", ch.ID, "err", coolErr)
+		} else if state.CoolingDown {
 			releaseLeases()
-			e.recordFilter(string(r.Type), "skip")
+			e.recordFilter(string(channel.RuleCooldown), "skip")
 			return Decision{Allowed: false}
+		} else {
+			isProbe = state.IsProbe
 		}
 	}
 
 	return Decision{
-		Allowed: true,
-		Leases:  leases,
+		Allowed:      true,
+		Leases:       leases,
+		IsProbe:      isProbe,
+		ProbeID:      probeID,
+		OutputBudget: outputBudget,
 	}
 }
 
 // Report records the outcome of an attempt on ch against active cooldown rules.
 func (e *Engine) Report(channelID int64, outcome Outcome) {
-	// Reporting updates circuit breaker cooldown state
-	// Note: We use the channel cooldown rules stored in the manager or state
-	now := e.now()
-	// Channel cooldown state reports outcome
-	st := e.cooldown.getChannelState(channelID)
-	if st == nil {
-		return
-	}
-	// Call manager's internal outcome report
-	_ = e.cooldown.ReportOutcome(channelID, []byte(`{}`), outcome, now)
+	e.ReportForProbe(channelID, outcome, 0)
+}
+
+// ReportForProbe reports an outcome attributed to probeID. Only the request that
+// owns the half-open probe may release it.
+func (e *Engine) ReportForProbe(channelID int64, outcome Outcome, probeID uint64) {
+	_ = e.cooldown.ReportOutcomeForProbe(channelID, []byte(`{}`), outcome, e.now(), probeID)
 }
 
 // ReportWithRules reports outcome with the specific channel's rules configuration.
 func (e *Engine) ReportWithRules(ch *channel.Channel, outcome Outcome) {
+	e.ReportWithRulesForProbe(ch, outcome, 0)
+}
+
+// ReportWithRulesForProbe reports an outcome attributed to probeID.
+func (e *Engine) ReportWithRulesForProbe(ch *channel.Channel, outcome Outcome, probeID uint64) {
 	if ch == nil {
 		return
 	}
 	now := e.now()
 	for _, r := range ch.Rules {
 		if r.Enabled && r.Type == channel.RuleCooldown {
-			_ = e.cooldown.ReportOutcome(ch.ID, r.Config, outcome, now)
+			_ = e.cooldown.ReportOutcomeForProbe(ch.ID, r.Config, outcome, now, probeID)
 		}
 	}
 }
@@ -275,6 +305,7 @@ func (e *Engine) recordFilter(ruleType, action string) {
 // reject action takes precedence over queueing.
 func strictestConcurrency(rules []channel.Rule) (limit int, action string, queueTimeout time.Duration, err error) {
 	limit = -1
+	hasQueue := false
 	for _, r := range rules {
 		var cfg concurrencyConfig
 		if decodeErr := json.Unmarshal(r.Config, &cfg); decodeErr != nil {
@@ -287,11 +318,22 @@ func strictestConcurrency(rules []channel.Rule) (limit int, action string, queue
 		if limit < 0 || cfg.Limit < limit {
 			limit = cfg.Limit
 		}
-		if cfg.Action == "reject" {
+		switch cfg.Action {
+		case "reject":
 			action = "reject"
+		case "queue":
+			hasQueue = true
+			if timeout := time.Duration(cfg.QueueTimeoutSeconds) * time.Second; timeout > queueTimeout {
+				queueTimeout = timeout
+			}
 		}
-		if timeout := time.Duration(cfg.QueueTimeoutSeconds) * time.Second; timeout > queueTimeout {
-			queueTimeout = timeout
+	}
+	// A reject rule wins; otherwise keep queueing so the merged rule does not
+	// silently downgrade a queue configuration into an immediate skip.
+	if action != "reject" && hasQueue {
+		action = "queue"
+		if queueTimeout <= 0 {
+			queueTimeout = time.Second
 		}
 	}
 	if limit < 0 {

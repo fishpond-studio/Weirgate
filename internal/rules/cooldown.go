@@ -40,19 +40,23 @@ type channelCooldownState struct {
 	consecutiveFailures int
 	cooldownUntil       time.Time
 	currentDuration     time.Duration
-	halfOpenInFlight    bool
-	samples             []sample
+	// probeID identifies the request currently admitted as the half-open probe.
+	// Zero means no probe is in flight. Binding to a request identity keeps an
+	// unrelated cancellation from releasing someone else's probe.
+	probeID uint64
+	samples []sample
 }
 
 // CooldownManager manages circuit-breaker cooldown state across channels.
 type CooldownManager struct {
-	rdb       *redis.Client
-	metrics   Metrics
-	logger    *slog.Logger
-	mu        sync.RWMutex
-	states    map[int64]*channelCooldownState
-	configs   map[int64][]byte
-	openCount atomic.Int64
+	rdb         *redis.Client
+	metrics     Metrics
+	logger      *slog.Logger
+	mu          sync.RWMutex
+	states      map[int64]*channelCooldownState
+	configs     map[int64][]byte
+	openCount   atomic.Int64
+	nextProbeID atomic.Uint64
 }
 
 // NewCooldownManager builds a CooldownManager.
@@ -87,69 +91,117 @@ func (cm *CooldownManager) getChannelState(channelID int64) *channelCooldownStat
 	return st
 }
 
-// IsCoolingDown checks whether channelID is blocked by cooldown or admitted for half-open probe.
-func (cm *CooldownManager) IsCoolingDown(channelID int64, raw []byte, now time.Time) (coolingDown bool, admittedProbe bool, err error) {
-	if len(raw) > 0 {
-		cm.mu.Lock()
-		cm.configs[channelID] = append([]byte(nil), raw...)
-		cm.mu.Unlock()
-	}
+// cooldownRuleConfig is one cooldown rule's raw config plus its parsed form.
+type cooldownRuleConfig struct {
+	raw []byte
+	cfg cooldownConfig
+}
 
+func (r cooldownRuleConfig) parse() (cooldownConfig, error) {
 	var cfg cooldownConfig
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &cfg); err != nil {
-			return false, false, fmt.Errorf("decode cooldown config: %w", err)
+	if len(r.raw) > 0 {
+		if err := json.Unmarshal(r.raw, &cfg); err != nil {
+			return cfg, fmt.Errorf("decode cooldown config: %w", err)
 		}
 	}
+	return cfg, nil
+}
+
+// ProbeState is the cooldown verdict for one channel, evaluated once per
+// request so several cooldown rules on the same channel share one decision and
+// one probe slot.
+type ProbeState struct {
+	CoolingDown bool
+	IsProbe     bool
+}
+
+// EvaluateCooldown evaluates every cooldown rule on a channel in one pass.
+//
+// The rules share a single circuit state keyed by channel, so they must be
+// judged together: evaluating them one by one would let the first rule claim the
+// half-open probe and the second rule reject the very same request.
+// probeID identifies the request; it is recorded when this request is admitted
+// as the half-open probe.
+func (cm *CooldownManager) EvaluateCooldown(channelID int64, rules []cooldownRuleConfig, probeID uint64, now time.Time) (ProbeState, error) {
+	if len(rules) == 0 {
+		return ProbeState{}, nil
+	}
+	for _, r := range rules {
+		if _, err := r.parse(); err != nil {
+			return ProbeState{}, err
+		}
+	}
+	cm.mu.Lock()
+	cm.configs[channelID] = append([]byte(nil), rules[0].raw...)
+	cm.mu.Unlock()
 
 	st := cm.getChannelState(channelID)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	// Sync from Redis if in closed state locally but might have been opened externally
 	if st.state == stateClosed && cm.rdb != nil {
 		cm.syncFromRedis(channelID, st, now)
 	}
 
 	switch st.state {
 	case stateClosed:
-		return false, false, nil
+		return ProbeState{}, nil
 
 	case stateOpen:
 		if now.Before(st.cooldownUntil) {
-			// Still strictly in cooldown
-			return true, false, nil
+			return ProbeState{CoolingDown: true}, nil
 		}
-		// Cooldown elapsed: transition to half-open and admit the first probe request
 		st.state = stateHalfOpen
-		st.halfOpenInFlight = true
+		st.probeID = probeID
 		cm.openCount.Add(-1)
 		cm.syncOpenGauge()
-		return false, true, nil
+		return ProbeState{IsProbe: true}, nil
 
 	case stateHalfOpen:
-		if !st.halfOpenInFlight {
-			st.halfOpenInFlight = true
-			return false, true, nil
+		switch {
+		case st.probeID == 0:
+			st.probeID = probeID
+			return ProbeState{IsProbe: true}, nil
+		case st.probeID == probeID:
+			// The same request re-evaluated against another cooldown rule.
+			return ProbeState{IsProbe: true}, nil
+		default:
+			return ProbeState{CoolingDown: true}, nil
 		}
-		// A probe is already in flight, others must be skipped
-		return true, false, nil
 	}
 
-	return false, false, nil
+	return ProbeState{}, nil
+}
+
+// IsCoolingDown checks whether channelID is blocked by cooldown or admitted for half-open probe.
+//
+// It uses a fresh probe identity per call, so repeated calls behave like
+// distinct requests.
+func (cm *CooldownManager) IsCoolingDown(channelID int64, raw []byte, now time.Time) (coolingDown bool, admittedProbe bool, err error) {
+	state, err := cm.EvaluateCooldown(channelID, []cooldownRuleConfig{{raw: raw}}, cm.nextProbeID.Add(1), now)
+	if err != nil {
+		return false, false, err
+	}
+	return state.CoolingDown, state.IsProbe, nil
 }
 
 // ReportOutcome updates circuit state based on the result of an upstream attempt.
 func (cm *CooldownManager) ReportOutcome(channelID int64, raw []byte, outcome Outcome, now time.Time) error {
+	return cm.ReportOutcomeForProbe(channelID, raw, outcome, now, 0)
+}
+
+// ReportOutcomeForProbe reports an outcome attributed to probeID. Only the
+// request that owns the half-open probe may release it.
+func (cm *CooldownManager) ReportOutcomeForProbe(channelID int64, raw []byte, outcome Outcome, now time.Time, probeID uint64) error {
 	// Client cancellation is neither a success nor a failure, but it still ends
 	// the attempt: a half-open probe that was cancelled must free the probe slot
-	// so the channel is not blocked forever.
+	// so the channel is not blocked forever. Only the owning request may do so.
 	if outcome.EndReason == "client_gone" {
 		st := cm.getChannelState(channelID)
 		st.mu.Lock()
 		defer st.mu.Unlock()
-		if st.state == stateHalfOpen && st.halfOpenInFlight {
-			st.halfOpenInFlight = false
+		if st.state == stateHalfOpen && st.probeID != 0 && st.probeID == probeID {
+			st.probeID = 0
 		}
 		return nil
 	}
@@ -183,7 +235,7 @@ func (cm *CooldownManager) ReportOutcome(channelID int64, raw []byte, outcome Ou
 			st.state = stateClosed
 			st.consecutiveFailures = 0
 			st.currentDuration = 0
-			st.halfOpenInFlight = false
+			st.probeID = 0
 			st.samples = nil
 			cm.deleteFromRedis(channelID)
 			cm.logger.Info("channel circuit closed after successful probe", "channel_id", channelID)
@@ -205,7 +257,7 @@ func (cm *CooldownManager) ReportOutcome(channelID int64, raw []byte, outcome Ou
 			st.state = stateOpen
 			st.currentDuration = nextDur
 			st.cooldownUntil = now.Add(nextDur)
-			st.halfOpenInFlight = false
+			st.probeID = 0
 			cm.openCount.Add(1)
 			cm.syncOpenGauge()
 			cm.saveToRedis(channelID, st.cooldownUntil, nextDur)
@@ -264,7 +316,7 @@ func (cm *CooldownManager) ReportOutcome(channelID int64, raw []byte, outcome Ou
 			st.state = stateOpen
 			st.currentDuration = dur
 			st.cooldownUntil = now.Add(dur)
-			st.halfOpenInFlight = false
+			st.probeID = 0
 			cm.openCount.Add(1)
 			cm.syncOpenGauge()
 			cm.saveToRedis(channelID, st.cooldownUntil, dur)

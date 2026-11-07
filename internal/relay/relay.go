@@ -390,18 +390,18 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 	)
 
 	for tier := 0; tier < numTiers; tier++ {
-		ch, leases, capableInTier, hardErr, rejectErr := r.pickFromTier(clientCtx, cache, resolvedModel, tier, reqCtx.Capability, ruleMeta, rng)
-		if capableInTier {
+		pick := r.pickFromTier(clientCtx, cache, resolvedModel, tier, reqCtx.Capability, ruleMeta, rng)
+		if pick.Capable {
 			sawCapable = true
 		}
-		if rejectErr != nil {
-			lastRejectErr = rejectErr
+		if pick.RejectErr != nil {
+			lastRejectErr = pick.RejectErr
 		}
-		if hardErr != nil {
-			WriteProtocolError(w, reqCtx.EntryProtocol, hardErr)
+		if pick.HardErr != nil {
+			WriteProtocolError(w, reqCtx.EntryProtocol, pick.HardErr)
 			return
 		}
-		if ch == nil {
+		if pick.Channel == nil {
 			// Entire tier was skipped by capability or rules: degrade to next tier
 			// WITHOUT burning an upstream attempt or retry budget.
 			continue
@@ -409,11 +409,13 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 
 		attempt := &AttemptState{
 			Index:         upstreamAttempts,
-			Channel:       ch,
-			Priority:      ch.Priority,
-			UpstreamModel: ch.UpstreamModel(resolvedModel),
+			Channel:       pick.Channel,
+			Priority:      pick.Channel.Priority,
+			UpstreamModel: pick.Channel.UpstreamModel(resolvedModel),
 			StartedAt:     time.Now(),
-			RuleLeases:    leases,
+			RuleLeases:    pick.Leases,
+			ProbeID:       pick.ProbeID,
+			OutputBudget:  pick.Output,
 		}
 		upstreamAttempts++
 
@@ -431,12 +433,12 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 			if res.err != nil {
 				cause = res.err.Cause
 			}
-			r.rules.Report(ch.ID, AttemptOutcome{
+			r.reportOutcome(pick.Channel.ID, AttemptOutcome{
 				StatusCode: res.statusCode,
 				EndReason:  res.endReason,
 				Latency:    time.Since(attempt.StartedAt),
 				Err:        cause,
-			})
+			}, pick.ProbeID)
 		}
 
 		lastAttempt = attempt
@@ -501,6 +503,18 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 	}
 }
 
+// tierPick is the outcome of admitting a channel within one priority tier.
+type tierPick struct {
+	Channel   *channel.Channel
+	Leases    []RuleLease
+	IsProbe   bool
+	ProbeID   uint64
+	Output    int
+	Capable   bool
+	HardErr   *GatewayError
+	RejectErr *GatewayError
+}
+
 func (r *Relay) pickFromTier(
 	ctx context.Context,
 	cache *channel.Cache,
@@ -509,8 +523,9 @@ func (r *Relay) pickFromTier(
 	cap Capability,
 	meta RuleRequestMeta,
 	rng *rand.Rand,
-) (picked *channel.Channel, leases []RuleLease, sawCapable bool, hardErr *GatewayError, rejectErr *GatewayError) {
+) tierPick {
 	skipped := make(map[int64]bool)
+	sawCapable := false
 	sel := channel.NewSelector(rng)
 	sel.Skip = func(ch *channel.Channel) bool {
 		if skipped[ch.ID] {
@@ -529,14 +544,22 @@ func (r *Relay) pickFromTier(
 		return false
 	}
 
+	rejectErr := (*GatewayError)(nil)
 	for {
 		ch, err := sel.Select(cache, model, tier)
 		if err != nil {
-			return nil, nil, sawCapable, nil, rejectErr
+			return tierPick{Capable: sawCapable, RejectErr: rejectErr}
 		}
 		decision := r.rules.Check(ctx, ch, meta)
 		if decision.Allowed {
-			return ch, decision.Leases, sawCapable, nil, rejectErr
+			return tierPick{
+				Channel: ch,
+				Leases:  decision.Leases,
+				IsProbe: decision.IsProbe,
+				ProbeID: decision.ProbeID,
+				Output:  decision.OutputBudget,
+				Capable: sawCapable,
+			}
 		}
 		// Ensure any acquired leases on a rejected check are not leaked.
 		for _, l := range decision.Leases {
@@ -545,7 +568,7 @@ func (r *Relay) pickFromTier(
 			}
 		}
 		if decision.HardReject && decision.Error != nil {
-			return nil, nil, sawCapable, decision.Error, rejectErr
+			return tierPick{Capable: sawCapable, HardErr: decision.Error, RejectErr: rejectErr}
 		}
 		if decision.Error != nil && decision.Error.Code == "rule_rejected" {
 			rejectErr = decision.Error
@@ -580,7 +603,7 @@ func buildRuleMeta(reqCtx *RequestContext, defaultMaxTokens int) RuleRequestMeta
 			}
 		}
 	}
-	_ = defaultMaxTokens
+	meta.GlobalDefaultMaxOutputTokens = defaultMaxTokens
 	return meta
 }
 
@@ -598,6 +621,14 @@ func estimateChatPromptTokens(req *canon.ChatRequest) int {
 	for _, m := range req.Messages {
 		tokens += 4 // per-message overhead
 		tokens += estimateBlocks(m.Content)
+	}
+	// Tool definitions are part of the model input: names, descriptions and
+	// input schemas all consume context.
+	for _, t := range req.Tools {
+		tokens += 8 // per-tool overhead
+		tokens += estimateTextTokens(t.Name)
+		tokens += estimateTextTokens(t.Description)
+		tokens += estimateTextTokens(string(t.InputSchema))
 	}
 	if tokens == 0 {
 		tokens = 1
@@ -655,6 +686,18 @@ func estimateEmbeddingPromptTokens(inputs []string) int {
 		tokens = 1
 	}
 	return tokens
+}
+
+// reportOutcome forwards an attempt outcome to the rule engine, carrying the
+// probe identity so only the owning request can release a half-open probe.
+func (r *Relay) reportOutcome(channelID int64, o AttemptOutcome, probeID uint64) {
+	if reporter, ok := r.rules.(interface {
+		ReportForProbe(int64, AttemptOutcome, uint64)
+	}); ok && probeID != 0 {
+		reporter.ReportForProbe(channelID, o, probeID)
+		return
+	}
+	r.rules.Report(channelID, o)
 }
 
 func (r *Relay) recordUsage(

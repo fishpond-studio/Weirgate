@@ -34,6 +34,9 @@ type RequestMeta struct {
 	// when MaxOutputTokensSet is true; otherwise the channel rule decides.
 	MaxOutputTokens    int
 	MaxOutputTokensSet bool
+	// GlobalDefaultMaxOutputTokens is the last-resort budget when neither the
+	// caller nor the channel rule specifies one.
+	GlobalDefaultMaxOutputTokens int
 }
 
 // Decision represents the outcome of an admission check.
@@ -44,6 +47,14 @@ type Decision struct {
 	ErrorCode  string
 	Message    string
 	Leases     []Lease
+	// IsProbe reports that this request was admitted as a half-open cooldown
+	// probe; its outcome must be reported with the matching probe identity.
+	IsProbe bool
+	// ProbeID identifies this admission for cooldown probe ownership.
+	ProbeID uint64
+	// OutputBudget is the resolved output-token budget for this request; the
+	// forwarding path must reuse it so admission and forwarding agree.
+	OutputBudget int
 }
 
 // Outcome represents the result of an upstream attempt reported back to the engine.
