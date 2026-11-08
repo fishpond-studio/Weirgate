@@ -383,6 +383,7 @@ func upstreamModel(ch *Channel, publicModel string) string {
 - 进程内租约表是**权威记账**：每次获取都先登记本地租约，再登记 Redis
 - Redis 键：`rule:conc:{channel_id}`，使用**有序集合**，member 为唯一租约 ID、score 为获取时间戳；释放时按 member 精确删除，**不使用 `DECR`**
 - 键 TTL 10 分钟只是崩溃兜底，不承担正确性：即使键过期，进程内租约仍占用槽位；旧租约只能删除自己的 member，不会误减新一代计数
+- **TTL 只在获取成功时续期**：被拒绝的请求不得延长崩溃遗留 member 的寿命，否则持续流量会让泄漏的计数永不恢复
 - **租约只由请求结束时释放，绝不按时间清理**：流式请求只受空闲超时约束，可能持续超过任何 TTL
 - `action=queue`：每 50ms 重试获取，超时则跳过该渠道
 - `action=reject`：立即跳过该渠道
@@ -399,8 +400,10 @@ func upstreamModel(ch *Channel, publicModel string) string {
 ```
 
 - 预估 prompt tokens + 输出预算；输出预算按 **用户指定值 → 渠道 `max_output_tokens` → 全局默认** 解析一次，**准入与转发复用同一结果**
+- 输出预算必须**写入最终上游请求**：OpenAI 透传补 `max_tokens`，Gemini 写 `generationConfig.maxOutputTokens`，Claude 写 `max_tokens`；客户端已指定时以其为准
 - **embeddings 请求不预留输出预算**（不产生生成内容）
 - **prompt tokens 从解析后的消息内容估算**，不使用原始 JSON 字节数：空白、转义与图片 base64 载荷都不得计入文本 token；图片按固定块计算；**工具定义的名称、描述与 input schema 同样计入**
+- 同一渠道有多条 `context_limit` 规则时，**先确定最终输出预算，再用该预算检查每一条规则的 `max_context_tokens`**；逐条使用各自的 `max_output_tokens` 会让宽松规则掩盖严格规则
 - 超过 `max_context_tokens` → 400 `context_limit_exceeded`，不转发
 - token 预估用保守启发式：ASCII 约 4 字符/token，CJK 约 1 字符/token，再加每条消息的固定开销。**这是估算，不是精确分词**；规则目的是拦截明显超限的请求，不追求逐 token 精确。
 
@@ -420,9 +423,8 @@ func upstreamModel(ch *Channel, publicModel string) string {
 - 触发条件（满足任一）：连续失败 ≥ `consecutive_failures`；窗口内请求数 ≥ `min_requests` 且失败率 ≥ `failure_rate`
 - 冷却状态写 Redis：`rule:cooldown:{channel_id}`，TTL = `cooldown_seconds`
 - 冷却到期后进入**半开**：允许 1 个探测请求；成功则关闭并清零，失败则重新打开，时长翻倍（上限 `max_cooldown_seconds`）
-- **半开探测绑定请求身份**：只有被接纳为探测的那个请求，其结束事件（成功、失败或取消）才能释放探测资格；其他在途请求的取消不得误释放
-- **探测请求被客户端取消（`client_gone`）时释放探测占位**，但既不计成功也不计失败——否则渠道会因占位未释放而永久阻塞
-- **同一渠道的多条 `cooldown` 规则共享同一个熔断状态**，因此一次请求中所有规则**合并判定**：逐条评估会让第一条规则占住探测、第二条规则拒绝同一请求，导致渠道永久阻塞
+- **半开探测绑定请求身份**：只有被接纳为探测的那个请求，其结束事件（成功、失败或取消）才能改变熔断状态；其他在途请求的任何结局都不得释放、关闭或重新打开该探测
+- **同一渠道的多条 `cooldown` 规则共享同一个熔断状态**，因此一次请求中所有规则**合并判定**：逐条评估会让第一条规则占住探测、第二条规则拒绝同一请求，导致渠道永久阻塞；结果上报时也要**按全部启用规则的触发条件合并评估**（取最早触发的阈值与最长冷却时长），不能只用第一条规则
 - **`client_gone` 不计为失败**；`incomplete` 计为失败；`done` 计为成功
 
 **reject**
@@ -566,3 +568,4 @@ for tier := 0; tier <= maxTier; tier++ {
 | 2026-11-05 | 收敛：去掉 group；加入 model_mapping、六类规则引擎、规则租约、健康快照 |
 | 2026-11-08 | 按 PR #6 审核意见修正规则语义：并发改为租约成员集合记账并合并同渠道多条规则、半开探测被取消时释放占位、跨天窗口按开始日匹配星期、context_limit 区分输出额度来源并从解析内容估算 prompt |
 | 2026-11-08 | 第二轮审核修复：探测绑定请求身份、多条冷却规则合并判定、合并并发规则保留 queue、租约不按时间清理、输出预算准入与转发共用、工具定义计入 prompt 估算 |
+| 2026-11-08 | 第三轮审核修复：输出预算写入透传与 Gemini 请求、冷却上报评估全部规则、探测身份校验覆盖成功/失败、多条 context 规则共用最终预算、被拒绝的获取不再续期 Redis 键 |

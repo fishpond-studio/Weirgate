@@ -47,20 +47,21 @@ func (r *Relay) executeChatAttempt(
 		}
 	}
 
+	budget := attempt.OutputBudget
+	if budget <= 0 {
+		budget = opts.defaultMaxOutputTokens
+	}
+
 	passthrough := canPassthroughChat(reqCtx, ch)
 	var bodyBytes []byte
 	var err error
 	if passthrough {
-		bodyBytes, err = buildPassthroughChatBody(reqCtx, attempt.UpstreamModel)
+		bodyBytes, err = buildPassthroughChatBody(reqCtx, attempt.UpstreamModel, budget)
 	} else {
 		cloned := *reqCtx.CanonChat
 		cloned.Model = attempt.UpstreamModel
 		// Reuse the budget resolved at admission so the request the upstream
 		// receives matches what the context limit was checked against.
-		budget := attempt.OutputBudget
-		if budget <= 0 {
-			budget = opts.defaultMaxOutputTokens
-		}
 		bodyBytes, err = chatAdaptor.TransformRequest(&cloned, budget)
 	}
 	if err != nil {

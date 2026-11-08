@@ -159,6 +159,11 @@ func (e *Engine) Check(ctx context.Context, ch *channel.Channel, meta RequestMet
 	//
 	// The output budget is resolved once here and returned in the decision, so
 	// the forwarding path reuses exactly the value admission checked against.
+	//
+	// With several context rules the final budget is decided first, then every
+	// rule's limit is checked against that same budget. Checking each rule with
+	// its own max_output_tokens would let a large later rule mask an earlier,
+	// tighter one.
 	outputBudget := ResolveOutputBudget(meta, 0)
 	for _, r := range contextLimitRules {
 		var cfg contextLimitConfig
@@ -169,7 +174,12 @@ func (e *Engine) Check(ctx context.Context, ch *channel.Channel, meta RequestMet
 		if cfg.MaxOutputTokens > 0 {
 			outputBudget = ResolveOutputBudget(meta, cfg.MaxOutputTokens)
 		}
-		hit, total, limit, err := evalContextLimit(r.Config, meta)
+	}
+	checkMeta := meta
+	checkMeta.MaxOutputTokens = outputBudget
+	checkMeta.MaxOutputTokensSet = meta.Capability != CapabilityEmbeddings
+	for _, r := range contextLimitRules {
+		hit, total, limit, err := evalContextLimit(r.Config, checkMeta)
 		if err != nil {
 			e.logger.Error("eval context_limit failed", "channel_id", ch.ID, "rule_id", r.ID, "err", err)
 			continue

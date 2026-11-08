@@ -127,7 +127,7 @@ func (cl *ConcurrencyLimiter) tryAcquire(ctx context.Context, channelID int64, l
 	}
 
 	chIDStr := strconv.FormatInt(channelID, 10)
-	redisCount, redisErr := cl.addRedis(ctx, channelID, leaseID, now)
+	redisCount, redisErr := cl.addRedis(ctx, channelID, leaseID, limit, now)
 	if redisErr != nil {
 		// Redis is unavailable: the in-process map is authoritative and already
 		// includes leases acquired through Redis before the failure.
@@ -192,7 +192,11 @@ func (cl *ConcurrencyLimiter) removeLocal(channelID int64, leaseID uint64) {
 // Members carry the lease ID, so a lease that outlives the key TTL can only
 // ever remove itself, never a newer generation's counter. Live members are never
 // evicted by age: the score is informational only.
-func (cl *ConcurrencyLimiter) addRedis(ctx context.Context, channelID int64, leaseID uint64, now time.Time) (int64, error) {
+//
+// The key TTL is refreshed only when the acquisition succeeds. A rejected
+// request must not extend the lifetime of members left behind by a crashed
+// process, otherwise sustained traffic would keep them alive indefinitely.
+func (cl *ConcurrencyLimiter) addRedis(ctx context.Context, channelID int64, leaseID uint64, limit int, now time.Time) (int64, error) {
 	if cl.rdb == nil {
 		return 0, nil
 	}
@@ -203,8 +207,14 @@ func (cl *ConcurrencyLimiter) addRedis(ctx context.Context, channelID int64, lea
 	if err := cl.rdb.ZAdd(ctx, key, redis.Z{Score: float64(now.UnixNano()), Member: member}).Err(); err != nil {
 		return 0, err
 	}
-	_ = cl.rdb.Expire(ctx, key, concurrencyKeyTTL).Err()
-	return cl.rdb.ZCard(ctx, key).Result()
+	count, err := cl.rdb.ZCard(ctx, key).Result()
+	if err != nil {
+		return 0, err
+	}
+	if count <= int64(limit) {
+		_ = cl.rdb.Expire(ctx, key, concurrencyKeyTTL).Err()
+	}
+	return count, nil
 }
 
 func (cl *ConcurrencyLimiter) removeRedis(channelID int64, leaseID uint64) {

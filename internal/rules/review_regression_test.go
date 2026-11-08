@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/fishpond-studio/Weirgate/internal/channel"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -373,4 +374,121 @@ func TestRound2_NonProbeCancellationKeepsProbe(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, cooling, "a non-probe cancellation must not free the probe slot")
 	assert.False(t, admitted2)
+}
+
+// ---------------------------------------------------------------------------
+// Round 3 (PR #6): findings from the third review pass.
+// ---------------------------------------------------------------------------
+
+// [P2 #2] Merging cooldown rules must evaluate every rule's trigger condition,
+// not just the first one's config.
+func TestRound3_MergedCooldownRulesEvaluateAllTriggers(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	now := base
+	engine := NewEngine(Config{Now: func() time.Time { return now }})
+
+	// First rule is very tolerant, second trips after a single failure.
+	ch := &channel.Channel{
+		ID: 810,
+		Rules: []channel.Rule{
+			{ID: 1, Type: channel.RuleCooldown, Config: []byte(`{"consecutive_failures": 10, "cooldown_seconds": 60}`), Enabled: true},
+			{ID: 2, Type: channel.RuleCooldown, Config: []byte(`{"consecutive_failures": 1, "cooldown_seconds": 60}`), Enabled: true},
+		},
+	}
+
+	require.True(t, engine.Check(context.Background(), ch, RequestMeta{}).Allowed)
+	// Report through the same path relay uses: a single report per attempt that
+	// must be judged against every enabled cooldown rule.
+	engine.Report(ch.ID, Outcome{StatusCode: 500, EndReason: "error"})
+
+	assert.False(t, engine.Check(context.Background(), ch, RequestMeta{}).Allowed,
+		"the second rule trips after one failure; it must not be ignored")
+}
+
+// [P2 #3] Only the probe's own success/failure may change half-open state.
+func TestRound3_NonProbeOutcomeDoesNotChangeProbeState(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	cm := NewCooldownManager(nil, nil, nil)
+	cfg := []byte(`{"consecutive_failures": 1, "cooldown_seconds": 60}`)
+
+	// Open the circuit.
+	require.NoError(t, cm.ReportOutcomeForProbe(811, cfg, Outcome{StatusCode: 500, EndReason: "error"}, base, 1))
+
+	// C is admitted as the probe after the cooldown.
+	probeAt := base.Add(61 * time.Second)
+	st, err := cm.EvaluateCooldown(811, []cooldownRuleConfig{{raw: cfg}}, 100, probeAt)
+	require.NoError(t, err)
+	require.True(t, st.IsProbe)
+
+	// An older request B (not the probe) succeeds. It must not close C's probe.
+	require.NoError(t, cm.ReportOutcomeForProbe(811, cfg, Outcome{StatusCode: 200, EndReason: "done"}, probeAt, 99))
+
+	// C is still the probe: another request stays blocked.
+	other, err := cm.EvaluateCooldown(811, []cooldownRuleConfig{{raw: cfg}}, 101, probeAt)
+	require.NoError(t, err)
+	assert.True(t, other.CoolingDown, "a non-probe success must not close the circuit")
+
+	// A non-probe failure must not reopen or steal the probe either.
+	require.NoError(t, cm.ReportOutcomeForProbe(811, cfg, Outcome{StatusCode: 500, EndReason: "error"}, probeAt, 99))
+	other, err = cm.EvaluateCooldown(811, []cooldownRuleConfig{{raw: cfg}}, 102, probeAt)
+	require.NoError(t, err)
+	assert.True(t, other.CoolingDown, "a non-probe failure must not disturb the probe")
+
+	// The probe itself finishing still works.
+	require.NoError(t, cm.ReportOutcomeForProbe(811, cfg, Outcome{StatusCode: 200, EndReason: "done"}, probeAt, 100))
+	after, err := cm.EvaluateCooldown(811, []cooldownRuleConfig{{raw: cfg}}, 103, probeAt)
+	require.NoError(t, err)
+	assert.False(t, after.CoolingDown, "the probe's own success closes the circuit")
+}
+
+// [P2 #4] Several context rules must all be checked against the single budget
+// that forwarding will use.
+func TestRound3_MultipleContextRulesUseFinalBudget(t *testing.T) {
+	t.Parallel()
+
+	engine := NewEngine(Config{Now: func() time.Time { return time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC) }})
+	ch := &channel.Channel{
+		ID: 812,
+		Rules: []channel.Rule{
+			{ID: 1, Type: channel.RuleContextLimit, Config: []byte(`{"max_context_tokens": 128, "max_output_tokens": 64}`), Enabled: true},
+			{ID: 2, Type: channel.RuleContextLimit, Config: []byte(`{"max_context_tokens": 20000, "max_output_tokens": 8192}`), Enabled: true},
+		},
+	}
+
+	// prompt 5 + final budget 8192 = 8197 > 128: the first rule must reject.
+	d := engine.Check(context.Background(), ch, RequestMeta{EstimatedPromptTokens: 5})
+	assert.False(t, d.Allowed, "the final budget must be checked against every context rule")
+	assert.True(t, d.HardReject)
+}
+
+// [P2 #5] A rejected acquisition must not extend the lifetime of a leaked
+// Redis member that already fills the limit.
+func TestRound3_RejectedAcquireDoesNotRefreshLeakedMember(t *testing.T) {
+	rdb := getTestRedis(t)
+	defer rdb.Close()
+	ctx := context.Background()
+
+	chID := int64(99904)
+	key := fmt.Sprintf("rule:conc:%d", chID)
+	rdb.Del(ctx, key)
+	defer rdb.Del(ctx, key)
+
+	// A member left behind by a crashed process fills the only slot.
+	require.NoError(t, rdb.ZAdd(ctx, key, redis.Z{Score: float64(time.Now().Add(-time.Hour).UnixNano()), Member: "999"}).Err())
+	require.NoError(t, rdb.Expire(ctx, key, time.Second).Err())
+
+	limiter := NewConcurrencyLimiter(rdb, nil, nil)
+	ok, lease, err := limiter.Acquire(ctx, chID, []byte(`{"limit": 1, "action": "reject"}`))
+	require.NoError(t, err)
+	assert.False(t, ok)
+	if ok {
+		lease.Release()
+	}
+
+	ttl := rdb.TTL(ctx, key).Val()
+	assert.Less(t, ttl, 5*time.Second, "a rejected acquisition must not refresh the leaked member's key")
 }

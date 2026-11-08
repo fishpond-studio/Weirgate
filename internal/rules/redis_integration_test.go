@@ -96,13 +96,13 @@ func TestRedis_ConcurrencyAndCooldownIntegration(t *testing.T) {
 	assert.True(t, cooling, "fresh manager must sync open circuit from Redis")
 
 	// At 65s: probe is admitted (transitions state to half-open)
-	cooling, admitted, err := freshCM.IsCoolingDown(chID, coolCfg, now.Add(65*time.Second))
+	probe, err := freshCM.EvaluateCooldown(chID, []cooldownRuleConfig{{raw: coolCfg}}, 77, now.Add(65*time.Second))
 	require.NoError(t, err)
-	assert.False(t, cooling)
-	assert.True(t, admitted)
+	assert.False(t, probe.CoolingDown)
+	assert.True(t, probe.IsProbe)
 
 	// Report successful probe -> closes circuit and deletes redis key
-	_ = freshCM.ReportOutcome(chID, coolCfg, Outcome{StatusCode: 200, EndReason: "done"}, now.Add(65*time.Second))
+	_ = freshCM.ReportOutcomeForProbe(chID, coolCfg, Outcome{StatusCode: 200, EndReason: "done"}, now.Add(65*time.Second), 77)
 	cooling, _, _ = freshCM.IsCoolingDown(chID, coolCfg, now.Add(65*time.Second))
 	assert.False(t, cooling, "circuit must be closed after successful probe")
 	assert.ErrorIs(t, rdb.Get(ctx, "rule:cooldown:99901").Err(), redis.Nil)

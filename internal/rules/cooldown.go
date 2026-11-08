@@ -54,7 +54,7 @@ type CooldownManager struct {
 	logger      *slog.Logger
 	mu          sync.RWMutex
 	states      map[int64]*channelCooldownState
-	configs     map[int64][]byte
+	configs     map[int64][][]byte
 	openCount   atomic.Int64
 	nextProbeID atomic.Uint64
 }
@@ -69,7 +69,7 @@ func NewCooldownManager(rdb *redis.Client, m Metrics, logger *slog.Logger) *Cool
 		metrics: m,
 		logger:  logger,
 		states:  make(map[int64]*channelCooldownState),
-		configs: make(map[int64][]byte),
+		configs: make(map[int64][][]byte),
 	}
 }
 
@@ -132,7 +132,11 @@ func (cm *CooldownManager) EvaluateCooldown(channelID int64, rules []cooldownRul
 		}
 	}
 	cm.mu.Lock()
-	cm.configs[channelID] = append([]byte(nil), rules[0].raw...)
+	rawCopy := make([][]byte, 0, len(rules))
+	for _, r := range rules {
+		rawCopy = append(rawCopy, append([]byte(nil), r.raw...))
+	}
+	cm.configs[channelID] = rawCopy
 	cm.mu.Unlock()
 
 	st := cm.getChannelState(channelID)
@@ -185,6 +189,79 @@ func (cm *CooldownManager) IsCoolingDown(channelID int64, raw []byte, now time.T
 	return state.CoolingDown, state.IsProbe, nil
 }
 
+// reportConfigs resolves the cooldown configs an outcome must be judged against.
+//
+// It prefers every enabled rule recorded at admission; an explicit raw config
+// from the caller is used when no rules were recorded.
+func (cm *CooldownManager) reportConfigs(channelID int64, raw []byte) ([]cooldownConfig, error) {
+	// Validate an explicit config even when recorded rules exist, so a malformed
+	// caller value is reported instead of silently ignored.
+	hasRaw := len(raw) > 0 && string(raw) != "{}"
+	if hasRaw {
+		var probe cooldownConfig
+		if err := json.Unmarshal(raw, &probe); err != nil {
+			return nil, fmt.Errorf("decode cooldown config: %w", err)
+		}
+	}
+
+	cm.mu.RLock()
+	cached := cm.configs[channelID]
+	cm.mu.RUnlock()
+
+	if len(cached) > 0 {
+		out := make([]cooldownConfig, 0, len(cached))
+		for _, r := range cached {
+			var cfg cooldownConfig
+			if len(r) > 0 {
+				if err := json.Unmarshal(r, &cfg); err != nil {
+					return nil, fmt.Errorf("decode cooldown config: %w", err)
+				}
+			}
+			out = append(out, cfg)
+		}
+		return out, nil
+	}
+
+	if !hasRaw {
+		return nil, nil
+	}
+	var cfg cooldownConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("decode cooldown config: %w", err)
+	}
+	return []cooldownConfig{cfg}, nil
+}
+
+// strictestCooldown merges several cooldown configs into the one that trips
+// first: the lowest failure thresholds and the longest cooldown window win.
+func strictestCooldown(configs []cooldownConfig) cooldownConfig {
+	if len(configs) == 0 {
+		return cooldownConfig{}
+	}
+	merged := configs[0]
+	for _, cfg := range configs[1:] {
+		if cfg.ConsecutiveFailures > 0 && (merged.ConsecutiveFailures == 0 || cfg.ConsecutiveFailures < merged.ConsecutiveFailures) {
+			merged.ConsecutiveFailures = cfg.ConsecutiveFailures
+		}
+		if cfg.FailureRate > 0 && (merged.FailureRate == 0 || cfg.FailureRate < merged.FailureRate) {
+			merged.FailureRate = cfg.FailureRate
+		}
+		if cfg.MinRequests > 0 && (merged.MinRequests == 0 || cfg.MinRequests < merged.MinRequests) {
+			merged.MinRequests = cfg.MinRequests
+		}
+		if cfg.WindowSeconds > 0 && (merged.WindowSeconds == 0 || cfg.WindowSeconds > merged.WindowSeconds) {
+			merged.WindowSeconds = cfg.WindowSeconds
+		}
+		if cfg.CooldownSeconds > 0 && (merged.CooldownSeconds == 0 || cfg.CooldownSeconds > merged.CooldownSeconds) {
+			merged.CooldownSeconds = cfg.CooldownSeconds
+		}
+		if cfg.MaxCooldownSeconds > 0 && (merged.MaxCooldownSeconds == 0 || cfg.MaxCooldownSeconds > merged.MaxCooldownSeconds) {
+			merged.MaxCooldownSeconds = cfg.MaxCooldownSeconds
+		}
+	}
+	return merged
+}
+
 // ReportOutcome updates circuit state based on the result of an upstream attempt.
 func (cm *CooldownManager) ReportOutcome(channelID int64, raw []byte, outcome Outcome, now time.Time) error {
 	return cm.ReportOutcomeForProbe(channelID, raw, outcome, now, 0)
@@ -211,22 +288,29 @@ func (cm *CooldownManager) ReportOutcomeForProbe(channelID int64, raw []byte, ou
 		cached := cm.configs[channelID]
 		cm.mu.RUnlock()
 		if len(cached) > 0 {
-			raw = cached
+			raw = cached[0]
 		}
 	}
 
-	var cfg cooldownConfig
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &cfg); err != nil {
-			return fmt.Errorf("decode cooldown config: %w", err)
-		}
+	// Every enabled cooldown rule on the channel contributes trigger conditions.
+	// Using only one of them would silently ignore the others.
+	configs, err := cm.reportConfigs(channelID, raw)
+	if err != nil {
+		return err
 	}
+	cfg := strictestCooldown(configs)
 
 	failed := outcome.EndReason == "error" || outcome.EndReason == "incomplete" || outcome.StatusCode >= 500
 
 	st := cm.getChannelState(channelID)
 	st.mu.Lock()
 	defer st.mu.Unlock()
+
+	// A half-open probe is owned by the request that was admitted as the probe.
+	// Any other request's outcome must not close or reopen the circuit.
+	if st.state == stateHalfOpen && st.probeID != 0 && st.probeID != probeID {
+		return nil
+	}
 
 	switch st.state {
 	case stateHalfOpen:

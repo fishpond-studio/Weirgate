@@ -402,19 +402,19 @@ func TestCooldown_ConsecutiveFailuresAndHalfOpen(t *testing.T) {
 
 	// 6. At 61s: Half-Open! First probe request is admitted
 	atHalfOpen := now.Add(61 * time.Second)
-	coolingDown, admitted, err := cm.IsCoolingDown(100, cfg, atHalfOpen)
+	probeA, err := cm.EvaluateCooldown(100, []cooldownRuleConfig{{raw: cfg}}, 11, atHalfOpen)
 	require.NoError(t, err)
-	assert.False(t, coolingDown)
-	assert.True(t, admitted, "first probe request must be admitted")
+	assert.False(t, probeA.CoolingDown)
+	assert.True(t, probeA.IsProbe, "first probe request must be admitted")
 
 	// 7. Concurrent second request while probe in flight: must be blocked
-	coolingDown2, admitted2, err := cm.IsCoolingDown(100, cfg, atHalfOpen)
+	probeB, err := cm.EvaluateCooldown(100, []cooldownRuleConfig{{raw: cfg}}, 12, atHalfOpen)
 	require.NoError(t, err)
-	assert.True(t, coolingDown2, "second concurrent request during probe must be blocked")
-	assert.False(t, admitted2)
+	assert.True(t, probeB.CoolingDown, "second concurrent request during probe must be blocked")
+	assert.False(t, probeB.IsProbe)
 
 	// 8. Probe fails: exponential backoff doubles cooldown (60s -> 120s)
-	err = cm.ReportOutcome(100, cfg, Outcome{StatusCode: 500, EndReason: "error"}, atHalfOpen)
+	err = cm.ReportOutcomeForProbe(100, cfg, Outcome{StatusCode: 500, EndReason: "error"}, atHalfOpen, 11)
 	require.NoError(t, err)
 
 	coolingDown, _, err = cm.IsCoolingDown(100, cfg, atHalfOpen.Add(90*time.Second))
@@ -423,11 +423,11 @@ func TestCooldown_ConsecutiveFailuresAndHalfOpen(t *testing.T) {
 
 	// 9. After 120s: probe succeeds -> circuit closed!
 	atNextProbe := atHalfOpen.Add(121 * time.Second)
-	_, admitted, err = cm.IsCoolingDown(100, cfg, atNextProbe)
+	probeC, err := cm.EvaluateCooldown(100, []cooldownRuleConfig{{raw: cfg}}, 13, atNextProbe)
 	require.NoError(t, err)
-	assert.True(t, admitted)
+	assert.True(t, probeC.IsProbe)
 
-	err = cm.ReportOutcome(100, cfg, Outcome{StatusCode: 200, EndReason: "done"}, atNextProbe)
+	err = cm.ReportOutcomeForProbe(100, cfg, Outcome{StatusCode: 200, EndReason: "done"}, atNextProbe, 13)
 	require.NoError(t, err)
 
 	coolingDown, _, err = cm.IsCoolingDown(100, cfg, atNextProbe)
@@ -437,7 +437,7 @@ func TestCooldown_ConsecutiveFailuresAndHalfOpen(t *testing.T) {
 	// Bad json
 	_, _, err = cm.IsCoolingDown(100, []byte(`{bad`), now)
 	assert.Error(t, err)
-	err = cm.ReportOutcome(100, []byte(`{bad`), Outcome{}, now)
+	err = cm.ReportOutcomeForProbe(100, []byte(`{bad`), Outcome{}, now, 14)
 	assert.Error(t, err)
 }
 

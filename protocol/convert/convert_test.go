@@ -307,7 +307,7 @@ func TestPassthroughRewritersPreserveUnknownFields(t *testing.T) {
 		"vendor_custom_ext": {"trace": "abc-123"},
 		"stream": true
 	}`)
-	rewritten, err := RewriteOpenAIPassthrough(raw, "gpt-4o-2024-08-06", true)
+	rewritten, err := RewriteOpenAIPassthrough(raw, "gpt-4o-2024-08-06", true, 0)
 	require.NoError(t, err)
 
 	assert.Equal(t, "gpt-4o-2024-08-06", gjson.GetBytes(rewritten, "model").String())
@@ -320,7 +320,7 @@ func TestPassthroughRewritersPreserveUnknownFields(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, CanPassthroughClaude(clReq))
 
-	clRewritten, err := RewriteClaudePassthrough(clRaw, "claude-sonnet-4-6")
+	clRewritten, err := RewriteClaudePassthrough(clRaw, "claude-sonnet-4-6", 0)
 	require.NoError(t, err)
 	assert.Equal(t, "claude-sonnet-4-6", gjson.GetBytes(clRewritten, "model").String())
 	assert.True(t, gjson.GetBytes(clRewritten, "extra_flag").Bool())
@@ -499,4 +499,40 @@ func TestStreamCrossProtocol_GeminiToOpenAIAndClaude(t *testing.T) {
 	assert.False(t, term)
 	assert.ErrorIs(t, err, boom)
 	assert.Contains(t, string(errBytes), "event: error")
+}
+
+func TestPassthroughWritesResolvedOutputBudget(t *testing.T) {
+	t.Parallel()
+
+	// No max_tokens in the client request: the resolved budget is written.
+	oaRaw := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+	out, err := RewriteOpenAIPassthrough(oaRaw, "gpt-4o-2024-08-06", false, 64)
+	require.NoError(t, err)
+	assert.Equal(t, int64(64), gjson.GetBytes(out, "max_tokens").Int())
+
+	// A client-specified max_tokens wins over the resolved default.
+	explicit := []byte(`{"model":"gpt-4o","max_tokens":7,"messages":[{"role":"user","content":"hi"}]}`)
+	out, err = RewriteOpenAIPassthrough(explicit, "m", false, 64)
+	require.NoError(t, err)
+	assert.Equal(t, int64(7), gjson.GetBytes(out, "max_tokens").Int())
+
+	// Budget 0 leaves the body without max_tokens.
+	out, err = RewriteOpenAIPassthrough(oaRaw, "m", false, 0)
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(out, "max_tokens").Exists())
+
+	// Claude passthrough behaves the same way.
+	clRaw := []byte(`{"model":"claude-alias","messages":[{"role":"user","content":"hi"}]}`)
+	out, err = RewriteClaudePassthrough(clRaw, "claude-sonnet-4-6", 64)
+	require.NoError(t, err)
+	assert.Equal(t, int64(64), gjson.GetBytes(out, "max_tokens").Int())
+
+	clExplicit := []byte(`{"model":"c","max_tokens":9,"messages":[{"role":"user","content":"hi"}]}`)
+	out, err = RewriteClaudePassthrough(clExplicit, "c2", 64)
+	require.NoError(t, err)
+	assert.Equal(t, int64(9), gjson.GetBytes(out, "max_tokens").Int())
+
+	out, err = RewriteClaudePassthrough(clRaw, "c", 0)
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(out, "max_tokens").Exists())
 }

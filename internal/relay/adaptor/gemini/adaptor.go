@@ -49,8 +49,15 @@ func (a *Adaptor) SetHeaders(h http.Header, apiKey string, stream bool) {
 	}
 }
 
-func (a *Adaptor) TransformRequest(req *canon.ChatRequest, _ int) ([]byte, error) {
-	gemReq, err := convert.CanonToGeminiRequest(req)
+func (a *Adaptor) TransformRequest(req *canon.ChatRequest, defaultMaxTokens int) ([]byte, error) {
+	// Gemini has no separate max_tokens field: the resolved budget must be
+	// written into generationConfig.maxOutputTokens or the upstream falls back
+	// to its own default and may generate more than admission reserved.
+	cloned := *req
+	if cloned.MaxTokens == nil && defaultMaxTokens > 0 {
+		cloned.MaxTokens = &defaultMaxTokens
+	}
+	gemReq, err := convert.CanonToGeminiRequest(&cloned)
 	if err != nil {
 		return nil, err
 	}

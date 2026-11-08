@@ -571,10 +571,20 @@ func OpenAIEmbeddingResponseToCanon(resp *dto.EmbeddingResponse) (*canon.Embeddi
 
 // RewriteOpenAIPassthrough performs minimal in-place JSON rewrites for the
 // OpenAI->OpenAI passthrough fast path while preserving unknown vendor fields.
-func RewriteOpenAIPassthrough(raw []byte, upstreamModel string, isStream bool) ([]byte, error) {
+//
+// When outputBudget is positive it is written as max_tokens so the upstream
+// cannot generate more than admission reserved.
+func RewriteOpenAIPassthrough(raw []byte, upstreamModel string, isStream bool, outputBudget int) ([]byte, error) {
 	out, err := sjson.SetBytes(raw, "model", upstreamModel)
 	if err != nil {
 		return nil, err
+	}
+
+	if outputBudget > 0 && !gjson.GetBytes(out, "max_tokens").Exists() {
+		out, err = sjson.SetBytes(out, "max_tokens", outputBudget)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	tools := gjson.GetBytes(out, "tools")

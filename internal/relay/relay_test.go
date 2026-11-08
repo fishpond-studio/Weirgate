@@ -906,3 +906,79 @@ func TestRound2_OutputBudgetSharedByAdmissionAndForwarding(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	assert.Equal(t, int64(64), gotMaxTokens, "forwarding must use the same global default admission resolved")
 }
+
+// [Round 3 #1] The resolved output budget must reach every upstream protocol,
+// including the OpenAI passthrough path and Gemini.
+func TestRound3_OutputBudgetReachesAllUpstreams(t *testing.T) {
+	t.Parallel()
+
+	type capture struct {
+		maxTokens int64
+		hits      int32
+	}
+
+	newUpstream := func(c *capture, isGemini bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			atomic.AddInt32(&c.hits, 1)
+			if isGemini {
+				c.maxTokens = gjson.GetBytes(body, "generationConfig.maxOutputTokens").Int()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"responseId":"g","modelVersion":"gemini-2.5-pro","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}`)
+				return
+			}
+			c.maxTokens = gjson.GetBytes(body, "max_tokens").Int()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"o","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`)
+		}))
+	}
+
+	cases := []struct {
+		name     string
+		typ      channel.Protocol
+		models   []string
+		isGemini bool
+		path     string
+	}{
+		{name: "openai passthrough", typ: channel.ProtocolOpenAI, models: []string{"oa-model"}, path: "/v1/chat/completions"},
+		{name: "gemini", typ: channel.ProtocolGemini, models: []string{"gem-model"}, isGemini: true, path: "/v1/chat/completions"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := &capture{}
+			srv := newUpstream(c, tc.isGemini)
+			t.Cleanup(srv.Close)
+
+			base := srv.URL + "/v1"
+			if tc.isGemini {
+				base = srv.URL + "/v1beta"
+			}
+			ch := &channel.Channel{
+				ID: 950, Type: tc.typ, BaseURL: base, APIKey: "k",
+				Models: tc.models, Priority: 10, Status: 1,
+			}
+			cache := buildTestCache(ch)
+
+			settings := config.DefaultSettings()
+			settings.Relay.DefaultMaxOutputTokens = 64
+
+			rly := New(Config{
+				Cache:    func() *channel.Cache { return cache },
+				Settings: func() *config.Settings { return &settings },
+			})
+
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(
+				`{"model":"`+tc.models[0]+`","messages":[{"role":"user","content":"hi"}]}`))
+			rly.ServeOpenAIChat(w, req, CallerMeta{RequestID: "budget-" + tc.name})
+
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Equal(t, int32(1), atomic.LoadInt32(&c.hits))
+			assert.Equal(t, int64(64), c.maxTokens,
+				"the resolved budget must be written into the upstream request")
+		})
+	}
+}

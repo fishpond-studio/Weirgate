@@ -41,8 +41,12 @@ func (a *Adaptor) SetHeaders(h http.Header, apiKey string, stream bool) {
 	}
 }
 
-func (a *Adaptor) TransformRequest(req *canon.ChatRequest, _ int) ([]byte, error) {
-	oaReq, err := convert.CanonToOpenAIChatRequest(req)
+func (a *Adaptor) TransformRequest(req *canon.ChatRequest, defaultMaxTokens int) ([]byte, error) {
+	cloned := *req
+	if cloned.MaxTokens == nil && defaultMaxTokens > 0 {
+		cloned.MaxTokens = &defaultMaxTokens
+	}
+	oaReq, err := convert.CanonToOpenAIChatRequest(&cloned)
 	if err != nil {
 		return nil, err
 	}
