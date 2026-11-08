@@ -61,7 +61,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	if err := postgres.Migrate(ctx, db, migrations.FS()); err != nil {
 		return err
@@ -71,7 +71,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer rdb.Close()
+	defer func() { _ = rdb.Close() }()
 
 	store := postgres.NewStore(db)
 	sessions := auth.NewSessionManager(redisstore.NewSessionStore(rdb), env.SessionSecret, env.SessionTTL())
@@ -261,7 +261,7 @@ func runHealthCheck() int {
 		fmt.Fprintf(os.Stderr, "health check failed: %v\n", err)
 		return 1
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		fmt.Fprintf(os.Stderr, "health check status %d\n", resp.StatusCode)
 		return 1

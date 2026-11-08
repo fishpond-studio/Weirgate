@@ -29,7 +29,7 @@ func getTestRedis(t *testing.T) *redis.Client {
 
 func TestRedis_ConcurrencyAndCooldownIntegration(t *testing.T) {
 	rdb := getTestRedis(t)
-	defer rdb.Close()
+	defer func() { _ = rdb.Close() }()
 	ctx := context.Background()
 
 	m := newStubMetrics()

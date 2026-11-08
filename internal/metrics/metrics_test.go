@@ -13,7 +13,7 @@ import (
 
 func TestHandler_ExposesRegisteredCollectors(t *testing.T) {
 	r := New()
-	// Labelled vectors only appear once they have at least one sample.
+	// Labeled vectors only appear once they have at least one sample.
 	r.ObserveRequest(http.MethodGet, "GET /v1/models", 200, time.Millisecond)
 	r.AuthToken.WithLabelValues("ok").Inc()
 	r.UsageRecords.Inc()

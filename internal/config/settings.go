@@ -91,7 +91,7 @@ func DefaultSettings() Settings {
 	return s
 }
 
-// Validate rejects values that would disable protection or break behaviour.
+// Validate rejects values that would disable protection or break behavior.
 func (s *Settings) Validate() error {
 	if s.Auth.SessionTTL.Std() < time.Hour || s.Auth.SessionTTL.Std() > 720*time.Hour {
 		return errors.New("auth.session_ttl must be between 1h and 720h")
@@ -238,7 +238,7 @@ func (m *Manager) NotifyChange() {
 	}
 }
 
-// Run refreshes settings periodically and on demand until ctx is cancelled.
+// Run refreshes settings periodically and on demand until ctx is canceled.
 func (m *Manager) Run(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

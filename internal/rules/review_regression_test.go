@@ -46,8 +46,8 @@ func TestReview_HalfOpenProbeClientGoneReleasesSlot(t *testing.T) {
 	later := probeAt.Add(24 * time.Hour)
 	next, err := cm.EvaluateCooldown(1, []cooldownRuleConfig{{raw: cfg}}, 43, later)
 	require.NoError(t, err)
-	assert.False(t, next.CoolingDown, "channel must not stay blocked after a cancelled probe")
-	assert.True(t, next.IsProbe, "a new probe must be admitted after the cancelled one")
+	assert.False(t, next.CoolingDown, "channel must not stay blocked after a canceled probe")
+	assert.True(t, next.IsProbe, "a new probe must be admitted after the canceled one")
 }
 
 // ---------------------------------------------------------------------------
@@ -172,7 +172,7 @@ func TestReview_MultipleConcurrencyRulesShareOneSlot(t *testing.T) {
 
 func TestReview_ConcurrencySurvivesRedisExpiry(t *testing.T) {
 	rdb := getTestRedis(t)
-	defer rdb.Close()
+	defer func() { _ = rdb.Close() }()
 	ctx := context.Background()
 
 	chID := int64(99902)
@@ -211,7 +211,7 @@ func TestReview_ConcurrencySurvivesRedisExpiry(t *testing.T) {
 
 func TestReview_ConcurrencyFallbackCountsInflightRedisLeases(t *testing.T) {
 	rdb := getTestRedis(t)
-	defer rdb.Close()
+	defer func() { _ = rdb.Close() }()
 	ctx := context.Background()
 
 	chID := int64(99903)
@@ -365,7 +365,7 @@ func TestRound2_NonProbeCancellationKeepsProbe(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, admitted)
 
-	// Some other in-flight request (not the probe) is cancelled. It must not
+	// Some other in-flight request (not the probe) is canceled. It must not
 	// release the probe owned by a different request.
 	require.NoError(t, cm.ReportOutcomeForProbe(803, cfg, Outcome{EndReason: "client_gone"}, probeAt, 999))
 
@@ -469,7 +469,7 @@ func TestRound3_MultipleContextRulesUseFinalBudget(t *testing.T) {
 // Redis member that already fills the limit.
 func TestRound3_RejectedAcquireDoesNotRefreshLeakedMember(t *testing.T) {
 	rdb := getTestRedis(t)
-	defer rdb.Close()
+	defer func() { _ = rdb.Close() }()
 	ctx := context.Background()
 
 	chID := int64(99904)

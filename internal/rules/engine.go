@@ -227,17 +227,19 @@ func (e *Engine) Check(ctx context.Context, ch *channel.Channel, meta RequestMet
 	// channel with two limit=1 rules could never admit a single request.
 	if len(concurrencyRules) > 0 {
 		limit, action, queueTimeout, err := strictestConcurrency(concurrencyRules)
-		if err != nil {
+		switch {
+		case err != nil:
 			e.logger.Error("decode concurrency config failed", "channel_id", ch.ID, "err", err)
-		} else {
+		default:
 			allowed, lease, acqErr := e.concurrency.AcquireLimit(ctx, ch.ID, limit, action, queueTimeout)
-			if acqErr != nil {
+			switch {
+			case acqErr != nil:
 				e.logger.Error("eval concurrency failed", "channel_id", ch.ID, "err", acqErr)
-			} else if !allowed {
+			case !allowed:
 				releaseLeases()
 				e.recordFilter(string(channel.RuleConcurrency), "skip")
 				return Decision{Allowed: false}
-			} else if lease != nil {
+			case lease != nil:
 				leases = append(leases, lease)
 			}
 		}
@@ -255,13 +257,14 @@ func (e *Engine) Check(ctx context.Context, ch *channel.Channel, meta RequestMet
 			ruleConfigs = append(ruleConfigs, cooldownRuleConfig{raw: r.Config})
 		}
 		state, coolErr := e.cooldown.EvaluateCooldown(ch.ID, ruleConfigs, probeID, now)
-		if coolErr != nil {
+		switch {
+		case coolErr != nil:
 			e.logger.Error("eval cooldown failed", "channel_id", ch.ID, "err", coolErr)
-		} else if state.CoolingDown {
+		case state.CoolingDown:
 			releaseLeases()
 			e.recordFilter(string(channel.RuleCooldown), "skip")
 			return Decision{Allowed: false}
-		} else {
+		default:
 			isProbe = state.IsProbe
 		}
 	}

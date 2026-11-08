@@ -15,7 +15,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
-// migrationLockKey serialises migrations across processes.
+// migrationLockKey serializes migrations across processes.
 const migrationLockKey = 0x57450001 // "WE" + 1
 
 // migration holds one parsed migration file pair.
@@ -39,7 +39,7 @@ func Migrate(ctx context.Context, db *sql.DB, dir fs.FS) error {
 	if err != nil {
 		return fmt.Errorf("begin migration tx: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, migrationLockKey); err != nil {
 		return fmt.Errorf("acquire migration lock: %w", err)

@@ -48,6 +48,19 @@ jobs:
         working-directory: protocol
         run: go vet ./...
 
+      - name: Lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.15.0
+          args: --config=.golangci.yml ./...
+
+      - name: Lint protocol module
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.15.0
+          working-directory: protocol
+          args: --config=../.golangci.yml ./...
+
       - name: Build
         run: go build ./...
 

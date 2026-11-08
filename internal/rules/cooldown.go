@@ -91,10 +91,9 @@ func (cm *CooldownManager) getChannelState(channelID int64) *channelCooldownStat
 	return st
 }
 
-// cooldownRuleConfig is one cooldown rule's raw config plus its parsed form.
+// cooldownRuleConfig is one cooldown rule's raw config.
 type cooldownRuleConfig struct {
 	raw []byte
-	cfg cooldownConfig
 }
 
 func (r cooldownRuleConfig) parse() (cooldownConfig, error) {
@@ -162,11 +161,11 @@ func (cm *CooldownManager) EvaluateCooldown(channelID int64, rules []cooldownRul
 		return ProbeState{IsProbe: true}, nil
 
 	case stateHalfOpen:
-		switch {
-		case st.probeID == 0:
+		switch st.probeID {
+		case 0:
 			st.probeID = probeID
 			return ProbeState{IsProbe: true}, nil
-		case st.probeID == probeID:
+		case probeID:
 			// The same request re-evaluated against another cooldown rule.
 			return ProbeState{IsProbe: true}, nil
 		default:
@@ -271,7 +270,7 @@ func (cm *CooldownManager) ReportOutcome(channelID int64, raw []byte, outcome Ou
 // request that owns the half-open probe may release it.
 func (cm *CooldownManager) ReportOutcomeForProbe(channelID int64, raw []byte, outcome Outcome, now time.Time, probeID uint64) error {
 	// Client cancellation is neither a success nor a failure, but it still ends
-	// the attempt: a half-open probe that was cancelled must free the probe slot
+	// the attempt: a half-open probe that was canceled must free the probe slot
 	// so the channel is not blocked forever. Only the owning request may do so.
 	if outcome.EndReason == "client_gone" {
 		st := cm.getChannelState(channelID)

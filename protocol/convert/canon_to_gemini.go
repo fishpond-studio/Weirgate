@@ -279,13 +279,13 @@ func mapCanonStopToGemini(reason canon.StopReason) string {
 
 // CanonToGeminiEmbeddingRequest converts a canonical EmbeddingRequest into a
 // Gemini batchEmbedContents payload.
+//
+// EncodingFormat needs no translation: Gemini always returns float vectors, and
+// CanonToOpenAIEmbeddingResponse re-encodes them as base64 for the client when
+// that format was requested.
 func CanonToGeminiEmbeddingRequest(req *canon.EmbeddingRequest, upstreamModel string) (*dto.GeminiEmbedBatchRequest, error) {
 	if req == nil {
 		return nil, newClientErr(ErrInvalidJSON, "nil canon embedding request")
-	}
-	if req.EncodingFormat == "base64" {
-		// Gemini returns floats; CanonToOpenAIEmbeddingResponse encodes base64
-		// for the client, so the request to Gemini remains valid.
 	}
 	modelPath := upstreamModel
 	if !strings.HasPrefix(modelPath, "models/") {

@@ -30,7 +30,7 @@ SELECT channel_id, model FROM abilities WHERE enabled = true ORDER BY channel_id
 	if err != nil {
 		return nil, fmt.Errorf("list abilities: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	out := make(map[int64][]string)
 	for rows.Next() {
@@ -52,7 +52,7 @@ FROM channel_rules WHERE enabled = true ORDER BY channel_id, id`)
 	if err != nil {
 		return nil, fmt.Errorf("list rules: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	out := make(map[int64][]channel.Rule)
 	for rows.Next() {
@@ -75,7 +75,7 @@ FROM channel_rules WHERE channel_id = $1 ORDER BY id`, channelID)
 	if err != nil {
 		return nil, fmt.Errorf("list channel rules: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var out []channel.Rule
 	for rows.Next() {
@@ -96,7 +96,7 @@ func (s *Store) CreateRule(ctx context.Context, channelID, createdBy int64, rule
 	if err != nil {
 		return nil, fmt.Errorf("begin create rule: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	var r channel.Rule
 	err = tx.QueryRowContext(ctx, `
@@ -133,7 +133,7 @@ func (s *Store) UpdateRule(ctx context.Context, ruleID int64, config json.RawMes
 	if err != nil {
 		return nil, fmt.Errorf("begin update rule: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	var before channel.Rule
 	var beforeConfig []byte
@@ -194,7 +194,7 @@ func (s *Store) DeleteRule(ctx context.Context, ruleID int64, audit channel.Audi
 	if err != nil {
 		return 0, fmt.Errorf("begin delete rule: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	var channelID int64
 	var before channel.Rule

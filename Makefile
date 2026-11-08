@@ -25,7 +25,8 @@ vet:
 	cd protocol && go vet ./...
 
 lint:
-	golangci-lint run
+	golangci-lint run --config=.golangci.yml ./...
+	cd protocol && golangci-lint run --config=../.golangci.yml ./...
 
 fmt:
 	gofmt -w .

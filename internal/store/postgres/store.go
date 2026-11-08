@@ -112,7 +112,7 @@ func (s *Store) ListUsers(ctx context.Context) ([]auth.User, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list users: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var out []auth.User
 	for rows.Next() {
@@ -175,7 +175,7 @@ func (s *Store) ListModels(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("list models: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var out []string
 	for rows.Next() {
@@ -194,7 +194,7 @@ func (s *Store) LoadSettings(ctx context.Context) (map[string]json.RawMessage, e
 	if err != nil {
 		return nil, fmt.Errorf("query settings: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	out := make(map[string]json.RawMessage)
 	for rows.Next() {
