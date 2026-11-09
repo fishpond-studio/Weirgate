@@ -536,3 +536,30 @@ func TestPassthroughWritesResolvedOutputBudget(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, gjson.GetBytes(out, "max_tokens").Exists())
 }
+
+// [Round 4 #3/#4] Passthrough budget injection must respect max_completion_tokens
+// and treat a null max_tokens as "not specified".
+func TestRound4_PassthroughOutputBudgetPrecedence(t *testing.T) {
+	t.Parallel()
+
+	// An explicit max_completion_tokens is the effective budget: no max_tokens is
+	// added, because o-series models reject it.
+	raw := []byte(`{"model":"o3","max_completion_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)
+	out, err := RewriteOpenAIPassthrough(raw, "o3", false, 128)
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(out, "max_tokens").Exists(),
+		"max_tokens must not be injected when max_completion_tokens is already set")
+	assert.Equal(t, int64(64), gjson.GetBytes(out, "max_completion_tokens").Int())
+
+	// A null max_tokens means "not specified": the budget is filled in.
+	rawNull := []byte(`{"model":"gpt-4o","max_tokens":null,"messages":[{"role":"user","content":"hi"}]}`)
+	out, err = RewriteOpenAIPassthrough(rawNull, "gpt-4o", false, 64)
+	require.NoError(t, err)
+	assert.Equal(t, int64(64), gjson.GetBytes(out, "max_tokens").Int())
+
+	// A real max_tokens still wins.
+	rawReal := []byte(`{"model":"gpt-4o","max_tokens":7,"messages":[{"role":"user","content":"hi"}]}`)
+	out, err = RewriteOpenAIPassthrough(rawReal, "gpt-4o", false, 64)
+	require.NoError(t, err)
+	assert.Equal(t, int64(7), gjson.GetBytes(out, "max_tokens").Int())
+}

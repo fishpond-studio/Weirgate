@@ -465,8 +465,11 @@ func TestRound3_MultipleContextRulesUseFinalBudget(t *testing.T) {
 	assert.True(t, d.HardReject)
 }
 
-// [P2 #5] A rejected acquisition must not extend the lifetime of a leaked
-// Redis member that already fills the limit.
+// [P2 #5, superseded by Round 4 #5] An acquisition must never revive a member
+// whose own lease has expired.
+//
+// The score now holds the member's expiry time, so a stale member is pruned on
+// the next acquisition instead of blocking the channel until the key TTL.
 func TestRound3_RejectedAcquireDoesNotRefreshLeakedMember(t *testing.T) {
 	rdb := getTestRedis(t)
 	defer func() { _ = rdb.Close() }()
@@ -477,18 +480,143 @@ func TestRound3_RejectedAcquireDoesNotRefreshLeakedMember(t *testing.T) {
 	rdb.Del(ctx, key)
 	defer rdb.Del(ctx, key)
 
-	// A member left behind by a crashed process fills the only slot.
+	// A member left behind by a crashed process, already past its expiry.
 	require.NoError(t, rdb.ZAdd(ctx, key, redis.Z{Score: float64(time.Now().Add(-time.Hour).UnixNano()), Member: "999"}).Err())
 	require.NoError(t, rdb.Expire(ctx, key, time.Second).Err())
 
 	limiter := NewConcurrencyLimiter(rdb, nil, nil)
 	ok, lease, err := limiter.Acquire(ctx, chID, []byte(`{"limit": 1, "action": "reject"}`))
 	require.NoError(t, err)
-	assert.False(t, ok)
+	assert.True(t, ok, "an expired member must not keep occupying the slot")
 	if ok {
 		lease.Release()
 	}
 
 	ttl := rdb.TTL(ctx, key).Val()
 	assert.Less(t, ttl, 5*time.Second, "a rejected acquisition must not refresh the leaked member's key")
+}
+
+// ---------------------------------------------------------------------------
+// Round 4 (PR #6): findings from the fourth review pass.
+// ---------------------------------------------------------------------------
+
+// [P2 #1] Merging cooldown rules field-by-field is not equivalent to "any rule
+// trips". Each rule must be evaluated with its own window and thresholds.
+func TestRound4_CooldownRulesEvaluatedIndependently(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	now := base
+	engine := NewEngine(Config{Now: func() time.Time { return now }})
+
+	// A: rate 0.1 but needs 100 samples. B: rate 0.9 but needs 2 samples.
+	// One success and one failure trips neither rule, and must not trip the merge.
+	ch := &channel.Channel{
+		ID: 820,
+		Rules: []channel.Rule{
+			{ID: 1, Type: channel.RuleCooldown, Config: []byte(`{"failure_rate": 0.1, "min_requests": 100, "window_seconds": 60, "cooldown_seconds": 60}`), Enabled: true},
+			{ID: 2, Type: channel.RuleCooldown, Config: []byte(`{"failure_rate": 0.9, "min_requests": 2, "window_seconds": 60, "cooldown_seconds": 60}`), Enabled: true},
+		},
+	}
+
+	require.True(t, engine.Check(context.Background(), ch, RequestMeta{}).Allowed)
+	engine.Report(ch.ID, Outcome{StatusCode: 200, EndReason: "done"})
+	engine.Report(ch.ID, Outcome{StatusCode: 500, EndReason: "error"})
+
+	assert.True(t, engine.Check(context.Background(), ch, RequestMeta{}).Allowed,
+		"neither rule trips on 1/2, so the merged result must not trip either")
+}
+
+func TestRound4_CooldownShortWindowStillTrips(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	now := base
+	engine := NewEngine(Config{Now: func() time.Time { return now }})
+
+	// A: 10s window. B: 60s window. Ten successes then two failures within 50s:
+	// A sees 2/2 = 100% and trips; the merged 60s window would dilute it to 2/12.
+	ch := &channel.Channel{
+		ID: 821,
+		Rules: []channel.Rule{
+			{ID: 1, Type: channel.RuleCooldown, Config: []byte(`{"failure_rate": 0.5, "min_requests": 2, "window_seconds": 10, "cooldown_seconds": 60}`), Enabled: true},
+			{ID: 2, Type: channel.RuleCooldown, Config: []byte(`{"failure_rate": 0.9, "min_requests": 2, "window_seconds": 60, "cooldown_seconds": 60}`), Enabled: true},
+		},
+	}
+
+	require.True(t, engine.Check(context.Background(), ch, RequestMeta{}).Allowed)
+	for i := 0; i < 10; i++ {
+		engine.Report(ch.ID, Outcome{StatusCode: 200, EndReason: "done"})
+	}
+	now = base.Add(50 * time.Second)
+	engine.Report(ch.ID, Outcome{StatusCode: 500, EndReason: "error"})
+	engine.Report(ch.ID, Outcome{StatusCode: 500, EndReason: "error"})
+
+	assert.False(t, engine.Check(context.Background(), ch, RequestMeta{}).Allowed,
+		"the 10s rule sees 2/2 failures and must trip even though the 60s rule does not")
+}
+
+// [P2 #2] After the probe is canceled the half-open slot is idle; an older
+// request's outcome must not close or reopen the circuit.
+func TestRound4_IdleHalfOpenIgnoresOldOutcomes(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	cm := NewCooldownManager(nil, nil, nil)
+	cfg := []byte(`{"consecutive_failures": 1, "cooldown_seconds": 60}`)
+
+	require.NoError(t, cm.ReportOutcomeForProbe(822, cfg, Outcome{StatusCode: 500, EndReason: "error"}, base, 1))
+
+	// C is admitted as the probe, then canceled: the slot is idle again.
+	probeAt := base.Add(61 * time.Second)
+	st, err := cm.EvaluateCooldown(822, []cooldownRuleConfig{{raw: cfg}}, 100, probeAt)
+	require.NoError(t, err)
+	require.True(t, st.IsProbe)
+	require.NoError(t, cm.ReportOutcomeForProbe(822, cfg, Outcome{EndReason: "client_gone"}, probeAt, 100))
+
+	// An older request B succeeds. It must not close the circuit.
+	require.NoError(t, cm.ReportOutcomeForProbe(822, cfg, Outcome{StatusCode: 200, EndReason: "done"}, probeAt, 99))
+	idle, err := cm.EvaluateCooldown(822, []cooldownRuleConfig{{raw: cfg}}, 101, probeAt)
+	require.NoError(t, err)
+	assert.True(t, idle.IsProbe, "the idle slot must admit a fresh probe rather than be closed by an old success")
+
+	// Reset: cancel this probe too, then an old failure must not reopen it.
+	require.NoError(t, cm.ReportOutcomeForProbe(822, cfg, Outcome{EndReason: "client_gone"}, probeAt, 101))
+	require.NoError(t, cm.ReportOutcomeForProbe(822, cfg, Outcome{StatusCode: 500, EndReason: "error"}, probeAt, 98))
+	again, err := cm.EvaluateCooldown(822, []cooldownRuleConfig{{raw: cfg}}, 102, probeAt)
+	require.NoError(t, err)
+	assert.True(t, again.IsProbe, "an old failure must not reopen the circuit while the slot is idle")
+}
+
+// [P2 #5] A successful acquisition must not keep a leaked member alive forever.
+func TestRound4_SuccessDoesNotRefreshLeakedMember(t *testing.T) {
+	rdb := getTestRedis(t)
+	defer func() { _ = rdb.Close() }()
+	ctx := context.Background()
+
+	chID := int64(99905)
+	key := fmt.Sprintf("rule:conc:%d", chID)
+	rdb.Del(ctx, key)
+	defer rdb.Del(ctx, key)
+
+	// One leaked member, limit 2: normal traffic can still use the other slot.
+	require.NoError(t, rdb.ZAdd(ctx, key, redis.Z{Score: float64(time.Now().Add(-time.Hour).UnixNano()), Member: "999"}).Err())
+	require.NoError(t, rdb.Expire(ctx, key, 150*time.Millisecond).Err())
+
+	limiter := NewConcurrencyLimiter(rdb, nil, nil)
+	cfg := []byte(`{"limit": 2, "action": "reject"}`)
+
+	for i := 0; i < 3; i++ {
+		ok, lease, err := limiter.Acquire(ctx, chID, cfg)
+		require.NoError(t, err)
+		require.True(t, ok)
+		lease.Release()
+		time.Sleep(80 * time.Millisecond)
+	}
+
+	// The leaked member must have expired with the key instead of being renewed.
+	assert.Eventually(t, func() bool {
+		n, err := rdb.ZCard(ctx, key).Result()
+		return err == nil && n == 0
+	}, 2*time.Second, 50*time.Millisecond, "a leaked member must not be kept alive by healthy traffic")
 }

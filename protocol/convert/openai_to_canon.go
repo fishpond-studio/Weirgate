@@ -572,15 +572,17 @@ func OpenAIEmbeddingResponseToCanon(resp *dto.EmbeddingResponse) (*canon.Embeddi
 // RewriteOpenAIPassthrough performs minimal in-place JSON rewrites for the
 // OpenAI->OpenAI passthrough fast path while preserving unknown vendor fields.
 //
-// When outputBudget is positive it is written as max_tokens so the upstream
-// cannot generate more than admission reserved.
+// When outputBudget is positive and the client did not already request an
+// effective completion budget, it is written as max_tokens. An explicit
+// max_completion_tokens is left untouched: o-series models reject max_tokens,
+// and a null value means "not specified" rather than a real budget.
 func RewriteOpenAIPassthrough(raw []byte, upstreamModel string, isStream bool, outputBudget int) ([]byte, error) {
 	out, err := sjson.SetBytes(raw, "model", upstreamModel)
 	if err != nil {
 		return nil, err
 	}
 
-	if outputBudget > 0 && !gjson.GetBytes(out, "max_tokens").Exists() {
+	if outputBudget > 0 && !hasOpenAIOutputBudget(out) {
 		out, err = sjson.SetBytes(out, "max_tokens", outputBudget)
 		if err != nil {
 			return nil, err
@@ -613,6 +615,21 @@ func RewriteOpenAIPassthrough(raw []byte, upstreamModel string, isStream bool, o
 		}
 	}
 	return out, nil
+}
+
+// hasOpenAIOutputBudget reports whether the request already carries an effective
+// completion budget.
+//
+// Both max_tokens and max_completion_tokens count, and a JSON null is treated as
+// absent because it means the client did not specify a value.
+func hasOpenAIOutputBudget(raw []byte) bool {
+	for _, field := range []string{"max_tokens", "max_completion_tokens"} {
+		res := gjson.GetBytes(raw, field)
+		if res.Exists() && res.Type == gjson.Number && res.Int() > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // OpenAIStreamState converts incremental OpenAI SSE chunks into a bracketed

@@ -21,6 +21,27 @@ type cooldownConfig struct {
 	MaxCooldownSeconds  int     `json:"max_cooldown_seconds"`
 }
 
+func (c cooldownConfig) window() time.Duration {
+	if c.WindowSeconds <= 0 {
+		return 60 * time.Second
+	}
+	return time.Duration(c.WindowSeconds) * time.Second
+}
+
+func (c cooldownConfig) baseCooldown() time.Duration {
+	if c.CooldownSeconds <= 0 {
+		return 300 * time.Second
+	}
+	return time.Duration(c.CooldownSeconds) * time.Second
+}
+
+func (c cooldownConfig) maxCooldown() time.Duration {
+	if c.MaxCooldownSeconds <= 0 {
+		return 600 * time.Second
+	}
+	return time.Duration(c.MaxCooldownSeconds) * time.Second
+}
+
 type circuitState int
 
 const (
@@ -34,17 +55,31 @@ type sample struct {
 	failed bool
 }
 
+// channelCooldownState is the per-channel circuit state.
+//
+// A channel may carry several cooldown rules. Each rule keeps its own
+// consecutive-failure counter and sample window, because merging them
+// field-by-field is not equivalent to "any rule trips": a rule with a low rate
+// but a high sample floor and a rule with a high rate but a low floor would
+// otherwise fire when neither would on its own.
 type channelCooldownState struct {
-	mu                  sync.Mutex
-	state               circuitState
-	consecutiveFailures int
-	cooldownUntil       time.Time
-	currentDuration     time.Duration
+	mu sync.Mutex
+	// rules tracks the per-rule evidence, keyed by the rule's raw config so two
+	// rules with different thresholds never share counters.
+	rules map[string]*ruleEvidence
+
+	state           circuitState
+	cooldownUntil   time.Time
+	currentDuration time.Duration
 	// probeID identifies the request currently admitted as the half-open probe.
 	// Zero means no probe is in flight. Binding to a request identity keeps an
 	// unrelated cancellation from releasing someone else's probe.
 	probeID uint64
-	samples []sample
+}
+
+type ruleEvidence struct {
+	consecutiveFailures int
+	samples             []sample
 }
 
 // CooldownManager manages circuit-breaker cooldown state across channels.
@@ -54,7 +89,7 @@ type CooldownManager struct {
 	logger      *slog.Logger
 	mu          sync.RWMutex
 	states      map[int64]*channelCooldownState
-	configs     map[int64][][]byte
+	configs     map[int64][]cooldownConfig
 	openCount   atomic.Int64
 	nextProbeID atomic.Uint64
 }
@@ -69,7 +104,7 @@ func NewCooldownManager(rdb *redis.Client, m Metrics, logger *slog.Logger) *Cool
 		metrics: m,
 		logger:  logger,
 		states:  make(map[int64]*channelCooldownState),
-		configs: make(map[int64][][]byte),
+		configs: make(map[int64][]cooldownConfig),
 	}
 }
 
@@ -86,7 +121,7 @@ func (cm *CooldownManager) getChannelState(channelID int64) *channelCooldownStat
 	if st, ok := cm.states[channelID]; ok {
 		return st
 	}
-	st = &channelCooldownState{}
+	st = &channelCooldownState{rules: make(map[string]*ruleEvidence)}
 	cm.states[channelID] = st
 	return st
 }
@@ -125,17 +160,16 @@ func (cm *CooldownManager) EvaluateCooldown(channelID int64, rules []cooldownRul
 	if len(rules) == 0 {
 		return ProbeState{}, nil
 	}
+	parsed := make([]cooldownConfig, 0, len(rules))
 	for _, r := range rules {
-		if _, err := r.parse(); err != nil {
+		cfg, err := r.parse()
+		if err != nil {
 			return ProbeState{}, err
 		}
+		parsed = append(parsed, cfg)
 	}
 	cm.mu.Lock()
-	rawCopy := make([][]byte, 0, len(rules))
-	for _, r := range rules {
-		rawCopy = append(rawCopy, append([]byte(nil), r.raw...))
-	}
-	cm.configs[channelID] = rawCopy
+	cm.configs[channelID] = parsed
 	cm.mu.Unlock()
 
 	st := cm.getChannelState(channelID)
@@ -188,6 +222,159 @@ func (cm *CooldownManager) IsCoolingDown(channelID int64, raw []byte, now time.T
 	return state.CoolingDown, state.IsProbe, nil
 }
 
+// ReportOutcome updates circuit state based on the result of an upstream attempt.
+func (cm *CooldownManager) ReportOutcome(channelID int64, raw []byte, outcome Outcome, now time.Time) error {
+	return cm.ReportOutcomeForProbe(channelID, raw, outcome, now, 0)
+}
+
+// ReportOutcomeForProbe reports an outcome attributed to probeID. Only the
+// request that owns the half-open probe may change the circuit state.
+func (cm *CooldownManager) ReportOutcomeForProbe(channelID int64, raw []byte, outcome Outcome, now time.Time, probeID uint64) error {
+	st := cm.getChannelState(channelID)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	// Client cancellation is neither a success nor a failure, but it still ends
+	// the attempt: a half-open probe that was canceled must free the probe slot
+	// so the channel is not blocked forever. Only the owning request may do so.
+	if outcome.EndReason == "client_gone" {
+		if st.state == stateHalfOpen && st.probeID != 0 && st.probeID == probeID {
+			st.probeID = 0
+		}
+		return nil
+	}
+
+	// In the half-open state only the request that owns the probe may close or
+	// reopen the circuit. This holds whether or not a probe is currently in
+	// flight: after a probe is canceled the slot is idle and must wait for the
+	// next probe, not be decided by an older request that happens to finish.
+	if st.state == stateHalfOpen && st.probeID != probeID {
+		return nil
+	}
+
+	configs, err := cm.reportConfigs(channelID, raw)
+	if err != nil {
+		return err
+	}
+	if len(configs) == 0 {
+		return nil
+	}
+
+	failed := outcome.EndReason == "error" || outcome.EndReason == "incomplete" || outcome.StatusCode >= 500
+
+	switch st.state {
+	case stateHalfOpen:
+		if !failed {
+			// Half-open probe succeeded: close circuit and reset every rule.
+			st.state = stateClosed
+			st.rules = make(map[string]*ruleEvidence)
+			st.currentDuration = 0
+			st.probeID = 0
+			cm.deleteFromRedis(channelID)
+			cm.logger.Info("channel circuit closed after successful probe", "channel_id", channelID)
+			return nil
+		}
+
+		// Half-open probe failed: reopen with exponential backoff.
+		nextDur := st.currentDuration * 2
+		if nextDur <= 0 {
+			nextDur = configs[0].baseCooldown()
+		}
+		if maxCool := configs[0].maxCooldown(); nextDur > maxCool {
+			nextDur = maxCool
+		}
+		st.state = stateOpen
+		st.currentDuration = nextDur
+		st.cooldownUntil = now.Add(nextDur)
+		st.probeID = 0
+		cm.openCount.Add(1)
+		cm.syncOpenGauge()
+		cm.saveToRedis(channelID, st.cooldownUntil, nextDur)
+		cm.logger.Warn("channel probe failed, reopening circuit with backoff",
+			"channel_id", channelID, "cooldown_seconds", nextDur.Seconds())
+		return nil
+
+	case stateClosed:
+		// Each rule keeps its own counters and window, so a rule trips only when
+		// its own condition is met.
+		var tripped *cooldownConfig
+		for i := range configs {
+			cfg := &configs[i]
+			if cm.recordSample(st, *cfg, failed, now) {
+				tripped = cfg
+				break
+			}
+		}
+		if tripped == nil {
+			return nil
+		}
+
+		dur := tripped.baseCooldown()
+		if maxCool := tripped.maxCooldown(); dur > maxCool {
+			dur = maxCool
+		}
+		st.state = stateOpen
+		st.currentDuration = dur
+		st.cooldownUntil = now.Add(dur)
+		st.probeID = 0
+		cm.openCount.Add(1)
+		cm.syncOpenGauge()
+		cm.saveToRedis(channelID, st.cooldownUntil, dur)
+		cm.logger.Warn("channel circuit opened",
+			"channel_id", channelID,
+			"consecutive_failures", tripped.ConsecutiveFailures,
+			"failure_rate", tripped.FailureRate,
+			"cooldown_seconds", dur.Seconds())
+	}
+
+	return nil
+}
+
+// recordSample records one outcome for a single rule and reports whether that
+// rule's own trigger condition is now met.
+func (cm *CooldownManager) recordSample(st *channelCooldownState, cfg cooldownConfig, failed bool, now time.Time) bool {
+	key := fmt.Sprintf("%d|%v|%d|%d", cfg.ConsecutiveFailures, cfg.FailureRate, cfg.MinRequests, cfg.WindowSeconds)
+	ev, ok := st.rules[key]
+	if !ok {
+		ev = &ruleEvidence{}
+		st.rules[key] = ev
+	}
+
+	window := cfg.window()
+	ev.samples = append(ev.samples, sample{at: now, failed: failed})
+
+	// Prune samples outside this rule's own window.
+	cutoff := now.Add(-window)
+	pruned := ev.samples[:0]
+	failCount := 0
+	for _, s := range ev.samples {
+		if s.at.After(cutoff) {
+			pruned = append(pruned, s)
+			if s.failed {
+				failCount++
+			}
+		}
+	}
+	ev.samples = pruned
+
+	if !failed {
+		ev.consecutiveFailures = 0
+		return false
+	}
+	ev.consecutiveFailures++
+
+	if cfg.ConsecutiveFailures > 0 && ev.consecutiveFailures >= cfg.ConsecutiveFailures {
+		return true
+	}
+	if cfg.FailureRate > 0 && len(ev.samples) >= cfg.MinRequests {
+		rate := float64(failCount) / float64(len(ev.samples))
+		if rate >= cfg.FailureRate {
+			return true
+		}
+	}
+	return false
+}
+
 // reportConfigs resolves the cooldown configs an outcome must be judged against.
 //
 // It prefers every enabled rule recorded at admission; an explicit raw config
@@ -208,19 +395,8 @@ func (cm *CooldownManager) reportConfigs(channelID int64, raw []byte) ([]cooldow
 	cm.mu.RUnlock()
 
 	if len(cached) > 0 {
-		out := make([]cooldownConfig, 0, len(cached))
-		for _, r := range cached {
-			var cfg cooldownConfig
-			if len(r) > 0 {
-				if err := json.Unmarshal(r, &cfg); err != nil {
-					return nil, fmt.Errorf("decode cooldown config: %w", err)
-				}
-			}
-			out = append(out, cfg)
-		}
-		return out, nil
+		return append([]cooldownConfig(nil), cached...), nil
 	}
-
 	if !hasRaw {
 		return nil, nil
 	}
@@ -229,188 +405,6 @@ func (cm *CooldownManager) reportConfigs(channelID int64, raw []byte) ([]cooldow
 		return nil, fmt.Errorf("decode cooldown config: %w", err)
 	}
 	return []cooldownConfig{cfg}, nil
-}
-
-// strictestCooldown merges several cooldown configs into the one that trips
-// first: the lowest failure thresholds and the longest cooldown window win.
-func strictestCooldown(configs []cooldownConfig) cooldownConfig {
-	if len(configs) == 0 {
-		return cooldownConfig{}
-	}
-	merged := configs[0]
-	for _, cfg := range configs[1:] {
-		if cfg.ConsecutiveFailures > 0 && (merged.ConsecutiveFailures == 0 || cfg.ConsecutiveFailures < merged.ConsecutiveFailures) {
-			merged.ConsecutiveFailures = cfg.ConsecutiveFailures
-		}
-		if cfg.FailureRate > 0 && (merged.FailureRate == 0 || cfg.FailureRate < merged.FailureRate) {
-			merged.FailureRate = cfg.FailureRate
-		}
-		if cfg.MinRequests > 0 && (merged.MinRequests == 0 || cfg.MinRequests < merged.MinRequests) {
-			merged.MinRequests = cfg.MinRequests
-		}
-		if cfg.WindowSeconds > 0 && (merged.WindowSeconds == 0 || cfg.WindowSeconds > merged.WindowSeconds) {
-			merged.WindowSeconds = cfg.WindowSeconds
-		}
-		if cfg.CooldownSeconds > 0 && (merged.CooldownSeconds == 0 || cfg.CooldownSeconds > merged.CooldownSeconds) {
-			merged.CooldownSeconds = cfg.CooldownSeconds
-		}
-		if cfg.MaxCooldownSeconds > 0 && (merged.MaxCooldownSeconds == 0 || cfg.MaxCooldownSeconds > merged.MaxCooldownSeconds) {
-			merged.MaxCooldownSeconds = cfg.MaxCooldownSeconds
-		}
-	}
-	return merged
-}
-
-// ReportOutcome updates circuit state based on the result of an upstream attempt.
-func (cm *CooldownManager) ReportOutcome(channelID int64, raw []byte, outcome Outcome, now time.Time) error {
-	return cm.ReportOutcomeForProbe(channelID, raw, outcome, now, 0)
-}
-
-// ReportOutcomeForProbe reports an outcome attributed to probeID. Only the
-// request that owns the half-open probe may release it.
-func (cm *CooldownManager) ReportOutcomeForProbe(channelID int64, raw []byte, outcome Outcome, now time.Time, probeID uint64) error {
-	// Client cancellation is neither a success nor a failure, but it still ends
-	// the attempt: a half-open probe that was canceled must free the probe slot
-	// so the channel is not blocked forever. Only the owning request may do so.
-	if outcome.EndReason == "client_gone" {
-		st := cm.getChannelState(channelID)
-		st.mu.Lock()
-		defer st.mu.Unlock()
-		if st.state == stateHalfOpen && st.probeID != 0 && st.probeID == probeID {
-			st.probeID = 0
-		}
-		return nil
-	}
-
-	if len(raw) == 0 || string(raw) == "{}" {
-		cm.mu.RLock()
-		cached := cm.configs[channelID]
-		cm.mu.RUnlock()
-		if len(cached) > 0 {
-			raw = cached[0]
-		}
-	}
-
-	// Every enabled cooldown rule on the channel contributes trigger conditions.
-	// Using only one of them would silently ignore the others.
-	configs, err := cm.reportConfigs(channelID, raw)
-	if err != nil {
-		return err
-	}
-	cfg := strictestCooldown(configs)
-
-	failed := outcome.EndReason == "error" || outcome.EndReason == "incomplete" || outcome.StatusCode >= 500
-
-	st := cm.getChannelState(channelID)
-	st.mu.Lock()
-	defer st.mu.Unlock()
-
-	// A half-open probe is owned by the request that was admitted as the probe.
-	// Any other request's outcome must not close or reopen the circuit.
-	if st.state == stateHalfOpen && st.probeID != 0 && st.probeID != probeID {
-		return nil
-	}
-
-	switch st.state {
-	case stateHalfOpen:
-		if !failed {
-			// Half-open probe succeeded: close circuit and reset
-			st.state = stateClosed
-			st.consecutiveFailures = 0
-			st.currentDuration = 0
-			st.probeID = 0
-			st.samples = nil
-			cm.deleteFromRedis(channelID)
-			cm.logger.Info("channel circuit closed after successful probe", "channel_id", channelID)
-		} else {
-			// Half-open probe failed: reopen with exponential backoff
-			maxCool := time.Duration(cfg.MaxCooldownSeconds) * time.Second
-			if maxCool <= 0 {
-				maxCool = 600 * time.Second
-			}
-
-			nextDur := st.currentDuration * 2
-			if nextDur <= 0 {
-				nextDur = time.Duration(cfg.CooldownSeconds) * time.Second
-			}
-			if nextDur > maxCool {
-				nextDur = maxCool
-			}
-
-			st.state = stateOpen
-			st.currentDuration = nextDur
-			st.cooldownUntil = now.Add(nextDur)
-			st.probeID = 0
-			cm.openCount.Add(1)
-			cm.syncOpenGauge()
-			cm.saveToRedis(channelID, st.cooldownUntil, nextDur)
-			cm.logger.Warn("channel probe failed, reopening circuit with backoff",
-				"channel_id", channelID, "cooldown_seconds", nextDur.Seconds())
-		}
-
-	case stateClosed:
-		windowSec := cfg.WindowSeconds
-		if windowSec <= 0 {
-			windowSec = 60
-		}
-		window := time.Duration(windowSec) * time.Second
-
-		// Record sample in sliding window
-		st.samples = append(st.samples, sample{at: now, failed: failed})
-		// Prune old samples
-		cutoff := now.Add(-window)
-		pruned := st.samples[:0]
-		failCount := 0
-		for _, s := range st.samples {
-			if s.at.After(cutoff) {
-				pruned = append(pruned, s)
-				if s.failed {
-					failCount++
-				}
-			}
-		}
-		st.samples = pruned
-
-		if !failed {
-			st.consecutiveFailures = 0
-			return nil
-		}
-		st.consecutiveFailures++
-
-		// Check trigger conditions
-		triggered := false
-		if cfg.ConsecutiveFailures > 0 && st.consecutiveFailures >= cfg.ConsecutiveFailures {
-			triggered = true
-		}
-		if !triggered && cfg.FailureRate > 0 && len(st.samples) >= cfg.MinRequests {
-			rate := float64(failCount) / float64(len(st.samples))
-			if rate >= cfg.FailureRate {
-				triggered = true
-			}
-		}
-
-		if triggered {
-			coolSec := cfg.CooldownSeconds
-			if coolSec <= 0 {
-				coolSec = 300
-			}
-			dur := time.Duration(coolSec) * time.Second
-
-			st.state = stateOpen
-			st.currentDuration = dur
-			st.cooldownUntil = now.Add(dur)
-			st.probeID = 0
-			cm.openCount.Add(1)
-			cm.syncOpenGauge()
-			cm.saveToRedis(channelID, st.cooldownUntil, dur)
-			cm.logger.Warn("channel circuit opened",
-				"channel_id", channelID,
-				"consecutive_failures", st.consecutiveFailures,
-				"cooldown_seconds", dur.Seconds())
-		}
-	}
-
-	return nil
 }
 
 type redisCooldownData struct {

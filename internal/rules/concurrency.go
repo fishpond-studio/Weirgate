@@ -20,11 +20,13 @@ type concurrencyConfig struct {
 }
 
 const (
-	// concurrencyKeyTTL bounds how long a Redis counter may outlive a crashed
-	// process. It is NOT used to decide admission correctness: leases are
-	// removed individually by member ID, so an expired key never lets a stale
-	// lease decrement a newer generation.
+	// concurrencyKeyTTL bounds how long the whole key may live once no lease
+	// refreshes it. It is a coarse backstop; per-member expiry is what actually
+	// reclaims abandoned leases.
 	concurrencyKeyTTL = 10 * time.Minute
+	// concurrencyLeaseTTL is how long a single member survives without a
+	// heartbeat. A live lease refreshes its own member every TTL/3.
+	concurrencyLeaseTTL = 30 * time.Second
 )
 
 // ConcurrencyLimiter tracks in-flight requests per channel.
@@ -139,11 +141,22 @@ func (cl *ConcurrencyLimiter) tryAcquire(ctx context.Context, channelID int64, l
 		return false, nil, nil
 	}
 
+	// Keep this lease's own member alive while the request runs, so a long
+	// stream is never pruned while abandoned members still expire normally.
+	var stopHeartbeat chan struct{}
+	if redisErr == nil {
+		stopHeartbeat = make(chan struct{})
+		go cl.heartbeat(channelID, leaseID, stopHeartbeat)
+	}
+
 	if cl.metrics != nil {
 		cl.metrics.IncrConcurrencyInflight(chIDStr)
 	}
 
 	lease := &concurrencyLease{release: func() {
+		if stopHeartbeat != nil {
+			close(stopHeartbeat)
+		}
 		cl.removeLocal(channelID, leaseID)
 		if redisErr == nil {
 			cl.removeRedis(channelID, leaseID)
@@ -189,13 +202,12 @@ func (cl *ConcurrencyLimiter) removeLocal(channelID int64, leaseID uint64) {
 
 // addRedis records the lease as a sorted-set member and returns the live count.
 //
-// Members carry the lease ID, so a lease that outlives the key TTL can only
-// ever remove itself, never a newer generation's counter. Live members are never
-// evicted by age: the score is informational only.
+// The score is the member's own expiry time, and expired members are pruned on
+// every acquisition. A member left behind by a crashed process therefore expires
+// on its own schedule: healthy traffic refreshing the key cannot extend it.
 //
-// The key TTL is refreshed only when the acquisition succeeds. A rejected
-// request must not extend the lifetime of members left behind by a crashed
-// process, otherwise sustained traffic would keep them alive indefinitely.
+// A live lease is kept alive by refreshing only its own member (see heartbeat),
+// so a long-running stream is never pruned while it is still running.
 func (cl *ConcurrencyLimiter) addRedis(ctx context.Context, channelID int64, leaseID uint64, limit int, now time.Time) (int64, error) {
 	if cl.rdb == nil {
 		return 0, nil
@@ -204,17 +216,39 @@ func (cl *ConcurrencyLimiter) addRedis(ctx context.Context, channelID int64, lea
 	key := fmt.Sprintf("rule:conc:%d", channelID)
 	member := strconv.FormatUint(leaseID, 10)
 
-	if err := cl.rdb.ZAdd(ctx, key, redis.Z{Score: float64(now.UnixNano()), Member: member}).Err(); err != nil {
+	// Drop members whose own lease expiry has passed.
+	if err := cl.rdb.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(now.UnixNano(), 10)).Err(); err != nil {
 		return 0, err
 	}
-	count, err := cl.rdb.ZCard(ctx, key).Result()
-	if err != nil {
+	expiry := now.Add(concurrencyLeaseTTL)
+	if err := cl.rdb.ZAdd(ctx, key, redis.Z{Score: float64(expiry.UnixNano()), Member: member}).Err(); err != nil {
 		return 0, err
 	}
-	if count <= int64(limit) {
-		_ = cl.rdb.Expire(ctx, key, concurrencyKeyTTL).Err()
+	_ = cl.rdb.Expire(ctx, key, concurrencyKeyTTL).Err()
+	return cl.rdb.ZCard(ctx, key).Result()
+}
+
+// heartbeat refreshes this lease's own member until stop is closed.
+//
+// Only the owning lease is touched, so an abandoned member still expires on its
+// original schedule.
+func (cl *ConcurrencyLimiter) heartbeat(channelID int64, leaseID uint64, stop <-chan struct{}) {
+	key := fmt.Sprintf("rule:conc:%d", channelID)
+	member := strconv.FormatUint(leaseID, 10)
+
+	ticker := time.NewTicker(concurrencyLeaseTTL / 3)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			expiry := time.Now().Add(concurrencyLeaseTTL)
+			_ = cl.rdb.ZAdd(context.Background(), key,
+				redis.Z{Score: float64(expiry.UnixNano()), Member: member}).Err()
+		}
 	}
-	return count, nil
 }
 
 func (cl *ConcurrencyLimiter) removeRedis(channelID int64, leaseID uint64) {
