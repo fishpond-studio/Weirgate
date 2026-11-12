@@ -574,18 +574,188 @@ func TestRound4_IdleHalfOpenIgnoresOldOutcomes(t *testing.T) {
 	require.True(t, st.IsProbe)
 	require.NoError(t, cm.ReportOutcomeForProbe(822, cfg, Outcome{EndReason: "client_gone"}, probeAt, 100))
 
-	// An older request B succeeds. It must not close the circuit.
-	require.NoError(t, cm.ReportOutcomeForProbe(822, cfg, Outcome{StatusCode: 200, EndReason: "done"}, probeAt, 99))
+	// An older ordinary request B (probeID 0, the production path through
+	// engine.Report) succeeds. It must not close the circuit.
+	require.NoError(t, cm.ReportOutcomeForProbe(822, cfg, Outcome{StatusCode: 200, EndReason: "done"}, probeAt, 0))
 	idle, err := cm.EvaluateCooldown(822, []cooldownRuleConfig{{raw: cfg}}, 101, probeAt)
 	require.NoError(t, err)
 	assert.True(t, idle.IsProbe, "the idle slot must admit a fresh probe rather than be closed by an old success")
 
 	// Reset: cancel this probe too, then an old failure must not reopen it.
 	require.NoError(t, cm.ReportOutcomeForProbe(822, cfg, Outcome{EndReason: "client_gone"}, probeAt, 101))
-	require.NoError(t, cm.ReportOutcomeForProbe(822, cfg, Outcome{StatusCode: 500, EndReason: "error"}, probeAt, 98))
+	require.NoError(t, cm.ReportOutcomeForProbe(822, cfg, Outcome{StatusCode: 500, EndReason: "error"}, probeAt, 0))
 	again, err := cm.EvaluateCooldown(822, []cooldownRuleConfig{{raw: cfg}}, 102, probeAt)
 	require.NoError(t, err)
 	assert.True(t, again.IsProbe, "an old failure must not reopen the circuit while the slot is idle")
+}
+
+// [Round 5] Ordinary in-flight requests report with probeID 0. While a probe
+// owns the half-open slot they must not decide the circuit, and after the probe
+// is canceled they must still not decide the idle circuit; only a real probe
+// may close or reopen it.
+func TestRound5_OrdinaryOutcomesCannotDecideHalfOpenCircuit(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 11, 12, 9, 0, 0, 0, time.UTC)
+	cm := NewCooldownManager(nil, nil, nil)
+	cfg := []byte(`{"consecutive_failures": 1, "cooldown_seconds": 60}`)
+	rules := []cooldownRuleConfig{{raw: cfg}}
+
+	require.NoError(t, cm.ReportOutcomeForProbe(823, cfg, Outcome{StatusCode: 500, EndReason: "error"}, base, 1))
+
+	// While the probe owns the slot, an ordinary outcome must be ignored.
+	probeAt := base.Add(61 * time.Second)
+	st, err := cm.EvaluateCooldown(823, rules, 7, probeAt)
+	require.NoError(t, err)
+	require.True(t, st.IsProbe)
+	require.NoError(t, cm.ReportOutcomeForProbe(823, cfg, Outcome{StatusCode: 200, EndReason: "done"}, probeAt, 0))
+	open, err := cm.EvaluateCooldown(823, rules, 8, probeAt)
+	require.NoError(t, err)
+	assert.True(t, open.CoolingDown, "an ordinary success must not close the circuit while a probe owns the slot")
+
+	// A canceled probe frees the slot; an ordinary failure arriving afterwards
+	// must still not decide the idle circuit.
+	require.NoError(t, cm.ReportOutcomeForProbe(823, cfg, Outcome{EndReason: "client_gone"}, probeAt, 7))
+	require.NoError(t, cm.ReportOutcomeForProbe(823, cfg, Outcome{StatusCode: 500, EndReason: "error"}, probeAt, 0))
+	idle, err := cm.EvaluateCooldown(823, rules, 9, probeAt)
+	require.NoError(t, err)
+	assert.True(t, idle.IsProbe, "an ordinary failure must not reopen the circuit while the slot is idle")
+
+	// The real probe still closes the circuit.
+	require.NoError(t, cm.ReportOutcomeForProbe(823, cfg, Outcome{StatusCode: 200, EndReason: "done"}, probeAt, 9))
+	closed, err := cm.EvaluateCooldown(823, rules, 10, probeAt)
+	require.NoError(t, err)
+	assert.False(t, closed.CoolingDown)
+	assert.False(t, closed.IsProbe)
+}
+
+// [Round 5] Without Redis the lease heartbeat must exit immediately instead of
+// ticking into a nil client and panicking the whole process.
+func TestRound5_HeartbeatWithoutRedisDoesNotPanic(t *testing.T) {
+	t.Parallel()
+
+	limiter := NewConcurrencyLimiter(nil, nil, nil)
+	ok, lease, err := limiter.AcquireLimit(context.Background(), 5, 2, "reject", 0)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NotNil(t, lease)
+
+	done := make(chan struct{})
+	go func() {
+		limiter.heartbeat(5, 1, make(chan struct{}))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("heartbeat must return immediately when Redis is not configured")
+	}
+
+	lease.Release()
+}
+
+// [Round 5] Evidence for rules that are no longer configured must be pruned
+// when the config change is observed, not kept until the next circuit close.
+func TestRound5_CooldownEvidencePrunedOnConfigChange(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 11, 12, 10, 0, 0, 0, time.UTC)
+	cm := NewCooldownManager(nil, nil, nil)
+	chID := int64(824)
+
+	ruleA := []cooldownRuleConfig{{raw: []byte(`{"consecutive_failures": 5, "cooldown_seconds": 60}`)}}
+	ruleB := []cooldownRuleConfig{{raw: []byte(`{"consecutive_failures": 3, "cooldown_seconds": 30}`)}}
+
+	// Populate evidence for rule A.
+	_, err := cm.EvaluateCooldown(chID, ruleA, 1, base)
+	require.NoError(t, err)
+	require.NoError(t, cm.ReportOutcomeForProbe(chID, nil, Outcome{StatusCode: 500, EndReason: "error"}, base, 0))
+	st := cm.getChannelState(chID)
+	cfgA, err := ruleA[0].parse()
+	require.NoError(t, err)
+	_, ok := st.rules[cooldownRuleKey(cfgA)]
+	require.True(t, ok)
+
+	// Switching the channel's rules to B must remove A's evidence, and B's
+	// counters must start fresh instead of inheriting stale evidence.
+	_, err = cm.EvaluateCooldown(chID, ruleB, 2, base)
+	require.NoError(t, err)
+	st = cm.getChannelState(chID)
+	cfgB, err := ruleB[0].parse()
+	require.NoError(t, err)
+	_, ok = st.rules[cooldownRuleKey(cfgA)]
+	require.False(t, ok, "stale rule evidence must be pruned when the config changes")
+
+	require.NoError(t, cm.ReportOutcomeForProbe(chID, nil, Outcome{StatusCode: 500, EndReason: "error"}, base, 0))
+	require.NoError(t, cm.ReportOutcomeForProbe(chID, nil, Outcome{StatusCode: 500, EndReason: "error"}, base, 0))
+	st = cm.getChannelState(chID)
+	require.Equal(t, 2, st.rules[cooldownRuleKey(cfgB)].consecutiveFailures)
+	require.Equal(t, stateClosed, st.state, "two failures must not trip a rule that needs three")
+
+	// With both rules live a fresh outcome is judged against both; dropping A
+	// again prunes only A and keeps B's evidence.
+	_, err = cm.EvaluateCooldown(chID, []cooldownRuleConfig{ruleA[0], ruleB[0]}, 3, base)
+	require.NoError(t, err)
+	require.NoError(t, cm.ReportOutcomeForProbe(chID, nil, Outcome{StatusCode: 200, EndReason: "done"}, base, 0))
+	st = cm.getChannelState(chID)
+	require.Len(t, st.rules, 2, "both live rules must be tracked")
+	require.Equal(t, 0, st.rules[cooldownRuleKey(cfgB)].consecutiveFailures,
+		"a success resets the rule's counter but keeps its evidence")
+	_, err = cm.EvaluateCooldown(chID, ruleB, 4, base)
+	require.NoError(t, err)
+	st = cm.getChannelState(chID)
+	require.Len(t, st.rules, 1)
+	_, ok = st.rules[cooldownRuleKey(cfgB)]
+	require.True(t, ok)
+	_, ok = st.rules[cooldownRuleKey(cfgA)]
+	require.False(t, ok, "only the removed rule's evidence must be pruned")
+}
+
+// [Round 5] The half-open failure backoff must follow the rule that tripped the
+// circuit, not the first configured rule, and closing the circuit clears the
+// remembered rule.
+func TestRound5_HalfOpenBackoffUsesTrippedRule(t *testing.T) {
+	t.Parallel()
+
+	base := time.Date(2026, 11, 12, 11, 0, 0, 0, time.UTC)
+	cm := NewCooldownManager(nil, nil, nil)
+	chID := int64(825)
+	rules := []cooldownRuleConfig{
+		{raw: []byte(`{"consecutive_failures": 10, "cooldown_seconds": 5, "max_cooldown_seconds": 8}`)},
+		{raw: []byte(`{"consecutive_failures": 1, "cooldown_seconds": 50, "max_cooldown_seconds": 1000}`)},
+	}
+
+	_, err := cm.EvaluateCooldown(chID, rules, 1, base)
+	require.NoError(t, err)
+
+	// One failure trips the second rule (the first needs 10): the circuit opens
+	// with that rule's 50s cooldown.
+	require.NoError(t, cm.ReportOutcomeForProbe(chID, nil, Outcome{StatusCode: 500, EndReason: "error"}, base, 0))
+	st := cm.getChannelState(chID)
+	require.Equal(t, stateOpen, st.state)
+	require.Equal(t, 50*time.Second, st.currentDuration)
+
+	// After the cooldown expires a probe is admitted and fails: the backoff
+	// doubles the tripped rule's duration (100s), capped by that rule's max.
+	probeAt := base.Add(51 * time.Second)
+	ps, err := cm.EvaluateCooldown(chID, rules, 2, probeAt)
+	require.NoError(t, err)
+	require.True(t, ps.IsProbe)
+	require.NoError(t, cm.ReportOutcomeForProbe(chID, nil, Outcome{StatusCode: 500, EndReason: "error"}, probeAt, 2))
+	st = cm.getChannelState(chID)
+	require.Equal(t, stateOpen, st.state)
+	require.Equal(t, 100*time.Second, st.currentDuration)
+	require.Equal(t, probeAt.Add(100*time.Second), st.cooldownUntil)
+
+	// A successful probe closes the circuit and clears the remembered rule.
+	successAt := probeAt.Add(101 * time.Second)
+	ps, err = cm.EvaluateCooldown(chID, rules, 3, successAt)
+	require.NoError(t, err)
+	require.True(t, ps.IsProbe)
+	require.NoError(t, cm.ReportOutcomeForProbe(chID, nil, Outcome{StatusCode: 200, EndReason: "done"}, successAt, 3))
+	st = cm.getChannelState(chID)
+	require.Equal(t, stateClosed, st.state)
+	require.Nil(t, st.trippedCooldown, "closing the circuit must clear the remembered tripped rule")
 }
 
 // [P2 #5] A successful acquisition must not keep a leaked member alive forever.

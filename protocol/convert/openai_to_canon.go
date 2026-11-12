@@ -573,9 +573,10 @@ func OpenAIEmbeddingResponseToCanon(resp *dto.EmbeddingResponse) (*canon.Embeddi
 // OpenAI->OpenAI passthrough fast path while preserving unknown vendor fields.
 //
 // When outputBudget is positive and the client did not already request an
-// effective completion budget, it is written as max_tokens. An explicit
-// max_completion_tokens is left untouched: o-series models reject max_tokens,
-// and a null value means "not specified" rather than a real budget.
+// effective completion budget, it is written into the request's own budget
+// dialect: max_completion_tokens when the request mentioned that field (even as
+// null, because o-series models reject max_tokens), max_tokens otherwise. An
+// explicit numeric budget is always left untouched.
 func RewriteOpenAIPassthrough(raw []byte, upstreamModel string, isStream bool, outputBudget int) ([]byte, error) {
 	out, err := sjson.SetBytes(raw, "model", upstreamModel)
 	if err != nil {
@@ -583,7 +584,11 @@ func RewriteOpenAIPassthrough(raw []byte, upstreamModel string, isStream bool, o
 	}
 
 	if outputBudget > 0 && !hasOpenAIOutputBudget(out) {
-		out, err = sjson.SetBytes(out, "max_tokens", outputBudget)
+		field := "max_tokens"
+		if gjson.GetBytes(out, "max_completion_tokens").Exists() {
+			field = "max_completion_tokens"
+		}
+		out, err = sjson.SetBytes(out, field, outputBudget)
 		if err != nil {
 			return nil, err
 		}

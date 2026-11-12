@@ -75,6 +75,10 @@ type channelCooldownState struct {
 	// Zero means no probe is in flight. Binding to a request identity keeps an
 	// unrelated cancellation from releasing someone else's probe.
 	probeID uint64
+	// trippedCooldown remembers the rule that opened the circuit so the
+	// half-open failure backoff follows that rule's cooldown settings. It is
+	// cleared when the circuit closes.
+	trippedCooldown *cooldownConfig
 }
 
 type ruleEvidence struct {
@@ -176,6 +180,19 @@ func (cm *CooldownManager) EvaluateCooldown(channelID int64, rules []cooldownRul
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
+	// Evidence for rules that are no longer configured would otherwise linger
+	// until the next circuit close; drop it as soon as the config change is
+	// observed so stale thresholds cannot accumulate.
+	liveKeys := make(map[string]struct{}, len(parsed))
+	for _, cfg := range parsed {
+		liveKeys[cooldownRuleKey(cfg)] = struct{}{}
+	}
+	for key := range st.rules {
+		if _, ok := liveKeys[key]; !ok {
+			delete(st.rules, key)
+		}
+	}
+
 	if st.state == stateClosed && cm.rdb != nil {
 		cm.syncFromRedis(channelID, st, now)
 	}
@@ -245,10 +262,10 @@ func (cm *CooldownManager) ReportOutcomeForProbe(channelID int64, raw []byte, ou
 	}
 
 	// In the half-open state only the request that owns the probe may close or
-	// reopen the circuit. This holds whether or not a probe is currently in
-	// flight: after a probe is canceled the slot is idle and must wait for the
-	// next probe, not be decided by an older request that happens to finish.
-	if st.state == stateHalfOpen && st.probeID != probeID {
+	// reopen the circuit. Reports without a probe identity (probeID 0, e.g. via
+	// ReportOutcome) must stay blocked even when the slot is idle after a
+	// canceled probe: only a real probe may decide the circuit.
+	if st.state == stateHalfOpen && (probeID == 0 || st.probeID != probeID) {
 		return nil
 	}
 
@@ -270,17 +287,23 @@ func (cm *CooldownManager) ReportOutcomeForProbe(channelID int64, raw []byte, ou
 			st.rules = make(map[string]*ruleEvidence)
 			st.currentDuration = 0
 			st.probeID = 0
+			st.trippedCooldown = nil
 			cm.deleteFromRedis(channelID)
 			cm.logger.Info("channel circuit closed after successful probe", "channel_id", channelID)
 			return nil
 		}
 
-		// Half-open probe failed: reopen with exponential backoff.
+		// Half-open probe failed: reopen with exponential backoff following the
+		// rule that opened the circuit, not the first configured rule.
+		backoff := configs[0]
+		if st.trippedCooldown != nil {
+			backoff = *st.trippedCooldown
+		}
 		nextDur := st.currentDuration * 2
 		if nextDur <= 0 {
-			nextDur = configs[0].baseCooldown()
+			nextDur = backoff.baseCooldown()
 		}
-		if maxCool := configs[0].maxCooldown(); nextDur > maxCool {
+		if maxCool := backoff.maxCooldown(); nextDur > maxCool {
 			nextDur = maxCool
 		}
 		st.state = stateOpen
@@ -309,6 +332,7 @@ func (cm *CooldownManager) ReportOutcomeForProbe(channelID int64, raw []byte, ou
 			return nil
 		}
 
+		st.trippedCooldown = tripped
 		dur := tripped.baseCooldown()
 		if maxCool := tripped.maxCooldown(); dur > maxCool {
 			dur = maxCool
@@ -333,7 +357,7 @@ func (cm *CooldownManager) ReportOutcomeForProbe(channelID int64, raw []byte, ou
 // recordSample records one outcome for a single rule and reports whether that
 // rule's own trigger condition is now met.
 func (cm *CooldownManager) recordSample(st *channelCooldownState, cfg cooldownConfig, failed bool, now time.Time) bool {
-	key := fmt.Sprintf("%d|%v|%d|%d", cfg.ConsecutiveFailures, cfg.FailureRate, cfg.MinRequests, cfg.WindowSeconds)
+	key := cooldownRuleKey(cfg)
 	ev, ok := st.rules[key]
 	if !ok {
 		ev = &ruleEvidence{}
@@ -373,6 +397,12 @@ func (cm *CooldownManager) recordSample(st *channelCooldownState, cfg cooldownCo
 		}
 	}
 	return false
+}
+
+// cooldownRuleKey identifies a rule by its trigger thresholds, so two rules
+// with different settings never share evidence.
+func cooldownRuleKey(cfg cooldownConfig) string {
+	return fmt.Sprintf("%d|%v|%d|%d", cfg.ConsecutiveFailures, cfg.FailureRate, cfg.MinRequests, cfg.WindowSeconds)
 }
 
 // reportConfigs resolves the cooldown configs an outcome must be judged against.

@@ -144,7 +144,7 @@ func (cl *ConcurrencyLimiter) tryAcquire(ctx context.Context, channelID int64, l
 	// Keep this lease's own member alive while the request runs, so a long
 	// stream is never pruned while abandoned members still expire normally.
 	var stopHeartbeat chan struct{}
-	if redisErr == nil {
+	if redisErr == nil && cl.rdb != nil {
 		stopHeartbeat = make(chan struct{})
 		go cl.heartbeat(channelID, leaseID, stopHeartbeat)
 	}
@@ -233,6 +233,11 @@ func (cl *ConcurrencyLimiter) addRedis(ctx context.Context, channelID int64, lea
 // Only the owning lease is touched, so an abandoned member still expires on its
 // original schedule.
 func (cl *ConcurrencyLimiter) heartbeat(channelID int64, leaseID uint64, stop <-chan struct{}) {
+	if cl.rdb == nil {
+		// Without Redis there is no lease member to refresh; touching the nil
+		// client would panic the goroutine and take the whole process down.
+		return
+	}
 	key := fmt.Sprintf("rule:conc:%d", channelID)
 	member := strconv.FormatUint(leaseID, 10)
 

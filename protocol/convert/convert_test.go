@@ -563,3 +563,29 @@ func TestRound4_PassthroughOutputBudgetPrecedence(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(7), gjson.GetBytes(out, "max_tokens").Int())
 }
+
+// [Round 5] When the client's request mentioned max_completion_tokens, the
+// resolved budget follows that field even when its value was null: o-series
+// models reject max_tokens. A request without any budget field still gets
+// max_tokens.
+func TestRound5_PassthroughFollowsCompletionTokensDialect(t *testing.T) {
+	t.Parallel()
+
+	rawNull := []byte(`{"model":"o3","max_completion_tokens":null,"messages":[{"role":"user","content":"hi"}]}`)
+	out, err := RewriteOpenAIPassthrough(rawNull, "o3", false, 64)
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(out, "max_tokens").Exists(),
+		"a request that mentioned max_completion_tokens must not receive max_tokens")
+	assert.Equal(t, int64(64), gjson.GetBytes(out, "max_completion_tokens").Int())
+
+	rawZero := []byte(`{"model":"o3","max_completion_tokens":0,"messages":[{"role":"user","content":"hi"}]}`)
+	out, err = RewriteOpenAIPassthrough(rawZero, "o3", false, 64)
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(out, "max_tokens").Exists())
+	assert.Equal(t, int64(64), gjson.GetBytes(out, "max_completion_tokens").Int())
+
+	rawPlain := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+	out, err = RewriteOpenAIPassthrough(rawPlain, "gpt-4o", false, 64)
+	require.NoError(t, err)
+	assert.Equal(t, int64(64), gjson.GetBytes(out, "max_tokens").Int())
+}
