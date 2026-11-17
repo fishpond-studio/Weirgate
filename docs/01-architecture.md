@@ -49,9 +49,13 @@ weirgate/
 │   │   ├── reject.go
 │   │   └── usage_provider.go
 │   ├── usage/                用量统计
-│   │   ├── recorder.go       异步写入
-│   │   ├── query.go          聚合查询
-│   │   └── aggregator.go     每小时预聚合 + usage_percent 统计刷新
+│   │   ├── types.go          Record / 查询 DTO / 存储接口
+│   │   ├── recorder.go       异步批量写入 + 落盘兜底 + 启动恢复
+│   │   ├── relay_recorder.go relay.UsageRecorder 适配
+│   │   ├── aggregate.go      每小时预聚合（两小时回看）
+│   │   ├── provider.go       usage_percent 快照（60s 刷新）
+│   │   ├── health.go         渠道健康快照（成功率 + 冷却状态）
+│   │   └── partition.go      月度分区创建/清理
 │   ├── notify/               通知推送
 │   │   ├── notifier.go
 │   │   ├── dispatcher.go
@@ -59,7 +63,7 @@ weirgate/
 │   │   ├── feishu.go
 │   │   ├── wecom.go
 │   │   └── slack.go
-│   └── store/                数据访问层
+│   └── store/                数据访问层（含用量查询/聚合/分区 SQL 原语）
 │       ├── postgres/
 │       └── redis/
 ├── protocol/                 **独立 Go module**：DTO、canon、协议转换、流事件
@@ -119,10 +123,12 @@ httpapi → config
 **规则**：
 
 - `protocol/` 不 import 主模块任何包
-- `store/` 不 import `relay/`、`channel/`、`rules/`、`usage/`（只提供数据访问原语）
+- `store/` 不 import `relay/`、`channel/`、`rules/`（只提供数据访问原语）；
+  `store/postgres` 的用量查询方法实现 `usage` 包定义的接口，因此允许 import `usage` 的纯 DTO 类型（`usage` 不反向 import `store`，无循环）
 - `channel/` 不 import `relay/`（避免循环）
 - `rules/` 不 import `relay/`；它只接收渠道与请求摘要，返回准入结论
-- `relay/` 可以 import `channel/`、`rules/`、`usage/`、`notify/`
+- `relay/` 可以 import `channel/`、`rules/`；不 import `usage/`——relay 只依赖自身的
+  `UsageRecorder` 接口，由 `usage` 包提供适配器并在 main 装配（`usage` → `relay` 单向）
 - `auth/` 不被 `relay/` import（请求进入 relay 前已完成鉴权）
 
 违反依赖方向会导致循环 import，构建失败。评审时必须检查。
@@ -250,7 +256,7 @@ type UsageRecord struct {
 | 任务 | 频率 | 实现 |
 |---|---|---|
 | 渠道 + 规则缓存重建 | 30s | `time.Ticker` + 单独 goroutine |
-| 渠道健康检查 | 60s | `time.Ticker`，结果写入规则引擎状态 |
+| 渠道健康快照 | 60s | `usage.HealthSnapshot`，读最近窗口 usage_logs 成功率 + 冷却状态；只供展示，不参与路由 |
 | 用量批量写入 | 每 100 条 或 500ms | buffered channel + 单消费者 goroutine |
 | 用量预聚合（hourly） | 每分钟 | `time.Ticker` |
 | `usage_percent` 统计刷新 | 60s | 聚合查询后写入进程内快照 |
@@ -395,3 +401,4 @@ type GatewayError struct {
 |---|---|
 | 2026-11-05 | 初稿（工程版） |
 | 2026-11-05 | 收敛为「会议版范围 + 工程版规范」：加入 auth / rules / 前端模块，调度改二元组，protocol 改为 canon 互转 |
+| 2026-11-18 | M5 落地：更新 usage 包文件清单与依赖方向（usage→relay 适配器、store 实现 usage 接口）；渠道健康改为 usage 包的展示型快照 |

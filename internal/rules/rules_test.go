@@ -240,13 +240,13 @@ func TestUsagePercent_EvaluationAndFailOpen(t *testing.T) {
 	assert.False(t, stale)
 
 	// Case B: Usage 700 / 1000 = 70% < 80% -> not hit
-	provider.SetUsage(1, "gpt-4o", "channel_total", "day", "Asia/Shanghai", 700, now)
+	provider.SetUsage(1, "gpt-4o", "channel_total", "day", "tokens", "Asia/Shanghai", 700, now)
 	hit, _, _, err = evalUsagePercent(cfg, provider, 1, "gpt-4o", now, 5*time.Minute)
 	require.NoError(t, err)
 	assert.False(t, hit)
 
 	// Case C: Usage 850 / 1000 = 85% >= 80% -> hit!
-	provider.SetUsage(1, "gpt-4o", "channel_total", "day", "Asia/Shanghai", 850, now)
+	provider.SetUsage(1, "gpt-4o", "channel_total", "day", "tokens", "Asia/Shanghai", 850, now)
 	hit, action, _, err := evalUsagePercent(cfg, provider, 1, "gpt-4o", now, 5*time.Minute)
 	require.NoError(t, err)
 	assert.True(t, hit)
@@ -254,7 +254,7 @@ func TestUsagePercent_EvaluationAndFailOpen(t *testing.T) {
 
 	// Case D: Snapshot is stale (> 5 minutes old) -> fail-open with stale=true
 	oldTime := now.Add(-10 * time.Minute)
-	provider.SetUsage(1, "gpt-4o", "channel_total", "day", "Asia/Shanghai", 950, oldTime)
+	provider.SetUsage(1, "gpt-4o", "channel_total", "day", "tokens", "Asia/Shanghai", 950, oldTime)
 	hit, _, stale, err = evalUsagePercent(cfg, provider, 1, "gpt-4o", now, 5*time.Minute)
 	require.NoError(t, err)
 	assert.False(t, hit, "stale snapshot must fail-open")
@@ -277,9 +277,59 @@ func TestUsagePercent_EvaluationAndFailOpen(t *testing.T) {
 
 	// Test NoopUsageProvider
 	var noop NoopUsageProvider
-	u, _, ok := noop.ChannelUsage(1, "", "", "", "", now)
+	u, _, ok := noop.ChannelUsage(1, "", "", "", "", "", now)
 	assert.False(t, ok)
 	assert.Equal(t, int64(0), u)
+}
+
+func TestUsagePercent_MetricRequests(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	provider := NewMemoryUsageProvider()
+	cfg := []byte(`{
+		"basis": "channel_total",
+		"period": "day",
+		"metric": "requests",
+		"timezone": "Asia/Shanghai",
+		"threshold_percent": 80,
+		"baseline": 100
+	}`)
+
+	// A tokens snapshot must not satisfy a requests-metric rule.
+	provider.SetUsage(1, "", "channel_total", "day", "tokens", "Asia/Shanghai", 5000, now)
+	hit, _, _, err := evalUsagePercent(cfg, provider, 1, "gpt-4o", now, 5*time.Minute)
+	require.NoError(t, err)
+	assert.False(t, hit, "missing requests snapshot fails open")
+
+	provider.SetUsage(1, "", "channel_total", "day", "requests", "Asia/Shanghai", 85, now)
+	hit, _, _, err = evalUsagePercent(cfg, provider, 1, "gpt-4o", now, 5*time.Minute)
+	require.NoError(t, err)
+	assert.True(t, hit, "85/100 requests >= 80% must trigger")
+}
+
+func TestCooldown_IsCircuitOpenReadOnly(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	cm := NewCooldownManager(nil, newStubMetrics(), nil)
+	cfg := []byte(`{"consecutive_failures": 1, "cooldown_seconds": 60}`)
+
+	// Unknown channel: closed, and the read must not create state.
+	assert.False(t, cm.IsCircuitOpen(500, now))
+
+	require.NoError(t, cm.ReportOutcome(500, cfg, Outcome{StatusCode: 502, EndReason: "error"}, now))
+	assert.True(t, cm.IsCircuitOpen(500, now), "open circuit must report open")
+	assert.True(t, cm.IsCircuitOpen(500, now.Add(30*time.Second)))
+
+	// After expiry the read must NOT claim the half-open probe: a subsequent
+	// admission check still gets the probe for itself.
+	atHalfOpen := now.Add(61 * time.Second)
+	assert.False(t, cm.IsCircuitOpen(500, atHalfOpen), "expired circuit is not open")
+	coolingDown, admittedProbe, err := cm.IsCoolingDown(500, cfg, atHalfOpen)
+	require.NoError(t, err)
+	assert.False(t, coolingDown)
+	assert.True(t, admittedProbe, "read-only check must leave the probe unclaimed")
 }
 
 // ---------------------------------------------------------------------------
@@ -576,7 +626,7 @@ func TestEngine_PriorityEvaluationOrderAndLeaseCleanup(t *testing.T) {
 	// Usage percent reject action
 	uProvider := NewMemoryUsageProvider()
 	now := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
-	uProvider.SetUsage(303, "gpt-4o", "channel_total", "day", "Asia/Shanghai", 950, now)
+	uProvider.SetUsage(303, "gpt-4o", "channel_total", "day", "tokens", "Asia/Shanghai", 950, now)
 	engineUsage := NewEngine(Config{UsageProvider: uProvider, Now: func() time.Time { return now }})
 	chUsageReject := &channel.Channel{
 		ID: 303,

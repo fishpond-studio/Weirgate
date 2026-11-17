@@ -1,0 +1,338 @@
+package postgres
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/fishpond-studio/Weirgate/internal/usage"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func usageTestRecord(id string, userID, channelID int64, model string, created time.Time, status int, endReason string, prompt, completion, latency int) usage.Record {
+	return usage.Record{
+		RequestID: id, UserID: userID, TokenID: 1, ChannelID: channelID,
+		EntryProtocol: "openai", Kind: "chat", Model: model, UpstreamModel: model + "-upstream",
+		IsStream: endReason != "", PromptTokens: prompt, CompletionTokens: completion,
+		StatusCode: status, EndReason: endReason, LatencyMs: latency, FirstTokenMs: 10,
+		CreatedAt: created,
+	}
+}
+
+func TestUsageLogs_InsertBatchAndDedup(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	batch := make([]usage.Record, 0, 100)
+	for i := 0; i < 100; i++ {
+		batch = append(batch, usageTestRecord(
+			"batch-"+time.Now().Format("150405")+"-"+string(rune('A'+i%26))+"-"+string(rune('a'+i/26)),
+			1, 1, "gpt-4o", now.Add(time.Duration(i)*time.Millisecond), 200, "done", 10, 5, 100))
+	}
+	require.NoError(t, s.InsertUsageLogs(ctx, batch))
+
+	var count int64
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM usage_logs`).Scan(&count))
+	assert.Equal(t, int64(100), count)
+
+	// Replay half the batch plus a new record: only the new one lands.
+	replay := append([]usage.Record(nil), batch[:50]...)
+	newRec := usageTestRecord("dedup-new", 1, 1, "gpt-4o", now, 200, "done", 1, 1, 10)
+	replay = append(replay, newRec, newRec) // duplicate within batch
+	inserted, err := s.InsertUsageLogsMissing(ctx, replay)
+	require.NoError(t, err)
+	assert.Equal(t, 1, inserted)
+
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM usage_logs`).Scan(&count))
+	assert.Equal(t, int64(101), count)
+
+	// NULL mapping: zero token/channel IDs and empty optional strings.
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{{
+		RequestID: "null-fields", UserID: 1, EntryProtocol: "openai", Kind: "chat",
+		Model: "m", StatusCode: 200, CreatedAt: now,
+	}}))
+	logs, total, err := s.UsageLogs(ctx, usage.LogFilter{
+		Start: now.Add(-time.Minute), End: now.Add(time.Minute), RequestID: "null-fields",
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+	require.Len(t, logs, 1)
+	assert.Nil(t, logs[0].TokenID)
+	assert.Nil(t, logs[0].ChannelID)
+	assert.Nil(t, logs[0].FirstTokenMs)
+	assert.Nil(t, logs[0].UpstreamError)
+}
+
+func TestUsageSummary_GroupingAndErrorSemantics(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	records := []usage.Record{
+		usageTestRecord("s1", 1, 10, "gpt-4o", now, 200, "done", 10, 5, 100),
+		usageTestRecord("s2", 1, 10, "gpt-4o", now, 200, "error", 10, 5, 200),         // stream error counts
+		usageTestRecord("s3", 2, 20, "gpt-4o", now, 200, "incomplete", 10, 5, 300),    // incomplete counts
+		usageTestRecord("s4", 2, 20, "claude-x", now, 200, "client_gone", 10, 5, 400), // client_gone NOT an error
+		usageTestRecord("s5", 2, 20, "claude-x", now, 500, "", 0, 0, 500),             // HTTP error counts
+		usageTestRecord("s6", 2, 20, "claude-x", now, 499, "client_gone", 10, 5, 100), // transport 499 still not an error
+	}
+	require.NoError(t, s.InsertUsageLogs(ctx, records))
+
+	start, end := now.Add(-time.Minute), now.Add(time.Minute)
+
+	result, err := s.UsageSummary(ctx, usage.SummaryQuery{Start: start, End: end, GroupBy: "model"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(6), result.Total.Requests)
+	assert.Equal(t, int64(3), result.Total.Errors)
+	assert.Equal(t, int64(50), result.Total.PromptTokens)
+	require.Len(t, result.Items, 2)
+	assert.Equal(t, "claude-x", result.Items[0].Key)
+	assert.Equal(t, int64(3), result.Items[0].Requests)
+	assert.Equal(t, int64(1), result.Items[0].Errors)
+
+	// Scope filters to one user.
+	result, err = s.UsageSummary(ctx, usage.SummaryQuery{Start: start, End: end, GroupBy: "user", ScopeUserID: 2})
+	require.NoError(t, err)
+	assert.Equal(t, int64(4), result.Total.Requests)
+	require.Len(t, result.Items, 1)
+	assert.Equal(t, "2", result.Items[0].Key)
+
+	// channel / entry_protocol / kind grouping all work.
+	for _, group := range []string{"channel", "entry_protocol", "kind"} {
+		_, err := s.UsageSummary(ctx, usage.SummaryQuery{Start: start, End: end, GroupBy: group})
+		require.NoError(t, err, group)
+	}
+	_, err = s.UsageSummary(ctx, usage.SummaryQuery{Start: start, End: end, GroupBy: "1=1"})
+	assert.ErrorIs(t, err, usage.ErrInvalidGroupBy)
+
+	// Detail filters: status=error excludes client_gone; success includes it.
+	logs, total, err := s.UsageLogs(ctx, usage.LogFilter{Start: start, End: end, Status: "error"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), total)
+	assert.Len(t, logs, 3)
+	logs, total, err = s.UsageLogs(ctx, usage.LogFilter{Start: start, End: end, Status: "success"})
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), total)
+	assert.Len(t, logs, 3)
+
+	// Pagination is stable and ordered by created_at DESC, id DESC.
+	page1, total, err := s.UsageLogs(ctx, usage.LogFilter{Start: start, End: end, Page: 1, PageSize: 2})
+	require.NoError(t, err)
+	assert.Equal(t, int64(6), total)
+	require.Len(t, page1, 2)
+	page2, _, err := s.UsageLogs(ctx, usage.LogFilter{Start: start, End: end, Page: 2, PageSize: 2})
+	require.NoError(t, err)
+	require.Len(t, page2, 2)
+	assert.NotEqual(t, page1[0].ID, page2[0].ID)
+}
+
+func TestUsageHourly_IdempotentAndLateData(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+
+	currentHour := time.Now().UTC().Truncate(time.Hour)
+	prevHour := currentHour.Add(-time.Hour)
+
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{
+		usageTestRecord("h1", 1, 10, "gpt-4o", prevHour.Add(time.Minute), 200, "done", 10, 5, 100),
+		usageTestRecord("h2", 1, 10, "gpt-4o", prevHour.Add(2*time.Minute), 500, "", 0, 0, 200),
+	}))
+
+	from, to := currentHour.Add(-2*time.Hour), currentHour
+	require.NoError(t, s.AggregateUsageHourly(ctx, from, to))
+	require.NoError(t, s.AggregateUsageHourly(ctx, from, to)) // rerun must not double-count
+
+	var requests, errors, latencySum, latencyCount int64
+	require.NoError(t, db.QueryRowContext(ctx, `
+SELECT requests, errors, latency_sum_ms, latency_count FROM usage_hourly WHERE bucket = $1`, prevHour).
+		Scan(&requests, &errors, &latencySum, &latencyCount))
+	assert.Equal(t, int64(2), requests)
+	assert.Equal(t, int64(1), errors)
+	assert.Equal(t, int64(300), latencySum)
+	assert.Equal(t, int64(2), latencyCount)
+
+	// Late record lands after the first aggregation; the lookback corrects it.
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{
+		usageTestRecord("h3-late", 1, 10, "gpt-4o", prevHour.Add(3*time.Minute), 200, "done", 1, 1, 50),
+	}))
+	require.NoError(t, s.AggregateUsageHourly(ctx, from, to))
+	require.NoError(t, db.QueryRowContext(ctx, `
+SELECT requests, latency_sum_ms FROM usage_hourly WHERE bucket = $1`, prevHour).Scan(&requests, &latencySum))
+	assert.Equal(t, int64(3), requests)
+	assert.Equal(t, int64(350), latencySum)
+}
+
+func TestUsageTimeseries_HybridBuckets(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+
+	currentHour := time.Now().UTC().Truncate(time.Hour)
+	prevHour := currentHour.Add(-time.Hour)
+
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{
+		usageTestRecord("t1", 1, 10, "gpt-4o", prevHour.Add(time.Minute), 200, "done", 10, 5, 100),
+		usageTestRecord("t2", 1, 10, "gpt-4o", currentHour.Add(time.Minute), 200, "done", 20, 10, 200),
+	}))
+	require.NoError(t, s.AggregateUsageHourly(ctx, currentHour.Add(-2*time.Hour), currentHour))
+
+	points, err := s.UsageTimeseries(ctx, usage.TimeseriesQuery{
+		Start: prevHour, End: currentHour.Add(time.Hour), Interval: "hour",
+	})
+	require.NoError(t, err)
+	require.Len(t, points, 2)
+	assert.Equal(t, prevHour, points[0].Bucket.UTC())
+	assert.Equal(t, int64(1), points[0].Requests)
+	assert.Equal(t, currentHour, points[1].Bucket.UTC())
+	assert.Equal(t, int64(1), points[1].Requests, "current hour must come from usage_logs")
+	assert.Equal(t, int64(20), points[1].PromptTokens)
+
+	// Model filter applies to both sources.
+	points, err = s.UsageTimeseries(ctx, usage.TimeseriesQuery{
+		Start: prevHour, End: currentHour.Add(time.Hour), Interval: "hour", Model: "other",
+	})
+	require.NoError(t, err)
+	assert.Empty(t, points)
+
+	// Day interval merges completed hours from usage_hourly and the current
+	// day's live rows into one bucket per UTC day.
+	yesterday := currentHour.Add(-24 * time.Hour)
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{
+		usageTestRecord("d1", 1, 10, "gpt-4o", yesterday.Add(time.Minute), 200, "done", 3, 2, 10),
+	}))
+	require.NoError(t, s.AggregateUsageHourly(ctx, yesterday.Truncate(time.Hour), yesterday.Truncate(time.Hour).Add(time.Hour)))
+	dayStart := currentHour.Truncate(24 * time.Hour).Add(-24 * time.Hour)
+	// Restrict to yesterday so today's rows from earlier cases do not leak in.
+	points, err = s.UsageTimeseries(ctx, usage.TimeseriesQuery{
+		Start: dayStart, End: dayStart.Add(24 * time.Hour), Interval: "day",
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, points)
+	var dayTotal int64
+	for _, p := range points {
+		assert.Equal(t, p.Bucket.UTC().Truncate(24*time.Hour), p.Bucket.UTC(), "day buckets must be midnight-aligned")
+		dayTotal += p.Requests
+	}
+	assert.Equal(t, int64(1), dayTotal)
+
+	_, err = s.UsageTimeseries(ctx, usage.TimeseriesQuery{Start: prevHour, End: currentHour, Interval: "week"})
+	assert.ErrorIs(t, err, usage.ErrInvalidInterval)
+}
+
+func TestUsageTimeseries_UserScopeFallsBackToDetail(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+
+	currentHour := time.Now().UTC().Truncate(time.Hour)
+	prevHour := currentHour.Add(-time.Hour)
+
+	// A shared channel used by two users in the completed hour: the hourly
+	// table cannot answer per-user questions, so the query must use detail.
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{
+		usageTestRecord("u1", 1, 10, "gpt-4o", prevHour.Add(time.Minute), 200, "done", 10, 5, 100),
+		usageTestRecord("u2", 2, 10, "gpt-4o", prevHour.Add(2*time.Minute), 200, "done", 30, 15, 100),
+	}))
+	require.NoError(t, s.AggregateUsageHourly(ctx, currentHour.Add(-2*time.Hour), currentHour))
+
+	points, err := s.UsageTimeseries(ctx, usage.TimeseriesQuery{
+		Start: prevHour, End: currentHour, Interval: "hour", ScopeUserID: 1,
+	})
+	require.NoError(t, err)
+	require.Len(t, points, 1)
+	assert.Equal(t, int64(1), points[0].Requests, "must not include the other user's traffic")
+	assert.Equal(t, int64(10), points[0].PromptTokens)
+
+	// Exclusive channel: hourly fast path stays correct for its owner.
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{
+		usageTestRecord("u3", 3, 30, "gpt-4o", prevHour.Add(3*time.Minute), 200, "done", 7, 3, 100),
+	}))
+	require.NoError(t, s.AggregateUsageHourly(ctx, currentHour.Add(-2*time.Hour), currentHour))
+	points, err = s.UsageTimeseries(ctx, usage.TimeseriesQuery{
+		Start: prevHour, End: currentHour, Interval: "hour", ScopeUserID: 3, ChannelID: 30,
+	})
+	require.NoError(t, err)
+	require.Len(t, points, 1)
+	assert.Equal(t, int64(1), points[0].Requests)
+	assert.Equal(t, int64(7), points[0].PromptTokens)
+}
+
+func TestUsageSnapshotSources(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{
+		usageTestRecord("p1", 1, 10, "gpt-4o", now, 200, "done", 10, 5, 100),
+		usageTestRecord("p2", 2, 10, "gpt-4o-mini", now, 500, "", 1, 1, 100),
+		usageTestRecord("p3", 1, 20, "gpt-4o", now, 200, "client_gone", 10, 5, 100),
+	}))
+
+	rows, err := s.UsageByChannelModel(ctx, now.Add(-time.Minute), now.Add(time.Minute))
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
+	var totalTokens int64
+	for _, row := range rows {
+		if row.ChannelID == 10 {
+			totalTokens += row.Tokens
+		}
+	}
+	assert.Equal(t, int64(17), totalTokens)
+
+	stats, err := s.ChannelUsageStats(ctx, now.Add(-time.Minute))
+	require.NoError(t, err)
+	byChannel := map[int64]usage.ChannelStats{}
+	for _, st := range stats {
+		byChannel[st.ChannelID] = st
+	}
+	assert.Equal(t, int64(2), byChannel[10].Requests)
+	assert.Equal(t, int64(1), byChannel[10].Errors)
+	assert.Equal(t, int64(1), byChannel[20].Requests)
+	assert.Equal(t, int64(0), byChannel[20].Errors, "client_gone is not an error")
+}
+
+func TestUsagePartitions_EnsureAndDrop(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	require.NoError(t, s.EnsureUsagePartitions(ctx, now, 3))
+	require.NoError(t, s.EnsureUsagePartitions(ctx, now, 3)) // idempotent
+
+	partitionExists := func(name string) bool {
+		var n int64
+		require.NoError(t, db.QueryRowContext(ctx,
+			`SELECT count(*) FROM pg_class WHERE relname = $1`, name).Scan(&n))
+		return n > 0
+	}
+	thisMonth := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	assert.True(t, partitionExists("usage_logs_"+thisMonth.Format("2006_01")))
+	assert.True(t, partitionExists("usage_logs_"+thisMonth.AddDate(0, 2, 0).Format("2006_01")))
+
+	// An old partition with data is dropped only when wholly before cutoff.
+	oldMonth := thisMonth.AddDate(0, -4, 0)
+	oldName := "usage_logs_" + oldMonth.Format("2006_01")
+	require.NoError(t, s.EnsureUsagePartitions(ctx, oldMonth, 1))
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{
+		usageTestRecord("old-row", 1, 1, "m", oldMonth.AddDate(0, 0, 5), 200, "done", 1, 1, 1),
+	}))
+
+	cutoff := thisMonth.AddDate(0, 0, -90)
+	dropped, err := s.DropUsagePartitionsBefore(ctx, cutoff)
+	require.NoError(t, err)
+	assert.Contains(t, dropped, oldName)
+	assert.False(t, partitionExists(oldName))
+	assert.True(t, partitionExists("usage_logs_"+thisMonth.Format("2006_01")), "current month survives")
+	assert.True(t, partitionExists("usage_logs_default"), "DEFAULT partition must never be dropped")
+
+	var count int64
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM usage_logs WHERE request_id = 'old-row'`).Scan(&count))
+	assert.Zero(t, count)
+}

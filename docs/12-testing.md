@@ -297,6 +297,20 @@ func TestConcurrencyRule(t *testing.T) {
 
 Redis 故障降级用关闭连接或指向不可达端口的 client 测试。
 
+### 3.3.1 用量统计（M5）
+
+已落地的测试（`internal/usage`、`internal/store/postgres/usage_integration_test.go`、
+`internal/httpapi/usage_e2e_integration_test.go`）：
+
+| 层 | 覆盖 |
+|---|---|
+| Recorder 单测 | 攒批/定时 flush、队满丢弃计数、重试 3 次后落盘、恢复按 request_id 去重（含批内重复与撕裂尾行）、关闭时冲刷队列 |
+| Provider 单测 | tokens/requests 两种 metric、channel_total/channel_model/custom、周期边界（日/周一起始/月，时区）、刷新失败保留旧快照、零用量渠道有 key |
+| SQL 集成（真实 PG） | 100 行批量插入、NULL 字段映射、五种 group_by、错误口径（error/incomplete 计入、client_gone 与 499 排除）、分页、预聚合幂等与迟到修正、hour/day 混合 bucket（UTC 对齐）、用户过滤共享渠道回落明细、分区创建/清理（DEFAULT 不可删） |
+| 端到端（真实 PG + httptest 上游） | 每请求一条记录、渠道 test 不写用量、Bob 传他人 user_id 仍只见自己、健康快照 degraded 出现在 `GET /api/channels` |
+
+覆盖率要求：`usage` ≥ 70%（当前 82.0%）。
+
 ### 3.4 流式转发测试
 
 ```go
@@ -603,3 +617,4 @@ require.Eventually(t, func() bool {
 |---|---|
 | 2026-11-05 | 初稿（工程版：双协议同协议测试） |
 | 2026-11-05 | 收敛：黄金用例六方向、规则引擎 Redis 测试、OIDC 模拟、流式互转矩阵、CI 加前端构建 |
+| 2026-11-18 | M5：登记用量统计的测试矩阵（Recorder/Provider 单测、SQL 集成、端到端）与覆盖率实测 |

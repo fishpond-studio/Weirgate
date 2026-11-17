@@ -135,6 +135,15 @@ func (c *Cache) Models() []string {
 // Len reports how many channels the snapshot holds.
 func (c *Cache) Len() int { return len(c.byID) }
 
+// ChannelIDs returns every channel ID in the snapshot, in unspecified order.
+func (c *Cache) ChannelIDs() []int64 {
+	out := make([]int64, 0, len(c.byID))
+	for id := range c.byID {
+		out = append(out, id)
+	}
+	return out
+}
+
 // Build assembles a cache snapshot from resolved channels.
 //
 // Channels whose abilities are disabled are excluded by the caller passing

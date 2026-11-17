@@ -283,6 +283,19 @@ func (e *Engine) Report(channelID int64, outcome Outcome) {
 	e.ReportForProbe(channelID, outcome, 0)
 }
 
+// IsCircuitOpen reports whether channelID is currently blocked by an open
+// cooldown circuit. It is read-only and never claims a probe.
+func (e *Engine) IsCircuitOpen(channelID int64) bool {
+	return e.cooldown.IsCircuitOpen(channelID, e.now())
+}
+
+// SetUsageProvider installs the usage snapshot provider after construction,
+// so the usage package (which reads the channel cache) can be wired without
+// a construction cycle. It must be called before serving traffic.
+func (e *Engine) SetUsageProvider(p UsageProvider) {
+	e.usage = p
+}
+
 // ReportForProbe reports an outcome attributed to probeID. Only the request that
 // owns the half-open probe may release it.
 func (e *Engine) ReportForProbe(channelID int64, outcome Outcome, probeID uint64) {

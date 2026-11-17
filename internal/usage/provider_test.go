@@ -1,0 +1,185 @@
+package usage
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/fishpond-studio/Weirgate/internal/channel"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type fakeQueryStore struct {
+	rows      []ChannelModelUsage
+	stats     []ChannelStats
+	err       error
+	callCount int
+	lastFrom  time.Time
+	lastTo    time.Time
+	aggFrom   time.Time
+	aggTo     time.Time
+	aggCalls  int
+}
+
+func (f *fakeQueryStore) UsageSummary(context.Context, SummaryQuery) (*SummaryResult, error) {
+	return nil, nil
+}
+func (f *fakeQueryStore) UsageTimeseries(context.Context, TimeseriesQuery) ([]TimeseriesPoint, error) {
+	return nil, nil
+}
+func (f *fakeQueryStore) UsageLogs(context.Context, LogFilter) ([]Log, int64, error) {
+	return nil, 0, nil
+}
+func (f *fakeQueryStore) AggregateUsageHourly(_ context.Context, from, to time.Time) error {
+	f.aggCalls++
+	f.aggFrom, f.aggTo = from, to
+	return f.err
+}
+func (f *fakeQueryStore) UsageByChannelModel(_ context.Context, from, to time.Time) ([]ChannelModelUsage, error) {
+	f.callCount++
+	f.lastFrom, f.lastTo = from, to
+	return f.rows, f.err
+}
+func (f *fakeQueryStore) ChannelUsageStats(context.Context, time.Time) ([]ChannelStats, error) {
+	return f.stats, f.err
+}
+
+func usageRuleCache(t *testing.T, configs ...string) func() *channel.Cache {
+	t.Helper()
+	ch := &channel.Channel{ID: 7, Name: "c7", Type: channel.ProtocolOpenAI, Models: []string{"gpt-4o"}, Status: 1}
+	for i, cfg := range configs {
+		ch.Rules = append(ch.Rules, channel.Rule{
+			ID: int64(i + 1), ChannelID: 7, Type: channel.RuleUsagePercent,
+			Config: []byte(cfg), Enabled: true,
+		})
+	}
+	cache := channel.Build([]*channel.Channel{ch}, map[int64][]string{7: ch.Models}, time.Now())
+	return func() *channel.Cache { return cache }
+}
+
+func TestProvider_RefreshAndLookup(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 18, 10, 30, 0, 0, time.UTC)
+	store := &fakeQueryStore{rows: []ChannelModelUsage{
+		{ChannelID: 7, Model: "gpt-4o", Requests: 10, Tokens: 900},
+		{ChannelID: 7, Model: "gpt-4o-mini", Requests: 5, Tokens: 100},
+		{ChannelID: 8, Model: "gpt-4o", Requests: 1, Tokens: 50},
+	}}
+	p := NewProvider(store, usageRuleCache(t,
+		`{"basis":"channel_total","period":"day","metric":"tokens","timezone":"Asia/Shanghai","threshold_percent":80,"baseline":2000}`,
+		`{"basis":"channel_model","period":"day","metric":"requests","timezone":"Asia/Shanghai","threshold_percent":80,"baseline":100}`,
+	), nil, nil, func() time.Time { return now })
+
+	p.Refresh(context.Background())
+
+	// channel_total tokens sums across models.
+	used, updatedAt, ok := p.ChannelUsage(7, "gpt-4o", "channel_total", "day", "tokens", "Asia/Shanghai", now)
+	require.True(t, ok)
+	assert.Equal(t, int64(1000), used)
+	assert.Equal(t, now, updatedAt)
+
+	// channel_model requests counts only that model.
+	used, _, ok = p.ChannelUsage(7, "gpt-4o", "channel_model", "day", "requests", "Asia/Shanghai", now)
+	require.True(t, ok)
+	assert.Equal(t, int64(10), used)
+
+	// custom uses channel_total totals.
+	used, _, ok = p.ChannelUsage(7, "", "custom", "day", "tokens", "Asia/Shanghai", now)
+	require.True(t, ok)
+	assert.Equal(t, int64(1000), used)
+
+	// Unconfigured dimension is absent.
+	_, _, ok = p.ChannelUsage(7, "", "channel_total", "week", "tokens", "Asia/Shanghai", now)
+	assert.False(t, ok)
+
+	// Asia/Shanghai day start = 2026-11-17T16:00:00Z.
+	assert.Equal(t, time.Date(2026, 11, 17, 16, 0, 0, 0, time.UTC), store.lastFrom.UTC())
+}
+
+func TestProvider_FailureKeepsPreviousSnapshot(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 18, 10, 30, 0, 0, time.UTC)
+	store := &fakeQueryStore{rows: []ChannelModelUsage{{ChannelID: 7, Model: "gpt-4o", Requests: 1, Tokens: 42}}}
+	cache := usageRuleCache(t, `{"basis":"channel_total","period":"day","timezone":"UTC","threshold_percent":80,"baseline":100}`)
+	p := NewProvider(store, cache, nil, nil, func() time.Time { return now })
+	p.Refresh(context.Background())
+
+	store.err = errors.New("db down")
+	p.Refresh(context.Background())
+
+	used, updatedAt, ok := p.ChannelUsage(7, "", "channel_total", "day", "tokens", "UTC", now)
+	require.True(t, ok, "previous snapshot must survive a failed refresh")
+	assert.Equal(t, int64(42), used)
+	assert.Equal(t, now, updatedAt)
+}
+
+func TestProvider_NoRulesSkipsQueries(t *testing.T) {
+	t.Parallel()
+	store := &fakeQueryStore{}
+	p := NewProvider(store, usageRuleCache(t), nil, nil, nil)
+	p.Refresh(context.Background())
+	assert.Zero(t, store.callCount)
+	assert.Less(t, p.SnapshotAge(), time.Minute, "an empty refresh is still a fresh snapshot")
+}
+
+func TestPeriodStart(t *testing.T) {
+	t.Parallel()
+	// 2026-11-18 is a Wednesday.
+	now := time.Date(2026, 11, 18, 10, 30, 0, 0, time.UTC)
+
+	day, err := periodStart("day", "Asia/Shanghai", now)
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2026, 11, 17, 16, 0, 0, 0, time.UTC), day.UTC())
+
+	week, err := periodStart("week", "UTC", now)
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC), week.UTC(), "week starts Monday")
+
+	month, err := periodStart("month", "UTC", now)
+	require.NoError(t, err)
+	assert.Equal(t, time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), month.UTC())
+
+	_, err = periodStart("year", "UTC", now)
+	assert.Error(t, err)
+	_, err = periodStart("day", "Not/AZone", now)
+	assert.Error(t, err)
+}
+
+func TestAggregator_TwoHourLookback(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 18, 10, 30, 0, 0, time.UTC)
+	store := &fakeQueryStore{}
+	a := NewAggregator(store, nil, nil, func() time.Time { return now })
+	a.AggregateOnce(context.Background())
+	assert.Equal(t, time.Date(2026, 11, 18, 8, 0, 0, 0, time.UTC), store.aggFrom)
+	assert.Equal(t, time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC), store.aggTo)
+}
+
+type fakeCircuit struct{ open map[int64]bool }
+
+func (f fakeCircuit) IsCircuitOpen(id int64) bool { return f.open[id] }
+
+func TestHealthSnapshot(t *testing.T) {
+	t.Parallel()
+	store := &fakeQueryStore{stats: []ChannelStats{
+		{ChannelID: 1, Requests: 100, Errors: 2},  // 98% -> ok
+		{ChannelID: 2, Requests: 100, Errors: 20}, // 80% -> degraded
+		{ChannelID: 3, Requests: 100, Errors: 80}, // 20% -> down
+		{ChannelID: 4, Requests: 0, Errors: 0},    // no traffic -> unknown
+	}}
+	h := NewHealthSnapshot(store, fakeCircuit{open: map[int64]bool{1: true}}, nil, nil, nil)
+	h.Refresh(context.Background())
+
+	assert.Equal(t, HealthDown, h.Health(1), "open circuit forces down")
+	assert.Equal(t, HealthDegraded, h.Health(2))
+	assert.Equal(t, HealthDown, h.Health(3))
+	assert.Equal(t, HealthUnknown, h.Health(4))
+	assert.Equal(t, HealthUnknown, h.Health(999))
+
+	// Failure keeps previous state.
+	store.err = errors.New("db down")
+	h.Refresh(context.Background())
+	assert.Equal(t, HealthDegraded, h.Health(2))
+}

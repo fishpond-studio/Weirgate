@@ -189,7 +189,7 @@ func (s *Store) UsageSummary(
 
 **注意**：`groupBy` 必须先映射到固定列名，不能直接拼用户输入。
 
-**错误口径**：`errors` 统计 `status_code >= 400` 或 `end_reason` 为 `error` / `incomplete` 的请求；`client_gone` 不计为错误。这样流式响应"HTTP 200 但中途出错"也能被仪表盘看见。
+**错误口径**：`errors` 统计 `status_code >= 400` 或 `end_reason` 为 `error` / `incomplete` 的请求；`client_gone` 不计为错误——即使非流式路径下客户端断开会产生传输层 499 状态码，也按 `end_reason` 排除。这样流式响应"HTTP 200 但中途出错"也能被仪表盘看见。
 
 ### 2.3 时间序列
 
@@ -218,6 +218,10 @@ func (s *Store) UsageTimeseries(ctx, start, end, interval, model, channelID, sco
 | 当前天 | `usage_logs` |
 
 边界必须精确：`usage_hourly` 的 bucket 是 `date_trunc('hour', created_at)`；查询范围包含当前小时时，不能用预聚合数据替代。
+
+**时区**：预聚合与 timeseries 查询都在固定 `timezone = 'UTC'` 的连接上执行，bucket 始终按 UTC 对齐，不受 PG 服务器时区影响；`day` 即 UTC 自然日。
+
+**用户过滤的例外**：`usage_hourly` 没有 user 维度。`scopeUserID != 0` 时，仅当查询范围内的渠道都只被该用户使用过，历史部分才读 `usage_hourly`；否则整个范围回落明细表，保证普通用户看不到他人流量。共享池下这是正确性优先的取舍。
 
 ### 2.4 明细查询
 
@@ -296,8 +300,9 @@ func (s *Store) timeseriesHybrid(ctx, start, end, trunc, ...) {
 // internal/rules/usage_provider.go
 type UsageProvider interface {
     // ChannelUsage 返回指定渠道、模型、基准与周期的已用量和快照时间。
-    // model 仅在 basis=channel_model 时参与统计；timezone 决定周期边界。
-    ChannelUsage(channelID int64, model, basis, period, timezone string, now time.Time) (used int64, updatedAt time.Time, ok bool)
+    // model 仅在 basis=channel_model 时参与统计；metric 为 tokens/requests；
+    // timezone 决定周期边界。
+    ChannelUsage(channelID int64, model, basis, period, metric, timezone string, now time.Time) (used int64, updatedAt time.Time, ok bool)
 }
 ```
 
@@ -305,7 +310,7 @@ type UsageProvider interface {
 
 ```go
 type UsageSnapshot struct {
-    // key: channelID|basis|model|period|timezone
+    // key: channelID|basis|model|period|metric|timezone
     items   map[string]UsageItem
     builtAt time.Time
 }
@@ -327,7 +332,12 @@ GROUP BY channel_id;
 - `basis=channel_total`：按渠道汇总，不加模型条件
 - `basis=channel_model`：在上面的 SQL 基础上加 `AND model = $3`，快照 key 也带 model
 - `basis=custom`：分母用规则里的 `baseline`，`used` 仍按上述维度统计
+- `metric=tokens`（默认）：`used = sum(prompt_tokens + completion_tokens)`；`metric=requests`：`used = count(*)`
 - `period` 按配置时区的自然日/周/月开始时间计算
+
+**刷新范围**：快照任务从渠道缓存读取所有启用的 `usage_percent` 规则，只对实际出现的
+`(basis, period, metric, timezone)` 维度组合执行聚合 SQL（每种组合一条 GROUP BY 查询），
+避免对全渠道 × 全维度做无谓扫描。规则删除后对应快照条目在下一轮刷新时消失。
 
 **快照过期**：`rules` 读取时若 `now - updatedAt > 5min`，该规则**放行并告警**（fail-open）。统计故障不应导致所有渠道被熔断。
 
@@ -394,6 +404,17 @@ func (m *PartitionManager) Run(ctx context.Context) {
 | `DROP PARTITION` 前没归档 | 数据永久丢失 | 先导出再删 |
 | 落盘文件不清理 | 磁盘占满 | 恢复后删除 |
 
+## 8. 渠道健康快照
+
+`usage` 包同时维护渠道健康快照（供 `GET /api/channels` 的 `health` 字段使用，见
+[04-channel-scheduling.md](04-channel-scheduling.md#7-渠道健康状态)）：每 60 秒对最近
+`channel.health_window`（默认 5 分钟）的 `usage_logs` 按渠道聚合成功率：
+
+- 成功率 = 非错误请求数 / 总请求数；错误口径与 summary 相同（`status_code >= 400` 或 `end_reason IN ('error','incomplete')`，`client_gone` 一律排除）
+- `ok` ≥ 95%，`degraded` 50%–95%，`down` < 50%；窗口内无请求为 `unknown`
+- cooldown 打开的渠道强制为 `down`（由 rules 引擎提供打开状态）
+- 健康只用于展示与通知，不参与路由决策
+
 ---
 
 ## 变更记录
@@ -402,3 +423,4 @@ func (m *PartitionManager) Run(ctx context.Context) {
 |---|---|
 | 2026-11-05 | 初稿（工程版：7 表、usage_hourly 按阈值启用） |
 | 2026-11-05 | 收敛：预聚合默认启用、每请求一条记录、权限范围、usage_percent 快照供给、迟到数据修正 |
+| 2026-11-18 | M5 落地：UsageProvider 增加 metric 维度；快照按启用规则的维度组合刷新；补充渠道健康快照的统计口径；落盘目录由 `WEIRGATE_DATA_DIR` 配置 |

@@ -753,7 +753,7 @@ GET /api/usage/summary?start=2026-11-01T00:00:00Z&end=2026-11-02T00:00:00Z&group
 }
 ```
 
-**错误口径**：`errors` 统计 `status_code >= 400` 或 `end_reason` 为 `error` / `incomplete` 的请求；`client_gone` 不计为错误。
+**错误口径**：`errors` 统计 `status_code >= 400` 或 `end_reason` 为 `error` / `incomplete` 的请求；`client_gone` 不计为错误（含非流式断开产生的 499）。
 
 #### GET /api/usage/timeseries
 
@@ -764,8 +764,28 @@ GET /api/usage/timeseries?start=...&end=...&interval=hour&model=gpt-4o&channel_i
 | 参数 | 规则 |
 |---|---|
 | `interval` | `hour` / `day`；hour 跨度 ≤ 7 天，day 跨度 ≤ 90 天 |
+| `start` / `end` | 必填，RFC3339 |
+| `model` / `channel_id` | 可选过滤 |
+| `user_id` | 可选，仅 admin 有效 |
 
 **数据源**：`hour` 查询已完成的整点读 `usage_hourly`；当前小时回落明细表。`day` 由 `usage_hourly` 聚合。
+
+**响应**
+
+```json
+{
+  "success": true,
+  "data": {
+    "interval": "hour",
+    "range": {"start": "...", "end": "..."},
+    "items": [
+      {"bucket": "2026-11-01T10:00:00Z", "requests": 120, "prompt_tokens": 45000, "completion_tokens": 12000, "errors": 2, "avg_latency_ms": 780}
+    ]
+  }
+}
+```
+
+`items` 按 `bucket` 升序；无数据的 bucket 不输出（前端补零）。
 
 #### GET /api/usage/logs
 
@@ -780,9 +800,46 @@ GET /api/usage/logs?start=...&end=...&request_id=...&model=gpt-4o&channel_id=2&s
 | `request_id` | 可选，精确匹配 |
 | `user_id` | 可选，仅 admin 有效 |
 
-`status=error` 匹配 `status_code >= 400` 或 `end_reason IN ('error','incomplete')`；`client_gone` 不算错误。
+`status=error` 匹配 `status_code >= 400` 或 `end_reason IN ('error','incomplete')`；`client_gone` 不算错误（含非流式断开产生的 499）。
 
 **响应**：`usage_logs` 原始记录，`upstream_error` 已脱敏。普通用户看不到他人记录。
+
+```json
+{
+  "success": true,
+  "data": {
+    "items": [
+      {
+        "id": 101,
+        "request_id": "8f14e45f-ceea-4f7a-9c2e-6a1b2c3d4e5f",
+        "user_id": 1,
+        "token_id": 3,
+        "channel_id": 2,
+        "entry_protocol": "openai",
+        "kind": "chat",
+        "model": "gpt-4o",
+        "upstream_model": "gpt-4o-2024-11-20",
+        "is_stream": true,
+        "prompt_tokens": 12,
+        "completion_tokens": 8,
+        "status_code": 200,
+        "error_code": null,
+        "end_reason": "done",
+        "latency_ms": 1200,
+        "first_token_ms": 300,
+        "retry_count": 0,
+        "upstream_error": null,
+        "created_at": "2026-11-01T10:00:00Z"
+      }
+    ],
+    "total": 1,
+    "page": 1,
+    "page_size": 100
+  }
+}
+```
+
+`items` 按 `created_at DESC, id DESC` 排序。`start` / `end` 必填，跨度 ≤ 31 天。
 
 ### 5.7 审计日志（admin）
 
@@ -818,6 +875,8 @@ GET /api/audit-logs?actor_user_id=1&object_type=channel&object_id=1&start=...&en
 Prometheus 格式。**应用层不做认证**，部署时必须只监听内网或由反向代理限制访问。见 [11-deployment.md](11-deployment.md#6-监控指标)。
 
 M1 已实现的指标：`weirgate_http_requests_total`、`weirgate_http_request_duration_seconds`、`weirgate_auth_token_total`、`weirgate_auth_session_total`、`weirgate_auth_oidc_login_total`、`weirgate_rate_limited_total`。渠道、规则、用量、通知相关指标随对应模块在 M2–M7 接入。
+
+M5 起用量指标已接入：`weirgate_usage_records_total`、`weirgate_usage_dropped_total`、`weirgate_usage_batch_flush_total{status}`、`weirgate_usage_batch_size`、`weirgate_usage_fallback_file_total`、`weirgate_usage_aggregate_total{status}`、`weirgate_usage_snapshot_age_seconds`。
 
 ---
 
@@ -908,3 +967,4 @@ X-RateLimit-Reset: 1762300030
 | 2026-11-05 | 初稿（工程版：ADMIN_TOKEN、无 OIDC、无互转） |
 | 2026-11-05 | 收敛：OIDC 会话 + 角色、渠道 owner 权限、规则 CRUD、模型映射、用量权限过滤、审计日志、跨协议互转规则 |
 | 2026-11-05 | M3：`/v1/messages` 补充兼容 Anthropic SDK 的 `x-api-key` 鉴权头 |
+| 2026-11-18 | M5：补充 `/api/usage/timeseries` 与 `/api/usage/logs` 的响应契约与排序规则；渠道列表 `health` 字段随健康快照落地；登记 M5 用量指标 |

@@ -126,6 +126,12 @@ func TestValidate_RejectsNonPositive(t *testing.T) {
 		{"max body bytes", func(s *Settings) { s.Relay.MaxRequestBodyBytes = 100 }},
 		{"usage snapshot interval", func(s *Settings) { s.Rules.UsageSnapshotInterval = Duration(0) }},
 		{"usage snapshot stale", func(s *Settings) { s.Rules.UsageSnapshotStaleAfter = Duration(time.Second) }},
+		{"health window", func(s *Settings) { s.Channel.HealthWindow = Duration(time.Second) }},
+		{"usage batch size zero", func(s *Settings) { s.Usage.BatchSize = 0 }},
+		{"usage batch size high", func(s *Settings) { s.Usage.BatchSize = 1001 }},
+		{"usage flush interval", func(s *Settings) { s.Usage.FlushInterval = Duration(time.Millisecond) }},
+		{"usage retain days low", func(s *Settings) { s.Usage.RetainDays = 6 }},
+		{"usage retain days high", func(s *Settings) { s.Usage.RetainDays = 366 }},
 	}
 
 	for _, tt := range tests {
@@ -145,4 +151,29 @@ func TestDuration_JSONRoundTrip(t *testing.T) {
 	out, err := json.Marshal(d)
 	require.NoError(t, err)
 	assert.Equal(t, `"1m30s"`, string(out))
+}
+
+func TestManager_AppliesUsageAndChannelOverrides(t *testing.T) {
+	store := &fakeStore{raw: map[string]json.RawMessage{
+		"usage.batch_size":      json.RawMessage(`250`),
+		"usage.flush_interval":  json.RawMessage(`"1s"`),
+		"usage.retain_days":     json.RawMessage(`30`),
+		"channel.health_window": json.RawMessage(`"10m"`),
+	}}
+	m := NewManager(store)
+	require.NoError(t, m.Reload(context.Background()))
+
+	s := m.Get()
+	assert.Equal(t, 250, s.Usage.BatchSize)
+	assert.Equal(t, time.Second, s.Usage.FlushInterval.Std())
+	assert.Equal(t, 30, s.Usage.RetainDays)
+	assert.Equal(t, 10*time.Minute, s.Channel.HealthWindow.Std())
+}
+
+func TestDefaultSettings_UsageDefaults(t *testing.T) {
+	s := DefaultSettings()
+	assert.Equal(t, 100, s.Usage.BatchSize)
+	assert.Equal(t, 500*time.Millisecond, s.Usage.FlushInterval.Std())
+	assert.Equal(t, 90, s.Usage.RetainDays)
+	assert.Equal(t, 5*time.Minute, s.Channel.HealthWindow.Std())
 }

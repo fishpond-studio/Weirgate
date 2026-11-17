@@ -11,6 +11,7 @@ type RouterConfig struct {
 	AI      *AIHandler
 	Channel *ChannelHandler
 	Rule    *RuleHandler
+	Usage   *UsageHandler
 	// Sessions authenticates /api/* requests.
 	SessionMiddleware func(http.Handler) http.Handler
 	// Tokens authenticates /v1/* requests.
@@ -65,6 +66,9 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	}
 	if cfg.Rule != nil {
 		cfg.Rule.RegisterRoutes(protected)
+	}
+	if cfg.Usage != nil {
+		cfg.Usage.RegisterRoutes(protected)
 	}
 	var apiHandler http.Handler = protected
 	if cfg.SessionRateLimit != nil {

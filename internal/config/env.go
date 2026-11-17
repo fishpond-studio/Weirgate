@@ -41,6 +41,9 @@ type Env struct {
 
 	LogLevel  string
 	LogFormat string
+
+	// DataDir holds local state such as usage fallback files.
+	DataDir string
 }
 
 // LoadEnv reads and validates configuration from the process environment.
@@ -63,6 +66,7 @@ func loadEnv(get func(string) string) (*Env, error) {
 		BootstrapAdminEmail: strings.ToLower(strings.TrimSpace(get("WEIRGATE_BOOTSTRAP_ADMIN_EMAIL"))),
 		LogLevel:            getOrDefault(get, "WEIRGATE_LOG_LEVEL", "info"),
 		LogFormat:           getOrDefault(get, "WEIRGATE_LOG_FORMAT", "json"),
+		DataDir:             getOrDefault(get, "WEIRGATE_DATA_DIR", "/var/lib/weirgate"),
 	}
 
 	var missing []string

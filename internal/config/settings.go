@@ -43,6 +43,16 @@ type Settings struct {
 		UsageSnapshotInterval   Duration `json:"usage_snapshot_interval"`
 		UsageSnapshotStaleAfter Duration `json:"usage_snapshot_stale_after"`
 	} `json:"rules"`
+
+	Channel struct {
+		HealthWindow Duration `json:"health_window"`
+	} `json:"channel"`
+
+	Usage struct {
+		BatchSize     int      `json:"batch_size"`
+		FlushInterval Duration `json:"flush_interval"`
+		RetainDays    int      `json:"retain_days"`
+	} `json:"usage"`
 }
 
 // Duration is a time.Duration that marshals as a Go duration string ("30s").
@@ -88,6 +98,10 @@ func DefaultSettings() Settings {
 	s.Relay.MaxRequestBodyBytes = 10 * 1024 * 1024
 	s.Rules.UsageSnapshotInterval = Duration(60 * time.Second)
 	s.Rules.UsageSnapshotStaleAfter = Duration(5 * time.Minute)
+	s.Channel.HealthWindow = Duration(5 * time.Minute)
+	s.Usage.BatchSize = 100
+	s.Usage.FlushInterval = Duration(500 * time.Millisecond)
+	s.Usage.RetainDays = 90
 	return s
 }
 
@@ -139,6 +153,18 @@ func (s *Settings) Validate() error {
 	}
 	if s.Rules.UsageSnapshotStaleAfter.Std() < 10*time.Second || s.Rules.UsageSnapshotStaleAfter.Std() > 24*time.Hour {
 		return errors.New("rules.usage_snapshot_stale_after must be between 10s and 24h")
+	}
+	if s.Channel.HealthWindow.Std() < time.Minute || s.Channel.HealthWindow.Std() > time.Hour {
+		return errors.New("channel.health_window must be between 1m and 1h")
+	}
+	if s.Usage.BatchSize < 1 || s.Usage.BatchSize > 1000 {
+		return errors.New("usage.batch_size must be between 1 and 1000")
+	}
+	if s.Usage.FlushInterval.Std() < 50*time.Millisecond || s.Usage.FlushInterval.Std() > 10*time.Second {
+		return errors.New("usage.flush_interval must be between 50ms and 10s")
+	}
+	if s.Usage.RetainDays < 7 || s.Usage.RetainDays > 365 {
+		return errors.New("usage.retain_days must be between 7 and 365")
 	}
 	return nil
 }
@@ -212,6 +238,10 @@ func (m *Manager) load(ctx context.Context) (*Settings, error) {
 		"relay.max_request_body_bytes":      &s.Relay.MaxRequestBodyBytes,
 		"rules.usage_snapshot_interval":     &s.Rules.UsageSnapshotInterval,
 		"rules.usage_snapshot_stale_after":  &s.Rules.UsageSnapshotStaleAfter,
+		"channel.health_window":             &s.Channel.HealthWindow,
+		"usage.batch_size":                  &s.Usage.BatchSize,
+		"usage.flush_interval":              &s.Usage.FlushInterval,
+		"usage.retain_days":                 &s.Usage.RetainDays,
 	}
 	for key, dst := range keys {
 		if err := apply(key, dst); err != nil {

@@ -665,6 +665,23 @@ func TestRetryDegradationUpstream5xxRedactionAndRules(t *testing.T) {
 	st := &AttemptState{RuleLeases: []RuleLease{&countingLease{released: &released}}}
 	st.ReleaseLeases()
 	assert.Equal(t, int32(1), released.Load())
+
+	// 6) Usage records: exactly one per attempted request; the retried request
+	// records the final channel and retry_count, and the fully failed request
+	// is recorded too. r-4 never reached an upstream (all candidates rejected
+	// by rules), so it must not produce a usage row.
+	logs := rec.all()
+	require.Len(t, logs, 3)
+	assert.Equal(t, "r-1", logs[0].RequestID)
+	assert.Equal(t, int64(3), logs[0].ChannelID, "record must name the last attempted channel")
+	assert.Equal(t, 1, logs[0].RetryCount)
+	assert.Equal(t, 200, logs[0].StatusCode)
+	assert.Equal(t, "r-2", logs[1].RequestID)
+	assert.Equal(t, 502, logs[1].StatusCode)
+	assert.Equal(t, 0, logs[1].RetryCount, "single-tier failure exhausts tiers without burning retry budget")
+	assert.NotEmpty(t, logs[1].UpstreamError)
+	assert.Equal(t, "r-3", logs[2].RequestID)
+	assert.Equal(t, 0, logs[2].RetryCount, "client 4xx must not retry")
 }
 
 func TestClaudePassthroughStreamTimeoutRetryAndErrorPaths(t *testing.T) {

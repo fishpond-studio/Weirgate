@@ -68,7 +68,8 @@ type Outcome struct {
 // UsageProvider supplies aggregated usage snapshot data for usage_percent rules.
 type UsageProvider interface {
 	// ChannelUsage returns current usage for the given dimensions and snapshot timestamp.
-	ChannelUsage(channelID int64, model, basis, period, timezone string, now time.Time) (used int64, updatedAt time.Time, ok bool)
+	// metric is "tokens" (prompt + completion) or "requests".
+	ChannelUsage(channelID int64, model, basis, period, metric, timezone string, now time.Time) (used int64, updatedAt time.Time, ok bool)
 }
 
 // Metrics captures rule execution metrics.

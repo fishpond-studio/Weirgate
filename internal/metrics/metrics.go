@@ -29,8 +29,10 @@ type Registry struct {
 	UsageRecords            prometheus.Counter
 	UsageDropped            prometheus.Counter
 	UsageFlush              *prometheus.CounterVec
+	UsageBatchSize          prometheus.Histogram
 	UsageFallback           prometheus.Counter
 	UsageAggregate          *prometheus.CounterVec
+	UsageSnapshotAge        prometheus.Gauge
 	NotifyTotal             *prometheus.CounterVec
 }
 
@@ -119,6 +121,12 @@ func New() *Registry {
 		Help: "Usage batch flushes by status.",
 	}, []string{"status"})
 
+	r.UsageBatchSize = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name:    "weirgate_usage_batch_size",
+		Help:    "Rows per usage batch insert.",
+		Buckets: []float64{1, 5, 10, 25, 50, 100, 250, 500, 1000},
+	})
+
 	r.UsageFallback = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "weirgate_usage_fallback_file_total",
 		Help: "Usage batches written to the fallback file.",
@@ -128,6 +136,11 @@ func New() *Registry {
 		Name: "weirgate_usage_aggregate_total",
 		Help: "Hourly aggregation runs by status.",
 	}, []string{"status"})
+
+	r.UsageSnapshotAge = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "weirgate_usage_snapshot_age_seconds",
+		Help: "Age of the usage_percent rule snapshot.",
+	})
 
 	r.NotifyTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "weirgate_notify_total",
@@ -139,10 +152,35 @@ func New() *Registry {
 		r.AuthToken, r.AuthSession, r.OIDCLogin, r.RateLimited,
 		r.ChannelCacheAge, r.ChannelRebuilds, r.SelectTotal, r.SelectNoChannel,
 		r.RuleFilter, r.RuleCooldownOpen, r.RuleConcurrencyInflight,
-		r.UsageRecords, r.UsageDropped, r.UsageFlush, r.UsageFallback, r.UsageAggregate,
+		r.UsageRecords, r.UsageDropped, r.UsageFlush, r.UsageBatchSize, r.UsageFallback, r.UsageAggregate, r.UsageSnapshotAge,
 		r.NotifyTotal,
 	)
 	return r
+}
+
+// UsageRecorded counts one enqueued usage record.
+func (r *Registry) UsageRecorded() { r.UsageRecords.Inc() }
+
+// UsageDroppedInc counts one record dropped because the queue was full.
+func (r *Registry) UsageDroppedInc() { r.UsageDropped.Inc() }
+
+// UsageFlushed counts one batch flush and observes its size.
+func (r *Registry) UsageFlushed(status string, batchSize int) {
+	r.UsageFlush.WithLabelValues(status).Inc()
+	r.UsageBatchSize.Observe(float64(batchSize))
+}
+
+// UsageFallbackInc counts one batch persisted to a fallback file.
+func (r *Registry) UsageFallbackInc() { r.UsageFallback.Inc() }
+
+// UsageAggregated counts one hourly aggregation run.
+func (r *Registry) UsageAggregated(status string) {
+	r.UsageAggregate.WithLabelValues(status).Inc()
+}
+
+// SetUsageSnapshotAge updates the usage_percent snapshot age gauge.
+func (r *Registry) SetUsageSnapshotAge(seconds float64) {
+	r.UsageSnapshotAge.Set(seconds)
 }
 
 // Handler returns the /metrics handler for this registry.

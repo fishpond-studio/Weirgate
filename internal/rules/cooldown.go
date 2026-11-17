@@ -239,6 +239,37 @@ func (cm *CooldownManager) IsCoolingDown(channelID int64, raw []byte, now time.T
 	return state.CoolingDown, state.IsProbe, nil
 }
 
+// IsCircuitOpen reports whether the channel's circuit is currently open,
+// without mutating state or claiming a half-open probe. It is a read-only
+// view for observability (the health snapshot), not an admission check.
+func (cm *CooldownManager) IsCircuitOpen(channelID int64, now time.Time) bool {
+	cm.mu.RLock()
+	st, ok := cm.states[channelID]
+	cm.mu.RUnlock()
+	if ok {
+		st.mu.Lock()
+		open := st.state == stateOpen && now.Before(st.cooldownUntil)
+		closed := st.state == stateClosed
+		st.mu.Unlock()
+		if open {
+			return true
+		}
+		if !closed {
+			return false
+		}
+	}
+	if cm.rdb == nil {
+		return false
+	}
+	key := fmt.Sprintf("rule:cooldown:%d", channelID)
+	val, err := cm.rdb.Get(context.Background(), key).Bytes()
+	if err != nil || len(val) == 0 {
+		return false
+	}
+	var data redisCooldownData
+	return json.Unmarshal(val, &data) == nil && now.Before(data.CooldownUntil)
+}
+
 // ReportOutcome updates circuit state based on the result of an upstream attempt.
 func (cm *CooldownManager) ReportOutcome(channelID int64, raw []byte, outcome Outcome, now time.Time) error {
 	return cm.ReportOutcomeForProbe(channelID, raw, outcome, now, 0)

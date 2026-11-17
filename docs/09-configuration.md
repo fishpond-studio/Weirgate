@@ -25,6 +25,7 @@
 | `WEIRGATE_BOOTSTRAP_ADMIN_EMAIL` | ✅ | — | 首个 admin 的邮箱；首次 OIDC 登录匹配后授 admin |
 | `WEIRGATE_LOG_LEVEL` | ❌ | `info` | `debug` / `info` / `warn` / `error` |
 | `WEIRGATE_LOG_FORMAT` | ❌ | `json` | `json` / `text` |
+| `WEIRGATE_DATA_DIR` | ❌ | `/var/lib/weirgate`（不存在且不可创建时回落 `./data`） | 本地数据目录；DB 故障时用量记录落盘到该目录下的 `usage-fallback-*.jsonl` |
 | `TELEGRAM_BOT_TOKEN` | ❌ | — | Telegram Bot Token |
 | `FEISHU_WEBHOOK_SECRET` | ❌ | — | 飞书签名密钥 |
 
@@ -205,6 +206,8 @@ func (m *Manager) Load(ctx context.Context) (*Settings, error) {
 | `non_stream_timeout` | `[10s, 3600s]` |
 | `stream_idle_timeout` | `[10s, 600s]` |
 | `usage.retain_days` | `[7, 365]` |
+| `usage.batch_size` | `[1, 1000]` |
+| `usage.flush_interval` | `[50ms, 10s]` |
 | `error_rate_threshold` | `(0, 1]` |
 
 校验失败时**拒绝加载，保留旧配置**，并记录错误日志。
@@ -344,3 +347,4 @@ func (d Duration) MarshalJSON() ([]byte, error) {
 | 2026-11-05 | 初稿（工程版：ADMIN_TOKEN、无 OIDC） |
 | 2026-11-05 | 收敛：移除 ADMIN_TOKEN，加入 OIDC/SESSION/PUBLIC_BASE_URL/TRUST_PROXY；配置项补规则引擎、OIDC 启动行为、热更新边界 |
 | 2026-11-06 | 新增 `relay.non_stream_timeout`（默认 5m），将非流式响应体读取超时与 `stream_idle_timeout` 解耦 |
+| 2026-11-18 | M5：新增 `WEIRGATE_DATA_DIR`（用量落盘兜底目录）；`usage.batch_size` / `usage.flush_interval` / `usage.retain_days` 与 `channel.health_window` 接入热更新快照，补充取值范围 |

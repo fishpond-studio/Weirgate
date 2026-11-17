@@ -369,6 +369,7 @@ func upstreamModel(ch *Channel, publicModel string) string {
 | `baseline` | 正整数 | `basis=custom` 时必填，单位与 `metric` 一致 |
 
 **状态来源**：`usage` 包的聚合任务每 60 秒按 `(channel, model, period, timezone)` 汇总并写入进程内快照；规则判定只读快照。`basis=channel_model` 时使用当前请求的模型名。快照超过 5 分钟未刷新时，该规则**放行并告警**（fail-open），避免统计故障导致全渠道熔断。
+`metric=tokens`（默认）统计 `prompt_tokens + completion_tokens`；`metric=requests` 统计请求数。快照维度与刷新细节见 [07-usage-stats.md](07-usage-stats.md#4-为规则引擎提供用量快照)。
 
 **concurrency**
 
@@ -571,3 +572,4 @@ for tier := 0; tier <= maxTier; tier++ {
 | 2026-11-08 | 第二轮审核修复：探测绑定请求身份、多条冷却规则合并判定、合并并发规则保留 queue、租约不按时间清理、输出预算准入与转发共用、工具定义计入 prompt 估算 |
 | 2026-11-08 | 第三轮审核修复：输出预算写入透传与 Gemini 请求、冷却上报评估全部规则、探测身份校验覆盖成功/失败、多条 context 规则共用最终预算、被拒绝的获取不再续期 Redis 键 |
 | 2026-11-08 | 第四轮审核修复：冷却规则改为逐条独立记账（不按字段合并）、探测取消后空闲半开态忽略旧结果、`max_completion_tokens` 优先且 `null` 视为未指定、并发租约改为每 member 独立过期 + 心跳只续自己 |
+| 2026-11-18 | M5：`usage_percent` 快照与渠道健康快照由 `usage` 包真实供给；补充 metric 维度说明 |

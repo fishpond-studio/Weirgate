@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/fishpond-studio/Weirgate/internal/rules"
 	"github.com/fishpond-studio/Weirgate/internal/store/postgres"
 	"github.com/fishpond-studio/Weirgate/internal/store/redisstore"
+	"github.com/fishpond-studio/Weirgate/internal/usage"
 	"github.com/fishpond-studio/Weirgate/internal/webdist"
 	"github.com/fishpond-studio/Weirgate/migrations"
 )
@@ -129,10 +131,49 @@ func run() error {
 		StaleAfter: settings.Get().Rules.UsageSnapshotStaleAfter.Std(),
 	})
 
+	dataDir := resolveDataDir(env.DataDir, logger)
+
+	recorder := usage.NewRecorder(store, usage.RecorderOptions{
+		BatchSize:     func() int { return settings.Get().Usage.BatchSize },
+		FlushInterval: func() time.Duration { return settings.Get().Usage.FlushInterval.Std() },
+		FallbackDir:   dataDir,
+		Logger:        logger,
+		Metrics:       reg,
+	})
+	recorder.RecoverFallback(ctx)
+
+	usageProvider := usage.NewProvider(store, channelCache.Get, logger, reg, nil)
+	ruleEngine.SetUsageProvider(usageProvider)
+
+	aggregator := usage.NewAggregator(store, logger, reg, nil)
+	partitions := usage.NewPartitionManager(store, func() int { return settings.Get().Usage.RetainDays }, logger, nil)
+	partitions.Ensure(ctx)
+	health := usage.NewHealthSnapshot(store, ruleEngine, func() time.Duration { return settings.Get().Channel.HealthWindow.Std() }, logger, nil)
+
+	usageCtx, cancelUsage := context.WithCancel(context.Background())
+	defer cancelUsage()
+	var usageJobs sync.WaitGroup
+	usageJobs.Add(4)
+	go func() {
+		defer usageJobs.Done()
+		usageProvider.Run(usageCtx, func() time.Duration { return settings.Get().Rules.UsageSnapshotInterval.Std() })
+	}()
+	go func() { defer usageJobs.Done(); aggregator.Run(usageCtx) }()
+	go func() { defer usageJobs.Done(); partitions.Run(usageCtx) }()
+	go func() { defer usageJobs.Done(); health.Run(usageCtx) }()
+
+	// The recorder shuts down separately so completed requests can still
+	// enqueue during the HTTP drain; it is flushed after srv.Shutdown.
+	recorderCtx, cancelRecorder := context.WithCancel(context.Background())
+	defer cancelRecorder()
+	recorderDone := make(chan struct{})
+	go func() { defer close(recorderDone); recorder.Run(recorderCtx) }()
+
 	rly := relay.New(relay.Config{
 		Cache:    channelCache.Get,
 		Settings: settings.Get,
 		Rules:    relay.NewRuleEngineAdapter(ruleEngine),
+		Recorder: usage.RelayRecorder{Recorder: recorder},
 		Logger:   logger,
 	})
 
@@ -157,12 +198,14 @@ func run() error {
 			Tester:    rly,
 			Cache:     channelCache,
 			Models:    store,
+			Health:    health,
 		},
 		Rule: &httpapi.RuleHandler{
 			Rules:    store,
 			Channels: store,
 			Cache:    channelCache,
 		},
+		Usage:             &httpapi.UsageHandler{Usage: store},
 		SessionMiddleware: httpapi.SessionMiddleware(sessions),
 		TokenMiddleware:   httpapi.AuthMiddleware(authenticator),
 		TokenRateLimit:    httpapi.RateLimitByToken(limiter, rateCfg),
@@ -210,9 +253,31 @@ func run() error {
 		logger.Error("http shutdown", "err", err)
 	}
 
+	// Flush usage after the HTTP drain so no completed request is lost.
+	cancelRecorder()
+	<-recorderDone
+	cancelUsage()
+	usageJobs.Wait()
+
 	cancel()
 	logger.Info("shutdown complete")
 	return nil
+}
+
+// resolveDataDir prefers the configured directory; when it cannot be created
+// (e.g. non-root local runs) it falls back to ./data so usage fallback still
+// works instead of silently losing batches.
+func resolveDataDir(dir string, logger *slog.Logger) string {
+	if err := os.MkdirAll(dir, 0o755); err == nil {
+		return dir
+	}
+	fallback := "data"
+	if err := os.MkdirAll(fallback, 0o755); err != nil {
+		logger.Error("no usable data dir, usage fallback disabled", "configured", dir, "err", err)
+		return ""
+	}
+	logger.Warn("data dir not writable, using ./data", "configured", dir)
+	return fallback
 }
 
 // staticHandler serves the embedded frontend build when present.

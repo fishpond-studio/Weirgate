@@ -34,6 +34,7 @@ type ChannelHandler struct {
 	Tester    ChannelTester
 	Cache     CacheNotifier
 	Models    ModelLister
+	Health    HealthReporter
 }
 
 // Cipher encrypts channel API keys.
@@ -54,6 +55,11 @@ type ChannelTester interface {
 // CacheNotifier asks the channel cache to rebuild.
 type CacheNotifier interface {
 	NotifyChange()
+}
+
+// HealthReporter reports the current health label for a channel.
+type HealthReporter interface {
+	Health(channelID int64) string
 }
 
 // RegisterRoutes mounts channel endpoints on mux.
@@ -78,6 +84,7 @@ type channelView struct {
 	Priority     int64             `json:"priority"`
 	Weight       int               `json:"weight"`
 	Status       int               `json:"status"`
+	Health       string            `json:"health"`
 	CreatedAt    string            `json:"created_at"`
 	UpdatedAt    string            `json:"updated_at"`
 	CanEdit      bool              `json:"can_edit"`
@@ -85,7 +92,7 @@ type channelView struct {
 	ModelMapping map[string]string `json:"model_mapping,omitempty"`
 }
 
-func newChannelView(rec *channel.Record, viewer *auth.User) channelView {
+func (h *ChannelHandler) newChannelView(rec *channel.Record, viewer *auth.User) channelView {
 	v := channelView{
 		ID:        rec.ID,
 		OwnerID:   rec.OwnerID,
@@ -96,9 +103,13 @@ func newChannelView(rec *channel.Record, viewer *auth.User) channelView {
 		Priority:  rec.Priority,
 		Weight:    rec.Weight,
 		Status:    rec.Status,
+		Health:    "unknown",
 		CreatedAt: rec.CreatedAt.UTC().Format(time.RFC3339),
 		UpdatedAt: rec.UpdatedAt.UTC().Format(time.RFC3339),
 		CanEdit:   canEditChannel(viewer, rec.OwnerID),
+	}
+	if h.Health != nil {
+		v.Health = h.Health.Health(rec.ID)
 	}
 	if canEditChannel(viewer, rec.OwnerID) {
 		v.BaseURL = rec.BaseURL
@@ -149,7 +160,7 @@ func (h *ChannelHandler) list(w http.ResponseWriter, r *http.Request) {
 
 	items := make([]channelView, 0, len(records))
 	for _, rec := range records {
-		items = append(items, newChannelView(rec, viewer))
+		items = append(items, h.newChannelView(rec, viewer))
 	}
 	writeAdminOK(w, map[string]any{
 		"items":     items,
@@ -232,7 +243,7 @@ func (h *ChannelHandler) create(w http.ResponseWriter, r *http.Request) {
 	h.Cache.NotifyChange()
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"success": true,
-		"data":    newChannelView(rec, viewer),
+		"data":    h.newChannelView(rec, viewer),
 	})
 }
 
@@ -257,7 +268,7 @@ func (h *ChannelHandler) get(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to load channel")
 		return
 	}
-	writeAdminOK(w, newChannelView(rec, viewer))
+	writeAdminOK(w, h.newChannelView(rec, viewer))
 }
 
 type updateChannelRequest struct {
@@ -345,7 +356,7 @@ func (h *ChannelHandler) update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.Cache.NotifyChange()
-	writeAdminOK(w, newChannelView(rec, viewer))
+	writeAdminOK(w, h.newChannelView(rec, viewer))
 }
 
 func (h *ChannelHandler) remove(w http.ResponseWriter, r *http.Request) {
@@ -385,7 +396,7 @@ func (h *ChannelHandler) remove(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.Cache.NotifyChange()
-	writeAdminOK(w, newChannelView(rec, viewer))
+	writeAdminOK(w, h.newChannelView(rec, viewer))
 }
 
 type testChannelRequest struct {
