@@ -589,6 +589,8 @@ func (a *Adaptor) SetHeaders(h http.Header, apiKey string, stream bool) {
 
 **不支持**：`Seed`、`PresencePenalty`、`FrequencyPenalty`、`ResponseFormat`。入口带了这些字段且目标是 Gemini 时返回 400 `invalid_request`，不静默丢弃。
 
+**消息角色交替与首条约束**：Gemini 要求 `contents` 以 `role="user"` 开头且 `user` / `model` 交替。`CanonToGeminiRequest` 除合并连续同角色消息外，若首条消息为 `model`（例如来自 assistant prefill），会自动前置一条空文本的 `user` 消息，避免被 Gemini 上游 400 拒绝。
+
 ### 8.3 Gemini → canon 响应
 
 ```json
@@ -715,3 +717,4 @@ type UpstreamError struct {
 |---|---|
 | 2026-11-05 | 初稿（工程版：同协议适配，不做互转） |
 | 2026-11-05 | 收敛：canon 中间表示、OpenAI/Claude/Gemini 三上游、完整互转矩阵、透传快路径、错误归一化 |
+| 2026-11-06 | 补充 `CanonToGeminiRequest` 对首条 `model` 消息（assistant prefill）前置空 `user` 的归一化规则 |

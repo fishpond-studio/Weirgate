@@ -19,6 +19,8 @@ import (
 
 	"github.com/fishpond-studio/Weirgate/internal/channel"
 	"github.com/fishpond-studio/Weirgate/internal/config"
+	"github.com/fishpond-studio/Weirgate/internal/rules"
+	"github.com/fishpond-studio/Weirgate/protocol/canon"
 )
 
 type flushRecorder struct {
@@ -431,12 +433,19 @@ func TestStreamScenarios_AllEndReasonsHugeChunkAndCrossProtocol(t *testing.T) {
 	)
 
 	settings := config.DefaultSettings()
-	settings.Relay.StreamIdleTimeout = config.Duration(80 * time.Millisecond)
 
 	rec := &memRecorder{}
 	rly := New(Config{
 		Cache:    func() *channel.Cache { return cache },
 		Settings: func() *config.Settings { return &settings },
+		Recorder: rec,
+	})
+
+	idleSettings := config.DefaultSettings()
+	idleSettings.Relay.StreamIdleTimeout = config.Duration(80 * time.Millisecond)
+	rlyIdle := New(Config{
+		Cache:    func() *channel.Cache { return cache },
+		Settings: func() *config.Settings { return &idleSettings },
 		Recorder: rec,
 	})
 
@@ -491,7 +500,7 @@ func TestStreamScenarios_AllEndReasonsHugeChunkAndCrossProtocol(t *testing.T) {
 	// 7) Idle timeout mid-stream -> error, and MUST NOT retry Tier 1 (channel 8) because writing already started!
 	fw7 := newFlushRecorder()
 	r7 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"idle-stream","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
-	rly.ServeOpenAIChat(fw7, r7, CallerMeta{RequestID: "s-7"})
+	rlyIdle.ServeOpenAIChat(fw7, r7, CallerMeta{RequestID: "s-7"})
 	assert.Equal(t, "7", fw7.Header().Get("X-Weirgate-Channel"))
 	assert.Equal(t, "1", fw7.Header().Get("X-Weirgate-Attempts"))
 
@@ -780,4 +789,196 @@ func TestClaudePassthroughStreamTimeoutRetryAndErrorPaths(t *testing.T) {
 	failRes := rly.TestChannel(context.Background(), failCh, "", "")
 	assert.False(t, failRes.OK)
 	assert.NotNil(t, failRes.Error)
+}
+
+func TestBuildRuleMeta_EstimatesFromParsedContent(t *testing.T) {
+	t.Parallel()
+
+	chat := &canon.ChatRequest{
+		Model: "gpt-4o",
+		Messages: []canon.Message{{
+			Role:    canon.RoleUser,
+			Content: []canon.ContentBlock{canon.TextBlock("hi")},
+		}},
+	}
+	chatCtx := &RequestContext{
+		Capability: CapabilityChat,
+		CanonChat:  chat,
+		RawBody:    []byte(`{"model":"gpt-4o",` + strings.Repeat(" ", 22*1024) + `"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	meta := buildRuleMeta(chatCtx, 4096)
+	assert.False(t, meta.MaxOutputTokensSet, "an omitted max_tokens must not be reported as set")
+	assert.Less(t, meta.EstimatedPromptTokens, 100, "22KB of JSON whitespace must not become prompt tokens")
+	assert.Equal(t, rules.CapabilityChat, meta.Capability)
+
+	// An explicit max_tokens is forwarded as set.
+	maxTok := 512
+	chat.MaxTokens = &maxTok
+	meta = buildRuleMeta(chatCtx, 4096)
+	assert.True(t, meta.MaxOutputTokensSet)
+	assert.Equal(t, 512, meta.MaxOutputTokens)
+
+	// Embeddings reserve no output budget.
+	embCtx := &RequestContext{
+		Capability: CapabilityEmbeddings,
+		CanonEmbed: &canon.EmbeddingRequest{Model: "text-embedding-3-small", Inputs: []string{"hello"}},
+	}
+	embMeta := buildRuleMeta(embCtx, 4096)
+	assert.Equal(t, rules.CapabilityEmbeddings, embMeta.Capability)
+	assert.False(t, embMeta.MaxOutputTokensSet)
+	assert.Greater(t, embMeta.EstimatedPromptTokens, 0)
+}
+
+// [Round 2 #5] Tool definitions are model input and must count toward the
+// prompt estimate.
+func TestRound2_ToolDefinitionsCountTowardPrompt(t *testing.T) {
+	t.Parallel()
+
+	hugeSchema := json.RawMessage(`{"type":"object","properties":{"q":{"type":"string","description":"` +
+		strings.Repeat("x", 170*1024) + `"}}}`)
+	req := &canon.ChatRequest{
+		Model: "gpt-4o",
+		Messages: []canon.Message{{
+			Role:    canon.RoleUser,
+			Content: []canon.ContentBlock{canon.TextBlock("hi")},
+		}},
+		Tools: []canon.Tool{{
+			Name:        "search",
+			Description: "look things up",
+			InputSchema: hugeSchema,
+		}},
+	}
+	est := estimateChatPromptTokens(req)
+	assert.Greater(t, est, 1000, "a 170KB tool schema must be reflected in the prompt estimate")
+
+	// A short request with no tools stays small.
+	bare := &canon.ChatRequest{
+		Model: "gpt-4o",
+		Messages: []canon.Message{{
+			Role:    canon.RoleUser,
+			Content: []canon.ContentBlock{canon.TextBlock("hi")},
+		}},
+	}
+	assert.Less(t, estimateChatPromptTokens(bare), 100)
+}
+
+// [Round 2 #4] Admission and forwarding must agree on the output budget.
+func TestRound2_OutputBudgetSharedByAdmissionAndForwarding(t *testing.T) {
+	t.Parallel()
+
+	var gotMaxTokens int64 = -1
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		gotMaxTokens = gjson.GetBytes(body, "max_tokens").Int()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"id":"msg_x","type":"message","role":"assistant","model":"claude-sonnet-4-6",
+			"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
+			"usage":{"input_tokens":3,"output_tokens":1}
+		}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	ch := &channel.Channel{
+		ID: 900, Type: channel.ProtocolClaude, BaseURL: srv.URL + "/v1",
+		APIKey: "k", Models: []string{"claude-alias"},
+		ModelMapping: map[string]string{"claude-alias": "claude-sonnet-4-6"},
+		Priority:     10, Status: 1,
+	}
+	cache := buildTestCache(ch)
+
+	settings := config.DefaultSettings()
+	settings.Relay.DefaultMaxOutputTokens = 64
+
+	engine := rules.NewEngine(rules.Config{Now: time.Now})
+	rly := New(Config{
+		Cache:    func() *channel.Cache { return cache },
+		Settings: func() *config.Settings { return &settings },
+		Rules:    NewRuleEngineAdapter(engine),
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
+		"model":"claude-alias","messages":[{"role":"user","content":"hi"}]
+	}`))
+	rly.ServeOpenAIChat(w, req, CallerMeta{RequestID: "budget"})
+
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	assert.Equal(t, int64(64), gotMaxTokens, "forwarding must use the same global default admission resolved")
+}
+
+// [Round 3 #1] The resolved output budget must reach every upstream protocol,
+// including the OpenAI passthrough path and Gemini.
+func TestRound3_OutputBudgetReachesAllUpstreams(t *testing.T) {
+	t.Parallel()
+
+	type capture struct {
+		maxTokens int64
+		hits      int32
+	}
+
+	newUpstream := func(c *capture, isGemini bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			atomic.AddInt32(&c.hits, 1)
+			if isGemini {
+				c.maxTokens = gjson.GetBytes(body, "generationConfig.maxOutputTokens").Int()
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"responseId":"g","modelVersion":"gemini-2.5-pro","candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}`)
+				return
+			}
+			c.maxTokens = gjson.GetBytes(body, "max_tokens").Int()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"o","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`)
+		}))
+	}
+
+	cases := []struct {
+		name     string
+		typ      channel.Protocol
+		models   []string
+		isGemini bool
+		path     string
+	}{
+		{name: "openai passthrough", typ: channel.ProtocolOpenAI, models: []string{"oa-model"}, path: "/v1/chat/completions"},
+		{name: "gemini", typ: channel.ProtocolGemini, models: []string{"gem-model"}, isGemini: true, path: "/v1/chat/completions"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			c := &capture{}
+			srv := newUpstream(c, tc.isGemini)
+			t.Cleanup(srv.Close)
+
+			base := srv.URL + "/v1"
+			if tc.isGemini {
+				base = srv.URL + "/v1beta"
+			}
+			ch := &channel.Channel{
+				ID: 950, Type: tc.typ, BaseURL: base, APIKey: "k",
+				Models: tc.models, Priority: 10, Status: 1,
+			}
+			cache := buildTestCache(ch)
+
+			settings := config.DefaultSettings()
+			settings.Relay.DefaultMaxOutputTokens = 64
+
+			rly := New(Config{
+				Cache:    func() *channel.Cache { return cache },
+				Settings: func() *config.Settings { return &settings },
+			})
+
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(
+				`{"model":"`+tc.models[0]+`","messages":[{"role":"user","content":"hi"}]}`))
+			rly.ServeOpenAIChat(w, req, CallerMeta{RequestID: "budget-" + tc.name})
+
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.Equal(t, int32(1), atomic.LoadInt32(&c.hits))
+			assert.Equal(t, int64(64), c.maxTokens,
+				"the resolved budget must be written into the upstream request")
+		})
+	}
 }

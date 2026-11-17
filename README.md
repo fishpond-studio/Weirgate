@@ -71,14 +71,14 @@
 
 ## 当前状态
 
-已完成 **M1（骨架）**、**M2（调度）** 与 **M3（协议互转与流式转发）**，M4 起尚未开始。
+已完成 **M1（骨架）**、**M2（调度）**、**M3（协议互转与流式转发）** 与 **M4（六类规则引擎与状态上报）**，M5 起尚未开始。
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
 | M1 骨架 | 配置、迁移、OIDC 登录（含 JWKS 验签）、Token 鉴权、限流、`/metrics` | ✅ |
 | M2 调度 | 渠道/规则 CRUD、abilities 同步、渠道缓存、加权调度、模型映射、审计 | ✅ |
 | M3 互转 | canon 中间表示、OpenAI/Claude/Gemini 六方向转换、流式互转与结局分类 | ✅ |
-| M4 规则引擎 | 六类规则的判定与状态上报 | ⬜ |
+| M4 规则引擎 | 六类规则判定（时段/拒绝/上下文/用量/并发/冷却）、租约释放、状态上报 | ✅ |
 | M5 统计 | 用量落库、预聚合、查询 API | ⬜ |
 | M6 前端 | Vue3 管理面板 | ⬜ |
 | M7 上线 | 通知、部署、监控 | ⬜ |
@@ -127,6 +127,7 @@ internal/cryptox/      AES-256-GCM、SHA-256 token
 internal/httpapi/      路由、中间件、handler、OIDC
 internal/metrics/      Prometheus 收集器
 internal/relay/        请求编排、三类上游适配器、同协议透传、流式转发与重试降级
+internal/rules/        六类渠道准入规则引擎（时段、拒绝、上下文、用量百分比、并发排队、冷却退避）
 internal/store/        postgres / redis 原语
 protocol/              独立 module：dto / canon / convert（六方向互转与黄金用例）
 migrations/            内嵌的 SQL 迁移

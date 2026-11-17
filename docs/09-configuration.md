@@ -123,6 +123,7 @@ CREATE TABLE settings (
 | `relay.default_max_output_tokens` | int | `4096` | ✅ | 转 Claude 上游时 `max_tokens` 缺省值 |
 | `relay.upstream_connect_timeout` | duration | `10s` | ✅ | 连接上游超时 |
 | `relay.upstream_first_byte_timeout` | duration | `30s` | ✅ | 首字节超时 |
+| `relay.non_stream_timeout` | duration | `5m` | ✅ | 非流式响应体（chat / embeddings）读取空闲超时，与 `stream_idle_timeout` 解耦 |
 | `relay.stream_idle_timeout` | duration | `60s` | ✅ | 流空闲超时 |
 | `relay.max_request_body_bytes` | int | `10485760` | ✅ | 请求体上限（10MB） |
 | `channel.cache_sync_interval` | duration | `30s` | ❌ 需重启 | 渠道缓存重建间隔（ticker 启动时固定） |
@@ -201,6 +202,7 @@ func (m *Manager) Load(ctx context.Context) (*Settings, error) {
 | `admin_per_minute` | `> 0` |
 | `session_ttl` | `[1h, 720h]` |
 | `upstream_connect_timeout` | `[1s, 60s]` |
+| `non_stream_timeout` | `[10s, 3600s]` |
 | `stream_idle_timeout` | `[10s, 600s]` |
 | `usage.retain_days` | `[7, 365]` |
 | `error_rate_threshold` | `(0, 1]` |
@@ -341,3 +343,4 @@ func (d Duration) MarshalJSON() ([]byte, error) {
 |---|---|
 | 2026-11-05 | 初稿（工程版：ADMIN_TOKEN、无 OIDC） |
 | 2026-11-05 | 收敛：移除 ADMIN_TOKEN，加入 OIDC/SESSION/PUBLIC_BASE_URL/TRUST_PROXY；配置项补规则引擎、OIDC 启动行为、热更新边界 |
+| 2026-11-06 | 新增 `relay.non_stream_timeout`（默认 5m），将非流式响应体读取超时与 `stream_idle_timeout` 解耦 |

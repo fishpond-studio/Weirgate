@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/fishpond-studio/Weirgate/internal/channel"
+	"github.com/fishpond-studio/Weirgate/internal/rules"
 	"github.com/fishpond-studio/Weirgate/protocol/canon"
 )
 
@@ -55,7 +56,12 @@ type AttemptState struct {
 	UpstreamURL   string
 	StartedAt     time.Time
 	RuleLeases    []RuleLease
-	Err           *GatewayError
+	// ProbeID is non-zero when this attempt is the half-open cooldown probe.
+	ProbeID uint64
+	// OutputBudget is the output-token budget resolved at admission; forwarding
+	// uses this exact value so admission and forwarding cannot disagree.
+	OutputBudget int
+	Err          *GatewayError
 }
 
 // ReleaseLeases releases all rule leases acquired for this attempt.
@@ -109,10 +115,18 @@ type RuleLease interface {
 
 // RuleRequestMeta summarizes a request for rule admission checks.
 type RuleRequestMeta struct {
-	Model           string
-	IsStream        bool
-	RawBodyBytes    int
-	MaxOutputTokens int
+	Model                 string
+	IsStream              bool
+	RawBodyBytes          int
+	EstimatedPromptTokens int
+	Capability            rules.Capability
+	// MaxOutputTokens is only meaningful when MaxOutputTokensSet is true, so the
+	// channel rule's default applies when the caller omitted it.
+	MaxOutputTokens    int
+	MaxOutputTokensSet bool
+	// GlobalDefaultMaxOutputTokens is the last-resort output budget, used when
+	// neither the caller nor the channel rule specifies one.
+	GlobalDefaultMaxOutputTokens int
 }
 
 // RuleDecision is the admission result returned by RuleEngine.Check.
@@ -121,6 +135,13 @@ type RuleDecision struct {
 	HardReject bool
 	Error      *GatewayError
 	Leases     []RuleLease
+	// IsProbe marks a request admitted as a half-open cooldown probe.
+	IsProbe bool
+	// ProbeID identifies the admission for probe ownership.
+	ProbeID uint64
+	// OutputBudget is the resolved output-token budget used for admission; the
+	// forwarding path must use the same value.
+	OutputBudget int
 }
 
 // AttemptOutcome reports the result of an upstream attempt back to RuleEngine.

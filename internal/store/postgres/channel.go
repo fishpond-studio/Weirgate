@@ -17,7 +17,7 @@ func (s *Store) CreateChannel(ctx context.Context, p channel.CreateParams) (*cha
 	if err != nil {
 		return nil, fmt.Errorf("begin create channel: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	mapping, err := marshalMapping(p.ModelMapping)
 	if err != nil {
@@ -67,7 +67,7 @@ func (s *Store) UpdateChannel(ctx context.Context, id int64, p channel.UpdatePar
 	if err != nil {
 		return nil, fmt.Errorf("begin update channel: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	current, err := loadChannelForUpdate(ctx, tx, id)
 	if err != nil {
@@ -146,7 +146,7 @@ func (s *Store) DisableChannel(ctx context.Context, id int64, audit channel.Audi
 	if err != nil {
 		return nil, fmt.Errorf("begin disable channel: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	current, err := loadChannelForUpdate(ctx, tx, id)
 	if err != nil {
@@ -200,7 +200,7 @@ func (s *Store) ListRecords(ctx context.Context, f channel.Filter) ([]*channel.R
 	if err != nil {
 		return nil, 0, fmt.Errorf("list channels: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var out []*channel.Record
 	for rows.Next() {

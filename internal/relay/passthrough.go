@@ -27,14 +27,18 @@ func canPassthroughChat(reqCtx *RequestContext, ch *channel.Channel) bool {
 }
 
 // buildPassthroughChatBody rewrites only the minimum required fields (upstream
-// model name, OpenAI default tool types, stream usage flag) while keeping
-// unknown vendor extension fields untouched.
-func buildPassthroughChatBody(reqCtx *RequestContext, upstreamModel string) ([]byte, error) {
+// model name, resolved output budget, OpenAI default tool types, stream usage
+// flag) while keeping unknown vendor extension fields untouched.
+//
+// outputBudget is the value admission reserved for this request; when it is
+// positive it is written into the upstream body so the upstream cannot generate
+// more than the context limit allowed for.
+func buildPassthroughChatBody(reqCtx *RequestContext, upstreamModel string, outputBudget int) ([]byte, error) {
 	switch reqCtx.EntryProtocol {
 	case EntryOpenAI:
-		return convert.RewriteOpenAIPassthrough(reqCtx.RawBody, upstreamModel, reqCtx.IsStream)
+		return convert.RewriteOpenAIPassthrough(reqCtx.RawBody, upstreamModel, reqCtx.IsStream, outputBudget)
 	case EntryAnthropic:
-		return convert.RewriteClaudePassthrough(reqCtx.RawBody, upstreamModel)
+		return convert.RewriteClaudePassthrough(reqCtx.RawBody, upstreamModel, outputBudget)
 	default:
 		return nil, &GatewayError{
 			Code:    "conversion_error",

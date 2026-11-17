@@ -150,34 +150,36 @@
 
 ### M4 规则引擎：六类规则 + 状态上报
 
+**状态：已完成**（六类规则判定、租约管理、Redis 并发/冷却状态、内存降级、UsageProvider 接口与 fail-open 容错、指标记录与测试覆盖 92.6% 全部落地）
+
 **目标**：准入过滤、并发/冷却 Redis 状态、用量快照、规则变更审计。
 
-| 任务 | 产出 |
-|---|---|
-| `time_window` | 时段判定、时区、跨天 |
-| `context_limit` | token 预估、硬拒绝 |
-| `reject` | 手动开关、到期 |
-| `usage_percent` | 可配置基准、60s 快照、fail-open |
-| `concurrency` | Redis INCR/DECR、排队/拒绝、本地降级 |
-| `cooldown` | 连续失败/失败率、半开、退避 |
-| 租约管理 | 任意路径释放 |
-| 结果上报 | `client_gone` 不计失败 |
-| 通知事件 | 发出 cooldown / rule_trigger 事件（IM 实现在 M7） |
+| 任务 | 产出 | 状态 |
+|---|---|---|
+| `time_window` | 时段判定、时区、跨天 | ✅ |
+| `context_limit` | token 预估、硬拒绝 | ✅ |
+| `reject` | 手动开关、到期 | ✅ |
+| `usage_percent` | 可配置基准、60s 快照、fail-open | ✅ |
+| `concurrency` | Redis INCR/DECR、排队/拒绝、本地降级 | ✅ |
+| `cooldown` | 连续失败/失败率、半开、退避 | ✅ |
+| 租约管理 | 任意路径释放 | ✅ |
+| 结果上报 | `client_gone` 不计失败 | ✅ |
+| 通知事件 | 发出 cooldown / rule_trigger 事件（IM 实现在 M7） | ⏳ 随 M7 |
 
-> **依赖说明**：`usage_percent` 的统计快照由 M5 提供。M4 先实现规则判定与 `UsageProvider` 接口；在 M5 完成前，provider 返回 `ok=false`，规则按 fail-open 放行。M5 完成后接入真实快照。
+> **依赖说明**：`usage_percent` 的统计快照由 M5 提供。M4 已实现规则判定与 `UsageProvider` 接口；在 M5 完成前，provider 返回 `ok=false`，规则按 fail-open 放行。M5 完成后接入真实快照。
 
 **验收标准**
 
-- [ ] 六类规则各自有单元测试
-- [ ] 并发压测下不超上限，租约无泄漏
-- [ ] 冷却触发/恢复/半开行为正确
-- [ ] `client_gone` 不触发冷却
-- [ ] `usage_percent` 三种基准都正确（M5 完成后接入真实快照）
-- [ ] 快照过期时 fail-open 并告警
-- [ ] Redis 停机时并发规则降级为本地计数，请求仍能通过
-- [ ] 规则变更写审计；普通用户不能改他人渠道规则
-- [ ] 规则跳过不消耗重试次数
-- [ ] `rules` 覆盖率 ≥ 85%，`-race` 通过
+- [x] 六类规则各自有单元测试
+- [x] 并发压测下不超上限，租约无泄漏
+- [x] 冷却触发/恢复/半开行为正确
+- [x] `client_gone` 不触发冷却
+- [x] `usage_percent` 三种基准都正确（M5 完成后接入真实快照）
+- [x] 快照过期时 fail-open 并告警
+- [x] Redis 停机时并发规则降级为本地计数，请求仍能通过
+- [x] 规则变更写审计；普通用户不能改他人渠道规则
+- [x] 规则跳过不消耗重试次数
+- [x] `rules` 覆盖率 ≥ 85%（实测 92.6%），`-race` 通过
 
 ---
 

@@ -34,9 +34,15 @@ type Settings struct {
 		DefaultMaxOutputTokens   int      `json:"default_max_output_tokens"`
 		UpstreamConnectTimeout   Duration `json:"upstream_connect_timeout"`
 		UpstreamFirstByteTimeout Duration `json:"upstream_first_byte_timeout"`
+		NonStreamTimeout         Duration `json:"non_stream_timeout"`
 		StreamIdleTimeout        Duration `json:"stream_idle_timeout"`
 		MaxRequestBodyBytes      int64    `json:"max_request_body_bytes"`
 	} `json:"relay"`
+
+	Rules struct {
+		UsageSnapshotInterval   Duration `json:"usage_snapshot_interval"`
+		UsageSnapshotStaleAfter Duration `json:"usage_snapshot_stale_after"`
+	} `json:"rules"`
 }
 
 // Duration is a time.Duration that marshals as a Go duration string ("30s").
@@ -77,12 +83,15 @@ func DefaultSettings() Settings {
 	s.Relay.DefaultMaxOutputTokens = 4096
 	s.Relay.UpstreamConnectTimeout = Duration(10 * time.Second)
 	s.Relay.UpstreamFirstByteTimeout = Duration(30 * time.Second)
+	s.Relay.NonStreamTimeout = Duration(5 * time.Minute)
 	s.Relay.StreamIdleTimeout = Duration(60 * time.Second)
 	s.Relay.MaxRequestBodyBytes = 10 * 1024 * 1024
+	s.Rules.UsageSnapshotInterval = Duration(60 * time.Second)
+	s.Rules.UsageSnapshotStaleAfter = Duration(5 * time.Minute)
 	return s
 }
 
-// Validate rejects values that would disable protection or break behaviour.
+// Validate rejects values that would disable protection or break behavior.
 func (s *Settings) Validate() error {
 	if s.Auth.SessionTTL.Std() < time.Hour || s.Auth.SessionTTL.Std() > 720*time.Hour {
 		return errors.New("auth.session_ttl must be between 1h and 720h")
@@ -116,11 +125,20 @@ func (s *Settings) Validate() error {
 	if s.Relay.UpstreamFirstByteTimeout.Std() < time.Second || s.Relay.UpstreamFirstByteTimeout.Std() > 300*time.Second {
 		return errors.New("relay.upstream_first_byte_timeout must be between 1s and 300s")
 	}
+	if s.Relay.NonStreamTimeout.Std() < 10*time.Second || s.Relay.NonStreamTimeout.Std() > 3600*time.Second {
+		return errors.New("relay.non_stream_timeout must be between 10s and 3600s")
+	}
 	if s.Relay.StreamIdleTimeout.Std() < 10*time.Second || s.Relay.StreamIdleTimeout.Std() > 600*time.Second {
 		return errors.New("relay.stream_idle_timeout must be between 10s and 600s")
 	}
 	if s.Relay.MaxRequestBodyBytes < 1024 || s.Relay.MaxRequestBodyBytes > 100*1024*1024 {
 		return errors.New("relay.max_request_body_bytes must be between 1024 and 104857600")
+	}
+	if s.Rules.UsageSnapshotInterval.Std() < time.Second || s.Rules.UsageSnapshotInterval.Std() > time.Hour {
+		return errors.New("rules.usage_snapshot_interval must be between 1s and 1h")
+	}
+	if s.Rules.UsageSnapshotStaleAfter.Std() < 10*time.Second || s.Rules.UsageSnapshotStaleAfter.Std() > 24*time.Hour {
+		return errors.New("rules.usage_snapshot_stale_after must be between 10s and 24h")
 	}
 	return nil
 }
@@ -189,8 +207,11 @@ func (m *Manager) load(ctx context.Context) (*Settings, error) {
 		"relay.default_max_output_tokens":   &s.Relay.DefaultMaxOutputTokens,
 		"relay.upstream_connect_timeout":    &s.Relay.UpstreamConnectTimeout,
 		"relay.upstream_first_byte_timeout": &s.Relay.UpstreamFirstByteTimeout,
+		"relay.non_stream_timeout":          &s.Relay.NonStreamTimeout,
 		"relay.stream_idle_timeout":         &s.Relay.StreamIdleTimeout,
 		"relay.max_request_body_bytes":      &s.Relay.MaxRequestBodyBytes,
+		"rules.usage_snapshot_interval":     &s.Rules.UsageSnapshotInterval,
+		"rules.usage_snapshot_stale_after":  &s.Rules.UsageSnapshotStaleAfter,
 	}
 	for key, dst := range keys {
 		if err := apply(key, dst); err != nil {
@@ -217,7 +238,7 @@ func (m *Manager) NotifyChange() {
 	}
 }
 
-// Run refreshes settings periodically and on demand until ctx is cancelled.
+// Run refreshes settings periodically and on demand until ctx is canceled.
 func (m *Manager) Run(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

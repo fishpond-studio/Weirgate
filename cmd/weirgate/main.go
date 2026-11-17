@@ -21,6 +21,7 @@ import (
 	"github.com/fishpond-studio/Weirgate/internal/httpapi"
 	"github.com/fishpond-studio/Weirgate/internal/metrics"
 	"github.com/fishpond-studio/Weirgate/internal/relay"
+	"github.com/fishpond-studio/Weirgate/internal/rules"
 	"github.com/fishpond-studio/Weirgate/internal/store/postgres"
 	"github.com/fishpond-studio/Weirgate/internal/store/redisstore"
 	"github.com/fishpond-studio/Weirgate/internal/webdist"
@@ -60,7 +61,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	if err := postgres.Migrate(ctx, db, migrations.FS()); err != nil {
 		return err
@@ -70,7 +71,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer rdb.Close()
+	defer func() { _ = rdb.Close() }()
 
 	store := postgres.NewStore(db)
 	sessions := auth.NewSessionManager(redisstore.NewSessionStore(rdb), env.SessionSecret, env.SessionTTL())
@@ -121,9 +122,17 @@ func run() error {
 	defer cancelCache()
 	go channelCache.Run(cacheCtx, 30*time.Second)
 
+	ruleEngine := rules.NewEngine(rules.Config{
+		Redis:      rdb.Client,
+		Metrics:    reg,
+		Logger:     logger,
+		StaleAfter: settings.Get().Rules.UsageSnapshotStaleAfter.Std(),
+	})
+
 	rly := relay.New(relay.Config{
 		Cache:    channelCache.Get,
 		Settings: settings.Get,
+		Rules:    relay.NewRuleEngineAdapter(ruleEngine),
 		Logger:   logger,
 	})
 
@@ -252,7 +261,7 @@ func runHealthCheck() int {
 		fmt.Fprintf(os.Stderr, "health check failed: %v\n", err)
 		return 1
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		fmt.Fprintf(os.Stderr, "health check status %d\n", resp.StatusCode)
 		return 1

@@ -128,7 +128,7 @@ func (m *Manager) NotifyChange() {
 	}
 }
 
-// Run rebuilds periodically and on demand until ctx is cancelled.
+// Run rebuilds periodically and on demand until ctx is canceled.
 func (m *Manager) Run(ctx context.Context, interval time.Duration) {
 	if err := m.Rebuild(ctx); err != nil {
 		// A failed initial rebuild leaves an empty cache; requests will

@@ -182,7 +182,7 @@ func RateLimitLogin(limiter RateLimiter, cfg RateLimitConfig, trustedProxy bool)
 	}
 }
 
-// clientIP resolves the caller address, honouring X-Forwarded-For only when
+// clientIP resolves the caller address, honoring X-Forwarded-For only when
 // the deployment declares a trusted proxy.
 func clientIP(r *http.Request, trustedProxy bool) string {
 	if trustedProxy {

@@ -101,6 +101,30 @@ func TestClaudePrependUserWhenFirstIsAssistant(t *testing.T) {
 	require.Len(t, c.Messages, 2)
 	assert.Equal(t, canon.RoleUser, c.Messages[0].Role)
 	assert.Equal(t, canon.RoleAssistant, c.Messages[1].Role)
+
+	// Also verify CanonToGeminiRequest guarantees contents[0].role == "user"
+	// even when the canonical request starts with an assistant prefill turn
+	// (e.g. from OpenAI entry or direct canon construction).
+	oaPrefill, err := ParseOpenAIChatRequest([]byte(`{
+		"model": "gemini-2.5-pro",
+		"messages": [
+			{"role": "system", "content": "Return JSON"},
+			{"role": "assistant", "content": "{"}
+		]
+	}`))
+	require.NoError(t, err)
+	canonPrefill, err := OpenAIChatRequestToCanon(oaPrefill)
+	require.NoError(t, err)
+	require.Len(t, canonPrefill.Messages, 1)
+	assert.Equal(t, canon.RoleAssistant, canonPrefill.Messages[0].Role)
+
+	gemReq, err := CanonToGeminiRequest(canonPrefill)
+	require.NoError(t, err)
+	require.Len(t, gemReq.Contents, 2)
+	assert.Equal(t, "user", gemReq.Contents[0].Role)
+	assert.Equal(t, "model", gemReq.Contents[1].Role)
+	require.NotNil(t, gemReq.Contents[1].Parts[0].Text)
+	assert.Equal(t, "{", *gemReq.Contents[1].Parts[0].Text)
 }
 
 func TestUnsupportedCrossProtocolParametersReturn400(t *testing.T) {
@@ -283,7 +307,7 @@ func TestPassthroughRewritersPreserveUnknownFields(t *testing.T) {
 		"vendor_custom_ext": {"trace": "abc-123"},
 		"stream": true
 	}`)
-	rewritten, err := RewriteOpenAIPassthrough(raw, "gpt-4o-2024-08-06", true)
+	rewritten, err := RewriteOpenAIPassthrough(raw, "gpt-4o-2024-08-06", true, 0)
 	require.NoError(t, err)
 
 	assert.Equal(t, "gpt-4o-2024-08-06", gjson.GetBytes(rewritten, "model").String())
@@ -296,7 +320,7 @@ func TestPassthroughRewritersPreserveUnknownFields(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, CanPassthroughClaude(clReq))
 
-	clRewritten, err := RewriteClaudePassthrough(clRaw, "claude-sonnet-4-6")
+	clRewritten, err := RewriteClaudePassthrough(clRaw, "claude-sonnet-4-6", 0)
 	require.NoError(t, err)
 	assert.Equal(t, "claude-sonnet-4-6", gjson.GetBytes(clRewritten, "model").String())
 	assert.True(t, gjson.GetBytes(clRewritten, "extra_flag").Bool())
@@ -475,4 +499,93 @@ func TestStreamCrossProtocol_GeminiToOpenAIAndClaude(t *testing.T) {
 	assert.False(t, term)
 	assert.ErrorIs(t, err, boom)
 	assert.Contains(t, string(errBytes), "event: error")
+}
+
+func TestPassthroughWritesResolvedOutputBudget(t *testing.T) {
+	t.Parallel()
+
+	// No max_tokens in the client request: the resolved budget is written.
+	oaRaw := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+	out, err := RewriteOpenAIPassthrough(oaRaw, "gpt-4o-2024-08-06", false, 64)
+	require.NoError(t, err)
+	assert.Equal(t, int64(64), gjson.GetBytes(out, "max_tokens").Int())
+
+	// A client-specified max_tokens wins over the resolved default.
+	explicit := []byte(`{"model":"gpt-4o","max_tokens":7,"messages":[{"role":"user","content":"hi"}]}`)
+	out, err = RewriteOpenAIPassthrough(explicit, "m", false, 64)
+	require.NoError(t, err)
+	assert.Equal(t, int64(7), gjson.GetBytes(out, "max_tokens").Int())
+
+	// Budget 0 leaves the body without max_tokens.
+	out, err = RewriteOpenAIPassthrough(oaRaw, "m", false, 0)
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(out, "max_tokens").Exists())
+
+	// Claude passthrough behaves the same way.
+	clRaw := []byte(`{"model":"claude-alias","messages":[{"role":"user","content":"hi"}]}`)
+	out, err = RewriteClaudePassthrough(clRaw, "claude-sonnet-4-6", 64)
+	require.NoError(t, err)
+	assert.Equal(t, int64(64), gjson.GetBytes(out, "max_tokens").Int())
+
+	clExplicit := []byte(`{"model":"c","max_tokens":9,"messages":[{"role":"user","content":"hi"}]}`)
+	out, err = RewriteClaudePassthrough(clExplicit, "c2", 64)
+	require.NoError(t, err)
+	assert.Equal(t, int64(9), gjson.GetBytes(out, "max_tokens").Int())
+
+	out, err = RewriteClaudePassthrough(clRaw, "c", 0)
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(out, "max_tokens").Exists())
+}
+
+// [Round 4 #3/#4] Passthrough budget injection must respect max_completion_tokens
+// and treat a null max_tokens as "not specified".
+func TestRound4_PassthroughOutputBudgetPrecedence(t *testing.T) {
+	t.Parallel()
+
+	// An explicit max_completion_tokens is the effective budget: no max_tokens is
+	// added, because o-series models reject it.
+	raw := []byte(`{"model":"o3","max_completion_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)
+	out, err := RewriteOpenAIPassthrough(raw, "o3", false, 128)
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(out, "max_tokens").Exists(),
+		"max_tokens must not be injected when max_completion_tokens is already set")
+	assert.Equal(t, int64(64), gjson.GetBytes(out, "max_completion_tokens").Int())
+
+	// A null max_tokens means "not specified": the budget is filled in.
+	rawNull := []byte(`{"model":"gpt-4o","max_tokens":null,"messages":[{"role":"user","content":"hi"}]}`)
+	out, err = RewriteOpenAIPassthrough(rawNull, "gpt-4o", false, 64)
+	require.NoError(t, err)
+	assert.Equal(t, int64(64), gjson.GetBytes(out, "max_tokens").Int())
+
+	// A real max_tokens still wins.
+	rawReal := []byte(`{"model":"gpt-4o","max_tokens":7,"messages":[{"role":"user","content":"hi"}]}`)
+	out, err = RewriteOpenAIPassthrough(rawReal, "gpt-4o", false, 64)
+	require.NoError(t, err)
+	assert.Equal(t, int64(7), gjson.GetBytes(out, "max_tokens").Int())
+}
+
+// [Round 5] When the client's request mentioned max_completion_tokens, the
+// resolved budget follows that field even when its value was null: o-series
+// models reject max_tokens. A request without any budget field still gets
+// max_tokens.
+func TestRound5_PassthroughFollowsCompletionTokensDialect(t *testing.T) {
+	t.Parallel()
+
+	rawNull := []byte(`{"model":"o3","max_completion_tokens":null,"messages":[{"role":"user","content":"hi"}]}`)
+	out, err := RewriteOpenAIPassthrough(rawNull, "o3", false, 64)
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(out, "max_tokens").Exists(),
+		"a request that mentioned max_completion_tokens must not receive max_tokens")
+	assert.Equal(t, int64(64), gjson.GetBytes(out, "max_completion_tokens").Int())
+
+	rawZero := []byte(`{"model":"o3","max_completion_tokens":0,"messages":[{"role":"user","content":"hi"}]}`)
+	out, err = RewriteOpenAIPassthrough(rawZero, "o3", false, 64)
+	require.NoError(t, err)
+	assert.False(t, gjson.GetBytes(out, "max_tokens").Exists())
+	assert.Equal(t, int64(64), gjson.GetBytes(out, "max_completion_tokens").Int())
+
+	rawPlain := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`)
+	out, err = RewriteOpenAIPassthrough(rawPlain, "gpt-4o", false, 64)
+	require.NoError(t, err)
+	assert.Equal(t, int64(64), gjson.GetBytes(out, "max_tokens").Int())
 }

@@ -452,9 +452,10 @@ func relayPassthroughStream(
 				}
 
 			case EntryAnthropic:
-				if strings.HasPrefix(line, "event:") {
+				switch {
+				case strings.HasPrefix(line, "event:"):
 					currentEvent = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-				} else if strings.HasPrefix(line, "data:") {
+				case strings.HasPrefix(line, "data:"):
 					data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 					var ce dto.ClaudeStreamEvent
 					if json.Unmarshal([]byte(data), &ce) == nil {
@@ -514,7 +515,7 @@ func relayPassthroughStream(
 						status.RecordChunk(n, time.Now())
 					}
 					continue
-				} else if line == "" {
+				case line == "":
 					currentEvent = ""
 				}
 

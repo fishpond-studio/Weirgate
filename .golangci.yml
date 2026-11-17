@@ -1,0 +1,42 @@
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  # Start from the standard set (errcheck, govet, ineffassign, staticcheck,
+  # unused) and add the checks this codebase actually needs.
+  default: standard
+  enable:
+    - bodyclose      # unclosed HTTP response bodies
+    - errorlint      # errors.Is / errors.As instead of == and type asserts
+    - gocritic       # common correctness and simplification issues
+    - misspell       # typos in comments and strings
+    - nilerr         # returning nil after checking a non-nil error
+    - nolintlint     # malformed or unnecessary nolint directives
+    - rowserrcheck   # sql.Rows.Err() never checked
+    - sqlclosecheck  # unclosed sql.Rows / sql.Stmt
+    - unconvert      # redundant type conversions
+    - wastedassign   # assignments that are never read
+  settings:
+    errcheck:
+      # Test helpers commonly ignore cleanup errors on purpose.
+      exclude-functions:
+        - (*database/sql.DB).Close
+        - (*database/sql.Rows).Close
+        - (io.Closer).Close
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - performance
+      disabled-checks:
+        - hugeParam
+        - rangeValCopy
+    misspell:
+      locale: US
+
+issues:
+  # Report every occurrence instead of capping the list.
+  max-issues-per-linter: 0
+  max-same-issues: 0

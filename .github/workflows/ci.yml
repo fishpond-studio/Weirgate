@@ -36,9 +36,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           # Pinned to a patch release that includes the stdlib fixes
-          # govulncheck requires (GO-2026-6809, GO-2026-6617). Bump the
+          # govulncheck requires (GO-2026-6809, GO-2026-6617, GO-2026-6859). Bump the
           # patch level here whenever govulncheck reports a new stdlib issue.
-          go-version: '1.26.10'
+          go-version: '1.26.11'
           cache: true
 
       - name: Vet
@@ -47,6 +47,19 @@ jobs:
       - name: Vet protocol module
         working-directory: protocol
         run: go vet ./...
+
+      - name: Lint
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.15.0
+          args: --config=.golangci.yml ./...
+
+      - name: Lint protocol module
+        uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.15.0
+          working-directory: protocol
+          args: --config=../.golangci.yml ./...
 
       - name: Build
         run: go build ./...

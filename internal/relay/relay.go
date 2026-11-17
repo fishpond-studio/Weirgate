@@ -20,6 +20,7 @@ import (
 	"github.com/fishpond-studio/Weirgate/internal/channel"
 	"github.com/fishpond-studio/Weirgate/internal/config"
 	"github.com/fishpond-studio/Weirgate/internal/relay/adaptor"
+	"github.com/fishpond-studio/Weirgate/internal/rules"
 	"github.com/fishpond-studio/Weirgate/protocol/canon"
 	"github.com/fishpond-studio/Weirgate/protocol/convert"
 	"github.com/fishpond-studio/Weirgate/protocol/dto"
@@ -63,6 +64,7 @@ type runtimeOptions struct {
 	defaultMaxOutputTokens int
 	connectTimeout         time.Duration
 	firstByteTimeout       time.Duration
+	nonStreamTimeout       time.Duration
 	streamIdleTimeout      time.Duration
 	maxRequestBodyBytes    int64
 }
@@ -130,11 +132,16 @@ func (r *Relay) options() runtimeOptions {
 		def := config.DefaultSettings()
 		s = &def
 	}
+	nonStreamTimeout := s.Relay.NonStreamTimeout.Std()
+	if nonStreamTimeout <= 0 {
+		nonStreamTimeout = 5 * time.Minute
+	}
 	return runtimeOptions{
 		maxRetries:             s.Relay.MaxRetries,
 		defaultMaxOutputTokens: s.Relay.DefaultMaxOutputTokens,
 		connectTimeout:         s.Relay.UpstreamConnectTimeout.Std(),
 		firstByteTimeout:       s.Relay.UpstreamFirstByteTimeout.Std(),
+		nonStreamTimeout:       nonStreamTimeout,
 		streamIdleTimeout:      s.Relay.StreamIdleTimeout.Std(),
 		maxRequestBodyBytes:    s.Relay.MaxRequestBodyBytes,
 	}
@@ -383,18 +390,18 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 	)
 
 	for tier := 0; tier < numTiers; tier++ {
-		ch, leases, capableInTier, hardErr, rejectErr := r.pickFromTier(clientCtx, cache, resolvedModel, tier, reqCtx.Capability, ruleMeta, rng)
-		if capableInTier {
+		pick := r.pickFromTier(clientCtx, cache, resolvedModel, tier, reqCtx.Capability, ruleMeta, rng)
+		if pick.Capable {
 			sawCapable = true
 		}
-		if rejectErr != nil {
-			lastRejectErr = rejectErr
+		if pick.RejectErr != nil {
+			lastRejectErr = pick.RejectErr
 		}
-		if hardErr != nil {
-			WriteProtocolError(w, reqCtx.EntryProtocol, hardErr)
+		if pick.HardErr != nil {
+			WriteProtocolError(w, reqCtx.EntryProtocol, pick.HardErr)
 			return
 		}
-		if ch == nil {
+		if pick.Channel == nil {
 			// Entire tier was skipped by capability or rules: degrade to next tier
 			// WITHOUT burning an upstream attempt or retry budget.
 			continue
@@ -402,11 +409,13 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 
 		attempt := &AttemptState{
 			Index:         upstreamAttempts,
-			Channel:       ch,
-			Priority:      ch.Priority,
-			UpstreamModel: ch.UpstreamModel(resolvedModel),
+			Channel:       pick.Channel,
+			Priority:      pick.Channel.Priority,
+			UpstreamModel: pick.Channel.UpstreamModel(resolvedModel),
 			StartedAt:     time.Now(),
-			RuleLeases:    leases,
+			RuleLeases:    pick.Leases,
+			ProbeID:       pick.ProbeID,
+			OutputBudget:  pick.Output,
 		}
 		upstreamAttempts++
 
@@ -424,12 +433,12 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 			if res.err != nil {
 				cause = res.err.Cause
 			}
-			r.rules.Report(ch.ID, AttemptOutcome{
+			r.reportOutcome(pick.Channel.ID, AttemptOutcome{
 				StatusCode: res.statusCode,
 				EndReason:  res.endReason,
 				Latency:    time.Since(attempt.StartedAt),
 				Err:        cause,
-			})
+			}, pick.ProbeID)
 		}
 
 		lastAttempt = attempt
@@ -494,6 +503,18 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 	}
 }
 
+// tierPick is the outcome of admitting a channel within one priority tier.
+type tierPick struct {
+	Channel   *channel.Channel
+	Leases    []RuleLease
+	IsProbe   bool
+	ProbeID   uint64
+	Output    int
+	Capable   bool
+	HardErr   *GatewayError
+	RejectErr *GatewayError
+}
+
 func (r *Relay) pickFromTier(
 	ctx context.Context,
 	cache *channel.Cache,
@@ -502,8 +523,9 @@ func (r *Relay) pickFromTier(
 	cap Capability,
 	meta RuleRequestMeta,
 	rng *rand.Rand,
-) (picked *channel.Channel, leases []RuleLease, sawCapable bool, hardErr *GatewayError, rejectErr *GatewayError) {
+) tierPick {
 	skipped := make(map[int64]bool)
+	sawCapable := false
 	sel := channel.NewSelector(rng)
 	sel.Skip = func(ch *channel.Channel) bool {
 		if skipped[ch.ID] {
@@ -522,14 +544,22 @@ func (r *Relay) pickFromTier(
 		return false
 	}
 
+	rejectErr := (*GatewayError)(nil)
 	for {
 		ch, err := sel.Select(cache, model, tier)
 		if err != nil {
-			return nil, nil, sawCapable, nil, rejectErr
+			return tierPick{Capable: sawCapable, RejectErr: rejectErr}
 		}
 		decision := r.rules.Check(ctx, ch, meta)
 		if decision.Allowed {
-			return ch, decision.Leases, sawCapable, nil, rejectErr
+			return tierPick{
+				Channel: ch,
+				Leases:  decision.Leases,
+				IsProbe: decision.IsProbe,
+				ProbeID: decision.ProbeID,
+				Output:  decision.OutputBudget,
+				Capable: sawCapable,
+			}
 		}
 		// Ensure any acquired leases on a rejected check are not leaked.
 		for _, l := range decision.Leases {
@@ -538,7 +568,7 @@ func (r *Relay) pickFromTier(
 			}
 		}
 		if decision.HardReject && decision.Error != nil {
-			return nil, nil, sawCapable, decision.Error, rejectErr
+			return tierPick{Capable: sawCapable, HardErr: decision.Error, RejectErr: rejectErr}
 		}
 		if decision.Error != nil && decision.Error.Code == "rule_rejected" {
 			rejectErr = decision.Error
@@ -548,16 +578,126 @@ func (r *Relay) pickFromTier(
 }
 
 func buildRuleMeta(reqCtx *RequestContext, defaultMaxTokens int) RuleRequestMeta {
-	maxOut := defaultMaxTokens
-	if reqCtx.CanonChat != nil && reqCtx.CanonChat.MaxTokens != nil {
-		maxOut = *reqCtx.CanonChat.MaxTokens
+	meta := RuleRequestMeta{
+		Model:        reqCtx.Model,
+		IsStream:     reqCtx.IsStream,
+		RawBodyBytes: len(reqCtx.RawBody),
 	}
-	return RuleRequestMeta{
-		Model:           reqCtx.Model,
-		IsStream:        reqCtx.IsStream,
-		RawBodyBytes:    len(reqCtx.RawBody),
-		MaxOutputTokens: maxOut,
+
+	switch reqCtx.Capability {
+	case CapabilityEmbeddings:
+		meta.Capability = rules.CapabilityEmbeddings
+		// Embeddings generate no output, so no output budget applies.
+		if reqCtx.CanonEmbed != nil {
+			meta.EstimatedPromptTokens = estimateEmbeddingPromptTokens(reqCtx.CanonEmbed.Inputs)
+		}
+	default:
+		meta.Capability = rules.CapabilityChat
+		if reqCtx.CanonChat != nil {
+			meta.EstimatedPromptTokens = estimateChatPromptTokens(reqCtx.CanonChat)
+			// Only forward the output budget when the caller actually asked for
+			// one; otherwise the channel rule's default must apply.
+			if reqCtx.CanonChat.MaxTokens != nil {
+				meta.MaxOutputTokens = *reqCtx.CanonChat.MaxTokens
+				meta.MaxOutputTokensSet = true
+			}
+		}
 	}
+	meta.GlobalDefaultMaxOutputTokens = defaultMaxTokens
+	return meta
+}
+
+// estimateChatPromptTokens approximates the prompt size from parsed content.
+//
+// Text is counted with a conservative bytes-per-token ratio; images count as a
+// fixed block rather than their encoded length, so a base64 payload cannot
+// inflate the estimate.
+func estimateChatPromptTokens(req *canon.ChatRequest) int {
+	if req == nil {
+		return 0
+	}
+	tokens := 0
+	tokens += estimateBlocks(req.System)
+	for _, m := range req.Messages {
+		tokens += 4 // per-message overhead
+		tokens += estimateBlocks(m.Content)
+	}
+	// Tool definitions are part of the model input: names, descriptions and
+	// input schemas all consume context.
+	for _, t := range req.Tools {
+		tokens += 8 // per-tool overhead
+		tokens += estimateTextTokens(t.Name)
+		tokens += estimateTextTokens(t.Description)
+		tokens += estimateTextTokens(string(t.InputSchema))
+	}
+	if tokens == 0 {
+		tokens = 1
+	}
+	return tokens
+}
+
+func estimateBlocks(blocks []canon.ContentBlock) int {
+	tokens := 0
+	for _, b := range blocks {
+		switch b.Type {
+		case canon.BlockText:
+			tokens += estimateTextTokens(b.Text)
+		case canon.BlockImage:
+			// A vision input costs a roughly constant number of tokens regardless
+			// of the encoded payload size.
+			tokens += 256
+		case canon.BlockToolUse:
+			if b.ToolUse != nil {
+				tokens += estimateTextTokens(b.ToolUse.Name)
+				tokens += estimateTextTokens(string(b.ToolUse.Input))
+			}
+		case canon.BlockToolResult:
+			if b.ToolResult != nil {
+				tokens += estimateBlocks(b.ToolResult.Content)
+			}
+		case canon.BlockThinking:
+			if b.Thinking != nil {
+				tokens += estimateTextTokens(b.Thinking.Text)
+			}
+		}
+	}
+	return tokens
+}
+
+// estimateTextTokens uses the documented heuristic: roughly 4 ASCII bytes or 1
+// CJK character per token. Mixing both, a 2-byte average is a safe middle.
+func estimateTextTokens(s string) int {
+	if s == "" {
+		return 0
+	}
+	tokens := len(s) / 2
+	if tokens == 0 {
+		tokens = 1
+	}
+	return tokens
+}
+
+func estimateEmbeddingPromptTokens(inputs []string) int {
+	tokens := 0
+	for _, in := range inputs {
+		tokens += estimateTextTokens(in)
+	}
+	if tokens == 0 {
+		tokens = 1
+	}
+	return tokens
+}
+
+// reportOutcome forwards an attempt outcome to the rule engine, carrying the
+// probe identity so only the owning request can release a half-open probe.
+func (r *Relay) reportOutcome(channelID int64, o AttemptOutcome, probeID uint64) {
+	if reporter, ok := r.rules.(interface {
+		ReportForProbe(int64, AttemptOutcome, uint64)
+	}); ok && probeID != 0 {
+		reporter.ReportForProbe(channelID, o, probeID)
+		return
+	}
+	r.rules.Report(channelID, o)
 }
 
 func (r *Relay) recordUsage(

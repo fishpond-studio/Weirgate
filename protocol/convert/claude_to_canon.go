@@ -100,8 +100,21 @@ func CanPassthroughClaude(req *dto.ClaudeRequest) bool {
 }
 
 // RewriteClaudePassthrough rewrites the model name for the Claude->Claude fast path.
-func RewriteClaudePassthrough(raw []byte, upstreamModel string) ([]byte, error) {
-	return sjson.SetBytes(raw, "model", upstreamModel)
+//
+// When outputBudget is positive it is written as max_tokens so the upstream
+// cannot generate more than admission reserved.
+func RewriteClaudePassthrough(raw []byte, upstreamModel string, outputBudget int) ([]byte, error) {
+	out, err := sjson.SetBytes(raw, "model", upstreamModel)
+	if err != nil {
+		return nil, err
+	}
+	if outputBudget > 0 && !gjson.GetBytes(out, "max_tokens").Exists() {
+		out, err = sjson.SetBytes(out, "max_tokens", outputBudget)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // NormalizeClaudeCanonMessages merges consecutive same-role messages and ensures

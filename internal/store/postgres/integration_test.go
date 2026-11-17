@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"database/sql"
-	"io/fs"
 	"os"
 	"testing"
 
@@ -42,8 +41,8 @@ func newTestSchema(t *testing.T) *sql.DB {
 	db.SetMaxOpenConns(1)
 
 	t.Cleanup(func() {
-		execSchema(context.Background(), db, `SET search_path TO public`)
-		execSchema(context.Background(), db, `DROP SCHEMA `+schema+` CASCADE`)
+		_ = execSchema(context.Background(), db, `SET search_path TO public`)
+		_ = execSchema(context.Background(), db, `DROP SCHEMA `+schema+` CASCADE`)
 		db.Close()
 	})
 
@@ -54,9 +53,4 @@ func newTestSchema(t *testing.T) *sql.DB {
 func execSchema(ctx context.Context, db *sql.DB, q string) error {
 	_, err := db.ExecContext(ctx, q)
 	return err
-}
-
-func migrationsFS(t *testing.T) fs.FS {
-	t.Helper()
-	return migrations.FS()
 }
