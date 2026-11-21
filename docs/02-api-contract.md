@@ -755,6 +755,8 @@ GET /api/usage/summary?start=2026-11-01T00:00:00Z&end=2026-11-02T00:00:00Z&group
 
 **错误口径**：`errors` 统计 `status_code >= 400` 或 `end_reason` 为 `error` / `incomplete` 的请求；`client_gone` 不计为错误（含非流式断开产生的 499）。
 
+**分组截断**：`items` 最多返回 100 组，按请求数降序、key 升序取前 100；`total` 是全量聚合，不受截断影响。分组数超过 100 时，`items` 之和不等于 `total`。
+
 #### GET /api/usage/timeseries
 
 ```
@@ -968,3 +970,4 @@ X-RateLimit-Reset: 1762300030
 | 2026-11-05 | 收敛：OIDC 会话 + 角色、渠道 owner 权限、规则 CRUD、模型映射、用量权限过滤、审计日志、跨协议互转规则 |
 | 2026-11-05 | M3：`/v1/messages` 补充兼容 Anthropic SDK 的 `x-api-key` 鉴权头 |
 | 2026-11-18 | M5：补充 `/api/usage/timeseries` 与 `/api/usage/logs` 的响应契约与排序规则；渠道列表 `health` 字段随健康快照落地；登记 M5 用量指标 |
+| 2026-11-22 | PR #7 评审修正：明确 `/api/usage/summary` 分组 `LIMIT 100` 截断口径（`total` 不受影响） |

@@ -738,7 +738,9 @@ func TestClaudePassthroughStreamTimeoutRetryAndErrorPaths(t *testing.T) {
 	)
 
 	settings := config.DefaultSettings()
-	settings.Relay.UpstreamFirstByteTimeout = config.Duration(60 * time.Millisecond)
+	// Must exceed a loaded CI runner's scheduling delay for the healthy local
+	// upstream, while still firing against the hanging one (which never writes).
+	settings.Relay.UpstreamFirstByteTimeout = config.Duration(2 * time.Second)
 	settings.Relay.MaxRequestBodyBytes = 512
 
 	rec := &memRecorder{}

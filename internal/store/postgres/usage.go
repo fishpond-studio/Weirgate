@@ -143,23 +143,16 @@ func (s *Store) collectExistingRequestIDs(ctx context.Context, q string, args []
 // an overwrite upsert, so re-running the window corrects late data instead of
 // double-counting.
 func (s *Store) AggregateUsageHourly(ctx context.Context, from, to time.Time) error {
-	// date_trunc on timestamptz follows the session timezone; pin UTC so
-	// buckets are stable regardless of server settings.
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return fmt.Errorf("aggregate usage hourly conn: %w", err)
-	}
-	defer func() { _ = conn.Close() }()
-	if _, err := conn.ExecContext(ctx, `SET timezone = 'UTC'`); err != nil {
-		return fmt.Errorf("aggregate usage hourly timezone: %w", err)
-	}
+	// The three-argument date_trunc pins UTC inside the expression: a session
+	// SET timezone would leak into the pool (pgx stdlib does not reset GUCs on
+	// connection reuse).
 	q := `
 INSERT INTO usage_hourly (
   bucket, model, channel_id, entry_protocol, kind,
   requests, prompt_tokens, completion_tokens, errors, latency_sum_ms, latency_count
 )
 SELECT
-  date_trunc('hour', created_at) AS bucket,
+  date_trunc('hour', created_at, 'UTC') AS bucket,
   model, coalesce(channel_id, 0), entry_protocol, kind,
   count(*),
   coalesce(sum(prompt_tokens), 0),
@@ -177,7 +170,7 @@ ON CONFLICT (bucket, model, channel_id, entry_protocol, kind) DO UPDATE SET
   errors            = EXCLUDED.errors,
   latency_sum_ms    = EXCLUDED.latency_sum_ms,
   latency_count     = EXCLUDED.latency_count`
-	if _, err := conn.ExecContext(ctx, q, from.UTC(), to.UTC()); err != nil {
+	if _, err := s.db.ExecContext(ctx, q, from.UTC(), to.UTC()); err != nil {
 		return fmt.Errorf("aggregate usage hourly: %w", err)
 	}
 	return nil

@@ -365,8 +365,9 @@ func (m *PartitionManager) Run(ctx context.Context) {
 
 - 启动时确保当前月和后两个月分区存在
 - `CREATE TABLE IF NOT EXISTS ... PARTITION OF` 幂等
-- 保留 90 天：对整月早于 cutoff 的分区执行 `DROP TABLE`
+- 保留 90 天（`usage.retain_days` 可配）：对整月早于 cutoff 的分区执行 `DROP TABLE`
 - `DROP TABLE` 分区**不可逆**，执行前确认不需要归档
+- **`usage_hourly` 不参与保留清理**：`DROP TABLE` 只删 `usage_logs` 明细分区，预聚合 bucket 永久保留（每渠道×模型×小时一行，体量可忽略）。因此查询范围超出 `usage.retain_days` 时，timeseries（读 `usage_hourly`）仍有数据，而 summary / logs（读明细表）没有——两者口径不一致是预期行为，不是数据丢失
 
 ## 6. 监控指标
 
@@ -412,7 +413,7 @@ func (m *PartitionManager) Run(ctx context.Context) {
 
 - 成功率 = 非错误请求数 / 总请求数；错误口径与 summary 相同（`status_code >= 400` 或 `end_reason IN ('error','incomplete')`，`client_gone` 一律排除）
 - `ok` ≥ 95%，`degraded` 50%–95%，`down` < 50%；窗口内无请求为 `unknown`
-- cooldown 打开的渠道强制为 `down`（由 rules 引擎提供打开状态）
+- cooldown 打开的渠道强制为 `down`（由 rules 引擎提供打开状态；该状态只读本机内存、不查 Redis，其他实例打开的熔断在下一次请求准入同步时收敛）
 - 健康只用于展示与通知，不参与路由决策
 
 ---
@@ -424,3 +425,4 @@ func (m *PartitionManager) Run(ctx context.Context) {
 | 2026-11-05 | 初稿（工程版：7 表、usage_hourly 按阈值启用） |
 | 2026-11-05 | 收敛：预聚合默认启用、每请求一条记录、权限范围、usage_percent 快照供给、迟到数据修正 |
 | 2026-11-18 | M5 落地：UsageProvider 增加 metric 维度；快照按启用规则的维度组合刷新；补充渠道健康快照的统计口径；落盘目录由 `WEIRGATE_DATA_DIR` 配置 |
+| 2026-11-22 | PR #7 评审修正：明确 `usage_hourly` 不随 retain_days 清理（timeseries 与 summary/logs 超保留期口径不一致属预期）；健康快照的熔断状态改为本机内存视图 |

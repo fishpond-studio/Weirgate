@@ -50,8 +50,21 @@ func (a *Aggregator) Run(ctx context.Context) {
 func (a *Aggregator) AggregateOnce(ctx context.Context) {
 	currentHour := a.now().UTC().Truncate(time.Hour)
 	from := currentHour.Add(-2 * time.Hour)
-	if err := a.store.AggregateUsageHourly(ctx, from, currentHour); err != nil {
-		a.logger.Error("usage hourly aggregation failed", "err", err, "from", from, "to", currentHour)
+	a.aggregate(ctx, from, currentHour)
+}
+
+// AggregateRange re-aggregates every whole hour touched by [from, to], used to
+// backfill buckets for records recovered from fallback files whose CreatedAt
+// lies outside the rolling two-hour window. The upsert is idempotent.
+func (a *Aggregator) AggregateRange(ctx context.Context, from, to time.Time) {
+	start := from.UTC().Truncate(time.Hour)
+	end := to.UTC().Truncate(time.Hour).Add(time.Hour)
+	a.aggregate(ctx, start, end)
+}
+
+func (a *Aggregator) aggregate(ctx context.Context, from, to time.Time) {
+	if err := a.store.AggregateUsageHourly(ctx, from, to); err != nil {
+		a.logger.Error("usage hourly aggregation failed", "err", err, "from", from, "to", to)
 		if a.metrics != nil {
 			a.metrics.UsageAggregated("error")
 		}

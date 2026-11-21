@@ -36,6 +36,10 @@ type RecorderOptions struct {
 	FlushInterval func() time.Duration
 	// FallbackDir receives JSONL files when the DB write keeps failing.
 	FallbackDir string
+	// OnRecovered is called after a fallback file replays successfully, with
+	// the batch's CreatedAt range, so pre-aggregation can backfill buckets
+	// outside the rolling window. Optional.
+	OnRecovered func(ctx context.Context, from, to time.Time)
 	Logger      *slog.Logger
 	Metrics     RecorderMetrics
 	Now         func() time.Time
@@ -267,7 +271,6 @@ func (r *Recorder) recoverFile(ctx context.Context, path string) {
 		r.logger.Error("open usage fallback file failed", "err", err, "path", path)
 		return
 	}
-	defer func() { _ = f.Close() }()
 
 	var records []Record
 	scanner := bufio.NewScanner(f)
@@ -291,8 +294,16 @@ func (r *Recorder) recoverFile(ctx context.Context, path string) {
 		}
 		records = append(records, rec)
 	}
-	if err := scanner.Err(); err != nil {
-		r.logger.Error("read usage fallback file failed", "err", err, "path", path)
+	scanErr := scanner.Err()
+	// Close before Remove: Windows refuses to delete a file with an open
+	// handle, which would leave the file replayed on every startup.
+	closeErr := f.Close()
+	if scanErr != nil {
+		r.logger.Error("read usage fallback file failed", "err", scanErr, "path", path)
+		return
+	}
+	if closeErr != nil {
+		r.logger.Error("close usage fallback file failed", "err", closeErr, "path", path)
 		return
 	}
 
@@ -303,6 +314,18 @@ func (r *Recorder) recoverFile(ctx context.Context, path string) {
 			return
 		}
 		r.logger.Info("usage fallback recovered", "path", path, "inserted", inserted, "skipped", len(records)-inserted)
+		if r.opts.OnRecovered != nil {
+			minCreated, maxCreated := records[0].CreatedAt, records[0].CreatedAt
+			for _, rec := range records[1:] {
+				if rec.CreatedAt.Before(minCreated) {
+					minCreated = rec.CreatedAt
+				}
+				if rec.CreatedAt.After(maxCreated) {
+					maxCreated = rec.CreatedAt
+				}
+			}
+			r.opts.OnRecovered(ctx, minCreated, maxCreated)
+		}
 	}
 	if err := os.Remove(path); err != nil {
 		r.logger.Error("remove recovered fallback file failed", "err", err, "path", path)

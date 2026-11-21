@@ -240,6 +240,40 @@ func TestRecorder_RecoverFallbackDeduplicates(t *testing.T) {
 	assert.True(t, os.IsNotExist(err), "recovered file must be deleted")
 }
 
+func TestRecorder_RecoverBackfillsAggregation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	store := &fakeInsertStore{}
+	var calls int
+	var gotFrom, gotTo time.Time
+	r := NewRecorder(store, RecorderOptions{
+		FallbackDir: dir,
+		OnRecovered: func(_ context.Context, from, to time.Time) {
+			calls++
+			gotFrom, gotTo = from, to
+		},
+	})
+
+	older := testRecord("backfill-1")
+	older.CreatedAt = time.Date(2026, 11, 17, 3, 45, 0, 0, time.UTC)
+	newer := testRecord("backfill-2")
+	newer.CreatedAt = time.Date(2026, 11, 17, 5, 10, 0, 0, time.UTC)
+
+	path := filepath.Join(dir, "usage-fallback-3.jsonl")
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	enc := json.NewEncoder(f)
+	require.NoError(t, enc.Encode(newer))
+	require.NoError(t, enc.Encode(older))
+	require.NoError(t, f.Close())
+
+	r.RecoverFallback(context.Background())
+
+	assert.Equal(t, 1, calls, "successful replay must trigger aggregation backfill")
+	assert.Equal(t, older.CreatedAt, gotFrom)
+	assert.Equal(t, newer.CreatedAt, gotTo)
+}
+
 func TestRecorder_RecoverKeepsFileOnDBFailure(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

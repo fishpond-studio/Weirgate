@@ -90,16 +90,9 @@ func (s *Store) UsageTimeseries(ctx context.Context, q usage.TimeseriesQuery) ([
 
 	now := time.Now().UTC()
 	currentBucket := now.Truncate(trunc)
-	// date_trunc('day', timestamptz) truncates in the session timezone, so pin
-	// the session to UTC for both sources to keep buckets midnight-aligned UTC.
-	conn, err := s.db.Conn(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("usage timeseries conn: %w", err)
-	}
-	defer func() { _ = conn.Close() }()
-	if _, err := conn.ExecContext(ctx, `SET timezone = 'UTC'`); err != nil {
-		return nil, fmt.Errorf("usage timeseries timezone: %w", err)
-	}
+	// Buckets stay midnight-aligned UTC via the three-argument date_trunc;
+	// a session SET timezone would leak into the pool (pgx stdlib does not
+	// reset GUCs on connection reuse).
 
 	type accum struct {
 		requests, prompt, completion, errors, latencySum, latencyCount int64
@@ -134,7 +127,7 @@ func (s *Store) UsageTimeseries(ctx context.Context, q usage.TimeseriesQuery) ([
 	useHourly := q.ScopeUserID == 0
 	if q.ScopeUserID != 0 && q.Start.Before(histEnd) {
 		var shared int64
-		err := conn.QueryRowContext(ctx, `
+		err := s.db.QueryRowContext(ctx, `
 SELECT count(*) FROM (
   SELECT channel_id FROM usage_logs
   WHERE created_at >= $1 AND created_at < $2 AND channel_id IS NOT NULL
@@ -157,7 +150,7 @@ SELECT count(*) FROM (
 			hourlyTrunc = "day"
 		}
 		histQuery := fmt.Sprintf(`
-SELECT date_trunc('%s', bucket) AS b,
+SELECT date_trunc('%s', bucket, 'UTC') AS b,
   coalesce(sum(requests), 0), coalesce(sum(prompt_tokens), 0), coalesce(sum(completion_tokens), 0),
   coalesce(sum(errors), 0), coalesce(sum(latency_sum_ms), 0), coalesce(sum(latency_count), 0)
 FROM usage_hourly
@@ -165,7 +158,7 @@ WHERE bucket >= $1 AND bucket < $2
   AND ($3 = '' OR model = $3)
   AND ($4 = 0 OR channel_id = $4)
 GROUP BY 1`, hourlyTrunc)
-		if err := collectTimeseriesRows(ctx, conn, histQuery,
+		if err := collectTimeseriesRows(ctx, s.db, histQuery,
 			[]any{q.Start.UTC(), histEnd.UTC(), q.Model, q.ChannelID}, add); err != nil {
 			return nil, fmt.Errorf("usage timeseries hourly: %w", err)
 		}
@@ -178,7 +171,7 @@ GROUP BY 1`, hourlyTrunc)
 	}
 	if liveStart.Before(q.End) {
 		liveQuery := fmt.Sprintf(`
-SELECT date_trunc('%s', created_at) AS b,
+SELECT date_trunc('%s', created_at, 'UTC') AS b,
   count(*), coalesce(sum(prompt_tokens), 0), coalesce(sum(completion_tokens), 0),
   count(*) FILTER (WHERE %s), coalesce(sum(latency_ms), 0), count(latency_ms)
 FROM usage_logs
@@ -187,7 +180,7 @@ WHERE created_at >= $1 AND created_at < $2
   AND ($4 = 0 OR channel_id = $4)
   AND ($5 = 0 OR user_id = $5)
 GROUP BY 1`, q.Interval, usageErrorPredicate)
-		if err := collectTimeseriesRows(ctx, conn, liveQuery,
+		if err := collectTimeseriesRows(ctx, s.db, liveQuery,
 			[]any{liveStart.UTC(), q.End.UTC(), q.Model, q.ChannelID, q.ScopeUserID}, add); err != nil {
 			return nil, fmt.Errorf("usage timeseries live: %w", err)
 		}
@@ -214,10 +207,10 @@ GROUP BY 1`, q.Interval, usageErrorPredicate)
 // collectTimeseriesRows runs one bucketed aggregate query and feeds each row
 // into add.
 func collectTimeseriesRows(
-	ctx context.Context, conn *sql.Conn, q string, args []any,
+	ctx context.Context, db *sql.DB, q string, args []any,
 	add func(bucket time.Time, requests, prompt, completion, errors, latencySum, latencyCount int64),
 ) error {
-	rows, err := conn.QueryContext(ctx, q, args...)
+	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}

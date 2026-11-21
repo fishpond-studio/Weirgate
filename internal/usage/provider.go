@@ -144,6 +144,12 @@ func (p *Provider) Refresh(ctx context.Context) {
 	type windowKey struct{ period, timezone string }
 	rowsByWindow := make(map[windowKey][]ChannelModelUsage)
 
+	// channel_total is basis-independent: dimensions sharing (period, metric,
+	// timezone) but differing in basis reuse the same rows, so the total must
+	// be accumulated only once per such tuple or it would double-count.
+	type totalKey struct{ period, metric, timezone string }
+	totalsDone := make(map[totalKey]struct{})
+
 	for dim := range dims {
 		win := windowKey{period: dim.period, timezone: dim.timezone}
 		rows, cached := rowsByWindow[win]
@@ -179,23 +185,28 @@ func (p *Provider) Refresh(ctx context.Context) {
 				}
 			}
 		}
+		tk := totalKey{period: dim.period, metric: dim.metric, timezone: dim.timezone}
+		_, totaled := totalsDone[tk]
 		for _, row := range rows {
 			used := row.Tokens
 			if dim.metric == "requests" {
 				used = row.Requests
 			}
 			// channel_total / custom aggregate across models.
-			totalKey := providerKey(row.ChannelID, "", "channel_total", dim.period, dim.metric, dim.timezone)
-			item := items[totalKey]
-			item.used += used
-			item.updatedAt = now
-			items[totalKey] = item
+			if !totaled {
+				key := providerKey(row.ChannelID, "", "channel_total", dim.period, dim.metric, dim.timezone)
+				item := items[key]
+				item.used += used
+				item.updatedAt = now
+				items[key] = item
+			}
 
 			if dim.basis == "channel_model" {
 				modelKey := providerKey(row.ChannelID, row.Model, "channel_model", dim.period, dim.metric, dim.timezone)
 				items[modelKey] = snapshotItem{used: used, updatedAt: now}
 			}
 		}
+		totalsDone[tk] = struct{}{}
 	}
 
 	p.current.Store(&snapshot{items: items, builtAt: now})

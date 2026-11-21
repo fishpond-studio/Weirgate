@@ -98,6 +98,32 @@ func TestProvider_RefreshAndLookup(t *testing.T) {
 	assert.Equal(t, time.Date(2026, 11, 17, 16, 0, 0, 0, time.UTC), store.lastFrom.UTC())
 }
 
+func TestProvider_SharedWindowDifferentBasisNoDoubleCount(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 18, 10, 30, 0, 0, time.UTC)
+	store := &fakeQueryStore{rows: []ChannelModelUsage{
+		{ChannelID: 7, Model: "gpt-4o", Requests: 10, Tokens: 100},
+	}}
+	// Same period/metric/timezone, different basis: the shared aggregate rows
+	// must feed channel_total exactly once.
+	p := NewProvider(store, usageRuleCache(t,
+		`{"basis":"channel_total","period":"day","metric":"tokens","timezone":"Asia/Shanghai","threshold_percent":80,"baseline":2000}`,
+		`{"basis":"channel_model","period":"day","metric":"tokens","timezone":"Asia/Shanghai","threshold_percent":80,"baseline":100}`,
+	), nil, nil, func() time.Time { return now })
+
+	p.Refresh(context.Background())
+
+	used, _, ok := p.ChannelUsage(7, "", "channel_total", "day", "tokens", "Asia/Shanghai", now)
+	require.True(t, ok)
+	assert.Equal(t, int64(100), used, "channel_total must not double-count across basis dimensions")
+
+	used, _, ok = p.ChannelUsage(7, "gpt-4o", "channel_model", "day", "tokens", "Asia/Shanghai", now)
+	require.True(t, ok)
+	assert.Equal(t, int64(100), used)
+
+	assert.Equal(t, 1, store.callCount, "shared (period, timezone) window needs one query")
+}
+
 func TestProvider_FailureKeepsPreviousSnapshot(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 11, 18, 10, 30, 0, 0, time.UTC)
@@ -155,6 +181,17 @@ func TestAggregator_TwoHourLookback(t *testing.T) {
 	a.AggregateOnce(context.Background())
 	assert.Equal(t, time.Date(2026, 11, 18, 8, 0, 0, 0, time.UTC), store.aggFrom)
 	assert.Equal(t, time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC), store.aggTo)
+}
+
+func TestAggregator_AggregateRangeAlignsHours(t *testing.T) {
+	t.Parallel()
+	store := &fakeQueryStore{}
+	a := NewAggregator(store, nil, nil, nil)
+	a.AggregateRange(context.Background(),
+		time.Date(2026, 11, 17, 3, 45, 0, 0, time.UTC),
+		time.Date(2026, 11, 17, 5, 10, 0, 0, time.UTC))
+	assert.Equal(t, time.Date(2026, 11, 17, 3, 0, 0, 0, time.UTC), store.aggFrom)
+	assert.Equal(t, time.Date(2026, 11, 17, 6, 0, 0, 0, time.UTC), store.aggTo)
 }
 
 type fakeCircuit struct{ open map[int64]bool }

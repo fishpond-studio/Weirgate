@@ -167,6 +167,59 @@ SELECT requests, latency_sum_ms FROM usage_hourly WHERE bucket = $1`, prevHour).
 	assert.Equal(t, int64(350), latencySum)
 }
 
+// TestUsageHourly_BackfillOldRangeNonUTCSession covers two review regressions:
+// records recovered from fallback files whose CreatedAt lies outside the
+// rolling two-hour window must be backfillable into usage_hourly (otherwise
+// timeseries permanently disagrees with summary), and bucket alignment must
+// not depend on the session timezone (a pooled SET timezone would leak).
+func TestUsageHourly_BackfillOldRangeNonUTCSession(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+
+	// newTestSchema pins the pool to one connection, so this GUC persists for
+	// every query below — exactly the leak scenario the fix must survive.
+	_, err := db.ExecContext(ctx, `SET timezone = 'Asia/Shanghai'`)
+	require.NoError(t, err)
+
+	oldHour := time.Now().UTC().Truncate(time.Hour).Add(-5 * time.Hour)
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{
+		usageTestRecord("bf1", 1, 10, "gpt-4o", oldHour.Add(time.Minute), 200, "done", 10, 5, 100),
+		usageTestRecord("bf2", 1, 10, "gpt-4o", oldHour.Add(2*time.Minute), 500, "", 0, 0, 200),
+	}))
+
+	start, end := oldHour, oldHour.Add(time.Hour)
+
+	// Before backfill the completed hour has no usage_hourly rows, so
+	// timeseries returns nothing while summary (detail table) sees traffic.
+	points, err := s.UsageTimeseries(ctx, usage.TimeseriesQuery{Start: start, End: end, Interval: "hour"})
+	require.NoError(t, err)
+	assert.Empty(t, points)
+	summary, err := s.UsageSummary(ctx, usage.SummaryQuery{Start: start, End: end, GroupBy: "model"})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), summary.Total.Requests)
+
+	// Backfill the old range (what Aggregator.AggregateRange invokes after
+	// fallback recovery) and rerun to prove idempotence.
+	require.NoError(t, s.AggregateUsageHourly(ctx, start, end))
+	require.NoError(t, s.AggregateUsageHourly(ctx, start, end))
+
+	points, err = s.UsageTimeseries(ctx, usage.TimeseriesQuery{Start: start, End: end, Interval: "hour"})
+	require.NoError(t, err)
+	require.Len(t, points, 1)
+	assert.Equal(t, oldHour, points[0].Bucket.UTC(), "hour bucket must stay UTC-aligned under a non-UTC session")
+	assert.Equal(t, summary.Total.Requests, points[0].Requests, "timeseries must agree with summary after backfill")
+	assert.Equal(t, int64(1), points[0].Errors)
+
+	dayPoints, err := s.UsageTimeseries(ctx, usage.TimeseriesQuery{
+		Start: oldHour.Truncate(24 * time.Hour), End: oldHour.Truncate(24 * time.Hour).Add(24 * time.Hour), Interval: "day",
+	})
+	require.NoError(t, err)
+	require.Len(t, dayPoints, 1)
+	assert.Equal(t, oldHour.Truncate(24*time.Hour), dayPoints[0].Bucket.UTC(), "day bucket must stay midnight-aligned UTC")
+	assert.Equal(t, int64(2), dayPoints[0].Requests)
+}
+
 func TestUsageTimeseries_HybridBuckets(t *testing.T) {
 	db := newTestSchema(t)
 	s := NewStore(db)

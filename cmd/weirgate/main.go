@@ -133,10 +133,12 @@ func run() error {
 
 	dataDir := resolveDataDir(env.DataDir, logger)
 
+	aggregator := usage.NewAggregator(store, logger, reg, nil)
 	recorder := usage.NewRecorder(store, usage.RecorderOptions{
 		BatchSize:     func() int { return settings.Get().Usage.BatchSize },
 		FlushInterval: func() time.Duration { return settings.Get().Usage.FlushInterval.Std() },
 		FallbackDir:   dataDir,
+		OnRecovered:   aggregator.AggregateRange,
 		Logger:        logger,
 		Metrics:       reg,
 	})
@@ -145,7 +147,6 @@ func run() error {
 	usageProvider := usage.NewProvider(store, channelCache.Get, logger, reg, nil)
 	ruleEngine.SetUsageProvider(usageProvider)
 
-	aggregator := usage.NewAggregator(store, logger, reg, nil)
 	partitions := usage.NewPartitionManager(store, func() int { return settings.Get().Usage.RetainDays }, logger, nil)
 	partitions.Ensure(ctx)
 	health := usage.NewHealthSnapshot(store, ruleEngine, func() time.Duration { return settings.Get().Channel.HealthWindow.Std() }, logger, nil)
