@@ -102,9 +102,18 @@ INSERT INTO usage_logs (
 ) VALUES
   ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19),
   ($20,$21, ...)
+ON CONFLICT (request_id, created_at) DO NOTHING
 ```
 
 一次 100 行约 2–5ms，远快于 100 次单行插入。
+
+**写入幂等**：迁移 `0003_usage_request_unique` 在 `(request_id, created_at)` 上建唯一索引
+（分区表的唯一约束必须包含分区键，所以 `request_id` 与 `created_at` 成对）。两条写入路径
+（正常批量、恢复重放）都带 `ON CONFLICT DO NOTHING`：「INSERT 已提交但响应丢失」后的重试、
+多实例并发重放同一份 fallback 文件，都不会重复计数。恢复路径的插入条数以
+`RowsAffected` 为准，而不是「检查后认为缺失」的条数——先查后插在并发下会竞态。
+注意 `ON CONFLICT` 不去重**同一条多行 INSERT 内部**的重复，恢复路径在 Go 侧先按
+`request_id` 做批内去重。
 
 ### 1.4 落盘兜底
 
@@ -130,7 +139,11 @@ func (r *Recorder) fallbackToFile(batch []UsageRecord) {
 }
 ```
 
-**恢复任务**：启动时扫描 fallback 文件，尝试重新写入 DB，成功后删除文件。写入前按 `request_id` 去重，避免重复计数。
+**恢复任务**：启动时扫描 fallback 文件，尝试重新写入 DB，成功后删除文件。重放走
+`ON CONFLICT DO NOTHING` 幂等写入（见 1.3），并发重放也不会重复计数。明细重放成功后
+还要对文件内记录的时间范围补跑小时聚合（`AggregateRange`）；**聚合失败时文件保留**，
+等下次启动重试——否则明细已入库、文件被删，旧小时桶在 `usage_hourly` 里永久缺失。
+重放本身幂等，重试不会重复计数。
 
 **注意**：落盘也可能失败（磁盘满）。这时只能记日志并放弃——不要让网关因为统计失败而不可用。
 
@@ -366,6 +379,8 @@ func (m *PartitionManager) Run(ctx context.Context) {
 - 启动时确保当前月和后两个月分区存在
 - `CREATE TABLE IF NOT EXISTS ... PARTITION OF` 幂等
 - 保留 90 天（`usage.retain_days` 可配）：对整月早于 cutoff 的分区执行 `DROP TABLE`
+- **DEFAULT 分区按行过期**：落在所有月分区之外的记录（如恢复的超旧数据）进 `usage_logs_default`，
+  该分区永不 DROP；清理任务随后按同一 cutoff 逐行 `DELETE` 其中的过期记录，保证 retain_days 不留死角
 - `DROP TABLE` 分区**不可逆**，执行前确认不需要归档
 - **`usage_hourly` 不参与保留清理**：`DROP TABLE` 只删 `usage_logs` 明细分区，预聚合 bucket 永久保留（每渠道×模型×小时一行，体量可忽略）。因此查询范围超出 `usage.retain_days` 时，timeseries（读 `usage_hourly`）仍有数据，而 summary / logs（读明细表）没有——两者口径不一致是预期行为，不是数据丢失
 
@@ -404,6 +419,10 @@ func (m *PartitionManager) Run(ctx context.Context) {
 | 普通用户查询不带 user_id | 越权看到他人用量 | handler 强制注入 |
 | `DROP PARTITION` 前没归档 | 数据永久丢失 | 先导出再删 |
 | 落盘文件不清理 | 磁盘占满 | 恢复后删除 |
+| 提交成功但响应丢失后重试 | 用量翻倍 | 唯一索引 + `ON CONFLICT DO NOTHING` |
+| 恢复时先查存在再插入 | 并发重放竞态重复 | 直接幂等插入，以 `RowsAffected` 计数 |
+| 明细重放成功但聚合失败就删文件 | 旧小时桶永久缺失 | 文件保留到聚合也成功 |
+| 停机先停 recorder 再等 handler | 尾部请求用量丢失 | 等活跃 handler 排空（有界宽限）再停 |
 
 ## 8. 渠道健康快照
 
@@ -426,3 +445,4 @@ func (m *PartitionManager) Run(ctx context.Context) {
 | 2026-11-05 | 收敛：预聚合默认启用、每请求一条记录、权限范围、usage_percent 快照供给、迟到数据修正 |
 | 2026-11-18 | M5 落地：UsageProvider 增加 metric 维度；快照按启用规则的维度组合刷新；补充渠道健康快照的统计口径；落盘目录由 `WEIRGATE_DATA_DIR` 配置 |
 | 2026-11-22 | PR #7 评审修正：明确 `usage_hourly` 不随 retain_days 清理（timeseries 与 summary/logs 超保留期口径不一致属预期）；健康快照的熔断状态改为本机内存视图 |
+| 2026-11-23 | PR #7 二轮评审修正：写入幂等化（迁移 0003 唯一索引 + `ON CONFLICT DO NOTHING`，恢复计数以 `RowsAffected` 为准）；DEFAULT 分区按行过期；聚合失败保留 fallback 文件；停机等活跃 handler 排空后再停 recorder |

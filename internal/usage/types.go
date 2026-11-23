@@ -140,8 +140,9 @@ var (
 // InsertStore is the write surface the Recorder needs.
 type InsertStore interface {
 	InsertUsageLogs(ctx context.Context, records []Record) error
-	// InsertUsageLogsMissing inserts only records whose request_id is absent,
-	// so fallback recovery never double-counts. It returns the inserted count.
+	// InsertUsageLogsMissing atomically inserts only records whose request_id
+	// is absent (conflict dedup, safe under concurrent replays), so fallback
+	// recovery never double-counts. It returns the inserted count.
 	InsertUsageLogsMissing(ctx context.Context, records []Record) (int, error)
 }
 
@@ -161,4 +162,8 @@ type PartitionStore interface {
 	// DropUsagePartitionsBefore drops whole-month partitions ending at or
 	// before cutoff and returns their names.
 	DropUsagePartitionsBefore(ctx context.Context, cutoff time.Time) ([]string, error)
+	// DeleteExpiredDefaultUsageLogs removes rows older than cutoff from the
+	// DEFAULT partition, which whole-month drops never reach. It returns the
+	// number of rows deleted.
+	DeleteExpiredDefaultUsageLogs(ctx context.Context, cutoff time.Time) (int64, error)
 }

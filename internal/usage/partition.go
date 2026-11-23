@@ -52,6 +52,16 @@ func (m *PartitionManager) Cleanup(ctx context.Context) {
 	for _, name := range dropped {
 		m.logger.Info("dropped old usage partition", "partition", name, "retain_days", days)
 	}
+	// Rows that fell into the DEFAULT partition are invisible to whole-month
+	// drops; expire them by row so retain_days applies there too.
+	deleted, err := m.store.DeleteExpiredDefaultUsageLogs(ctx, cutoff)
+	if err != nil {
+		m.logger.Error("delete expired default-partition usage logs failed", "err", err)
+		return
+	}
+	if deleted > 0 {
+		m.logger.Info("deleted expired usage logs from default partition", "count", deleted, "retain_days", days)
+	}
 }
 
 // Run ensures partitions at startup and daily, cleaning up after each pass.

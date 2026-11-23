@@ -79,3 +79,19 @@ WHERE p.relname = 'usage_logs'`)
 	}
 	return dropped, nil
 }
+
+// DeleteExpiredDefaultUsageLogs removes rows older than cutoff from the
+// DEFAULT partition. Whole-month DROP cannot reach it: records that landed in
+// DEFAULT (old dates, or a month whose partition did not exist yet) would
+// otherwise outlive retain_days forever.
+func (s *Store) DeleteExpiredDefaultUsageLogs(ctx context.Context, cutoff time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM usage_logs_default WHERE created_at < $1`, cutoff.UTC())
+	if err != nil {
+		return 0, fmt.Errorf("delete expired default usage logs: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("delete expired default usage logs rows affected: %w", err)
+	}
+	return n, nil
+}

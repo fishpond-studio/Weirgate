@@ -12,11 +12,13 @@ import (
 )
 
 type fakePartitionStore struct {
-	ensureNow    time.Time
-	ensureMonths int
-	dropCutoff   time.Time
-	dropped      []string
-	err          error
+	ensureNow     time.Time
+	ensureMonths  int
+	dropCutoff    time.Time
+	dropped       []string
+	defaultCutoff time.Time
+	defaultCalls  int
+	err           error
 }
 
 func (f *fakePartitionStore) EnsureUsagePartitions(_ context.Context, now time.Time, months int) error {
@@ -27,6 +29,12 @@ func (f *fakePartitionStore) EnsureUsagePartitions(_ context.Context, now time.T
 func (f *fakePartitionStore) DropUsagePartitionsBefore(_ context.Context, cutoff time.Time) ([]string, error) {
 	f.dropCutoff = cutoff
 	return f.dropped, f.err
+}
+
+func (f *fakePartitionStore) DeleteExpiredDefaultUsageLogs(_ context.Context, cutoff time.Time) (int64, error) {
+	f.defaultCutoff = cutoff
+	f.defaultCalls++
+	return 0, f.err
 }
 
 func TestPartitionManager_EnsureAndCleanup(t *testing.T) {
@@ -41,6 +49,8 @@ func TestPartitionManager_EnsureAndCleanup(t *testing.T) {
 
 	m.Cleanup(context.Background())
 	assert.Equal(t, now.AddDate(0, 0, -90), store.dropCutoff)
+	assert.Equal(t, now.AddDate(0, 0, -90), store.defaultCutoff, "DEFAULT partition rows must expire at the same cutoff")
+	assert.Equal(t, 1, store.defaultCalls)
 
 	// Invalid retention falls back to 90 days instead of dropping everything.
 	m2 := NewPartitionManager(store, func() int { return 0 }, nil, func() time.Time { return now })

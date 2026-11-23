@@ -248,9 +248,10 @@ func TestRecorder_RecoverBackfillsAggregation(t *testing.T) {
 	var gotFrom, gotTo time.Time
 	r := NewRecorder(store, RecorderOptions{
 		FallbackDir: dir,
-		OnRecovered: func(_ context.Context, from, to time.Time) {
+		OnRecovered: func(_ context.Context, from, to time.Time) error {
 			calls++
 			gotFrom, gotTo = from, to
+			return nil
 		},
 	})
 
@@ -295,6 +296,45 @@ type failMissingStore struct{ fakeInsertStore }
 
 func (f *failMissingStore) InsertUsageLogsMissing(context.Context, []Record) (int, error) {
 	return 0, errors.New("still down")
+}
+
+// TestRecorder_RecoverKeepsFileOnAggregationFailure: when the detail replay
+// succeeds but the hourly backfill fails, deleting the file would leave the
+// old hours permanently missing from usage_hourly. The file must survive until
+// a replay where both steps succeed; the retry must not double-count.
+func TestRecorder_RecoverKeepsFileOnAggregationFailure(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	store := &fakeInsertStore{}
+	var calls int
+	r := NewRecorder(store, RecorderOptions{
+		FallbackDir: dir,
+		OnRecovered: func(context.Context, time.Time, time.Time) error {
+			calls++
+			if calls == 1 {
+				return errors.New("aggregate down")
+			}
+			return nil
+		},
+	})
+
+	path := filepath.Join(dir, "usage-fallback-4.jsonl")
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	require.NoError(t, json.NewEncoder(f).Encode(testRecord("agg-fail-1")))
+	require.NoError(t, f.Close())
+
+	r.RecoverFallback(context.Background())
+	_, err = os.Stat(path)
+	assert.NoError(t, err, "file must survive a failed backfill")
+	assert.Equal(t, 1, calls)
+
+	r.RecoverFallback(context.Background())
+	_, err = os.Stat(path)
+	assert.True(t, os.IsNotExist(err), "file must be deleted once backfill succeeds")
+	assert.Equal(t, 2, calls)
+	assert.Len(t, store.missing, 2, "retry replays the file again")
+	assert.True(t, store.inserted["agg-fail-1"])
 }
 
 func TestRecorder_ShutdownFlushesQueue(t *testing.T) {

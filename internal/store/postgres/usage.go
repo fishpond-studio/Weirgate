@@ -49,27 +49,36 @@ func usageInsertArgs(records []usage.Record, startParam int) ([]any, string) {
 	return args, strings.Join(rows, ",")
 }
 
-// InsertUsageLogs writes a batch of usage records in one statement.
+// usageConflictClause makes writes idempotent against the unique index from
+// migration 0003: a retry after "committed but the response timed out", or a
+// concurrent fallback replay, must not double-count.
+const usageConflictClause = ` ON CONFLICT (request_id, created_at) DO NOTHING`
+
+// InsertUsageLogs writes a batch of usage records in one statement. Re-inserting
+// an already-committed batch is a no-op, so insertWithRetry is safe to retry.
 func (s *Store) InsertUsageLogs(ctx context.Context, records []usage.Record) error {
 	if len(records) == 0 {
 		return nil
 	}
 	args, rows := usageInsertArgs(records, 1)
-	q := `INSERT INTO usage_logs ` + usageInsertColumns + ` VALUES ` + rows
+	q := `INSERT INTO usage_logs ` + usageInsertColumns + ` VALUES ` + rows + usageConflictClause
 	if _, err := s.db.ExecContext(ctx, q, args...); err != nil {
 		return fmt.Errorf("insert usage logs: %w", err)
 	}
 	return nil
 }
 
-// InsertUsageLogsMissing inserts only records whose request_id is not present
-// in usage_logs, deduplicating both against the table and within the batch.
-// It returns the number of rows actually inserted.
+// InsertUsageLogsMissing inserts records whose (request_id, created_at) is not
+// already present, atomically via ON CONFLICT DO NOTHING so concurrent replays
+// across instances cannot double-count. It returns the number of rows actually
+// inserted.
 func (s *Store) InsertUsageLogsMissing(ctx context.Context, records []usage.Record) (int, error) {
 	if len(records) == 0 {
 		return 0, nil
 	}
 
+	// ON CONFLICT does not resolve duplicates within a single INSERT statement,
+	// so collapse repeated request IDs in the batch first.
 	seen := make(map[string]bool, len(records))
 	unique := make([]usage.Record, 0, len(records))
 	for _, rec := range records {
@@ -80,63 +89,17 @@ func (s *Store) InsertUsageLogsMissing(ctx context.Context, records []usage.Reco
 		unique = append(unique, rec)
 	}
 
-	ids := make([]string, len(unique))
-	idArgs := make([]any, len(unique))
-	for i, rec := range unique {
-		ids[i] = fmt.Sprintf("$%d", i+1)
-		idArgs[i] = rec.RequestID
-	}
-
-	// Bound the existence check to the batch's time range so partition
-	// pruning applies; request IDs are UUIDs, collisions across ranges are
-	// not a practical concern.
-	minCreated, maxCreated := unique[0].CreatedAt, unique[0].CreatedAt
-	for _, rec := range unique[1:] {
-		if rec.CreatedAt.Before(minCreated) {
-			minCreated = rec.CreatedAt
-		}
-		if rec.CreatedAt.After(maxCreated) {
-			maxCreated = rec.CreatedAt
-		}
-	}
-	fromParam := len(unique) + 1
-	toParam := len(unique) + 2
-	idArgs = append(idArgs, minCreated.UTC().Add(-time.Hour), maxCreated.UTC().Add(time.Hour))
-
-	existing := make(map[string]bool)
-	q := fmt.Sprintf(`SELECT DISTINCT request_id FROM usage_logs
-WHERE request_id IN (%s) AND created_at >= $%d AND created_at < $%d`,
-		strings.Join(ids, ","), fromParam, toParam)
-	if err := s.collectExistingRequestIDs(ctx, q, idArgs, existing); err != nil {
-		return 0, err
-	}
-
-	missing := make([]usage.Record, 0, len(unique))
-	for _, rec := range unique {
-		if !existing[rec.RequestID] {
-			missing = append(missing, rec)
-		}
-	}
-	if err := s.InsertUsageLogs(ctx, missing); err != nil {
-		return 0, err
-	}
-	return len(missing), nil
-}
-
-func (s *Store) collectExistingRequestIDs(ctx context.Context, q string, args []any, existing map[string]bool) error {
-	rows, err := s.db.QueryContext(ctx, q, args...)
+	args, rows := usageInsertArgs(unique, 1)
+	q := `INSERT INTO usage_logs ` + usageInsertColumns + ` VALUES ` + rows + usageConflictClause
+	res, err := s.db.ExecContext(ctx, q, args...)
 	if err != nil {
-		return fmt.Errorf("check existing usage logs: %w", err)
+		return 0, fmt.Errorf("insert usage logs missing: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return err
-		}
-		existing[id] = true
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("insert usage logs missing rows affected: %w", err)
 	}
-	return rows.Err()
+	return int(n), nil
 }
 
 // AggregateUsageHourly rolls [from, to) of usage_logs into usage_hourly with

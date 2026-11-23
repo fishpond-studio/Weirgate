@@ -187,11 +187,17 @@ func TestAggregator_AggregateRangeAlignsHours(t *testing.T) {
 	t.Parallel()
 	store := &fakeQueryStore{}
 	a := NewAggregator(store, nil, nil, nil)
-	a.AggregateRange(context.Background(),
+	require.NoError(t, a.AggregateRange(context.Background(),
 		time.Date(2026, 11, 17, 3, 45, 0, 0, time.UTC),
-		time.Date(2026, 11, 17, 5, 10, 0, 0, time.UTC))
+		time.Date(2026, 11, 17, 5, 10, 0, 0, time.UTC)))
 	assert.Equal(t, time.Date(2026, 11, 17, 3, 0, 0, 0, time.UTC), store.aggFrom)
 	assert.Equal(t, time.Date(2026, 11, 17, 6, 0, 0, 0, time.UTC), store.aggTo)
+
+	// The error must reach the caller so fallback recovery keeps the file.
+	store.err = errors.New("down")
+	assert.Error(t, a.AggregateRange(context.Background(),
+		time.Date(2026, 11, 17, 3, 45, 0, 0, time.UTC),
+		time.Date(2026, 11, 17, 5, 10, 0, 0, time.UTC)))
 }
 
 type fakeCircuit struct{ open map[int64]bool }

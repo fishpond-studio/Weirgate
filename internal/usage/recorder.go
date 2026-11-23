@@ -38,8 +38,9 @@ type RecorderOptions struct {
 	FallbackDir string
 	// OnRecovered is called after a fallback file replays successfully, with
 	// the batch's CreatedAt range, so pre-aggregation can backfill buckets
-	// outside the rolling window. Optional.
-	OnRecovered func(ctx context.Context, from, to time.Time)
+	// outside the rolling window. When it returns an error the file is kept
+	// for a later retry. Optional.
+	OnRecovered func(ctx context.Context, from, to time.Time) error
 	Logger      *slog.Logger
 	Metrics     RecorderMetrics
 	Now         func() time.Time
@@ -324,7 +325,13 @@ func (r *Recorder) recoverFile(ctx context.Context, path string) {
 					maxCreated = rec.CreatedAt
 				}
 			}
-			r.opts.OnRecovered(ctx, minCreated, maxCreated)
+			if err := r.opts.OnRecovered(ctx, minCreated, maxCreated); err != nil {
+				// Deleting now would leave the old hours permanently missing
+				// from usage_hourly. Replay is conflict-deduplicated, so keeping
+				// the file for the next startup is safe.
+				r.logger.Warn("backfill aggregation failed, keeping fallback file", "err", err, "path", path)
+				return
+			}
 		}
 	}
 	if err := os.Remove(path); err != nil {

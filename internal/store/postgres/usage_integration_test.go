@@ -2,6 +2,10 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
+	"net/url"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -388,4 +392,137 @@ func TestUsagePartitions_EnsureAndDrop(t *testing.T) {
 	var count int64
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM usage_logs WHERE request_id = 'old-row'`).Scan(&count))
 	assert.Zero(t, count)
+}
+
+// TestUsageLogs_RetryAfterCommitIsIdempotent simulates "the INSERT committed
+// but the response was lost": the retry path replays the same batch and must
+// not double-count, on both insert paths.
+func TestUsageLogs_RetryAfterCommitIsIdempotent(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	batch := []usage.Record{
+		usageTestRecord("retry-1", 1, 10, "gpt-4o", now, 200, "done", 10, 5, 100),
+		usageTestRecord("retry-2", 1, 10, "gpt-4o", now.Add(time.Second), 500, "", 1, 1, 200),
+	}
+	require.NoError(t, s.InsertUsageLogs(ctx, batch))
+	require.NoError(t, s.InsertUsageLogs(ctx, batch)) // retry after lost response
+
+	var count int64
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM usage_logs`).Scan(&count))
+	assert.Equal(t, int64(2), count)
+
+	inserted, err := s.InsertUsageLogsMissing(ctx, batch)
+	require.NoError(t, err)
+	assert.Zero(t, inserted)
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM usage_logs`).Scan(&count))
+	assert.Equal(t, int64(2), count)
+}
+
+// TestUsageLogs_ConcurrentRecoveryDeduplicates replays the same fallback batch
+// from many goroutines at once. The old check-then-insert path raced here;
+// ON CONFLICT must keep both the table and the reported counts exact.
+func TestUsageLogs_ConcurrentRecoveryDeduplicates(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	records := []usage.Record{
+		usageTestRecord("conc-1", 1, 10, "gpt-4o", now, 200, "done", 10, 5, 100),
+		usageTestRecord("conc-2", 1, 10, "gpt-4o", now.Add(time.Second), 200, "done", 10, 5, 100),
+		usageTestRecord("conc-3", 1, 10, "gpt-4o", now.Add(2*time.Second), 200, "done", 10, 5, 100),
+	}
+	require.NoError(t, s.InsertUsageLogs(ctx, records[:1])) // one already committed
+
+	// newTestSchema pins the pool to one connection, which would serialize the
+	// replays. Open a multi-connection pool scoped to the same schema so the
+	// inserts truly interleave.
+	var schema string
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema))
+	multi, err := sql.Open("pgx", scopedPoolDSN(t, testDSN(t), schema))
+	require.NoError(t, err)
+	defer multi.Close()
+	multi.SetMaxOpenConns(8)
+	ms := NewStore(multi)
+
+	const workers = 8
+	var wg sync.WaitGroup
+	results := make(chan int, workers)
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n, err := ms.InsertUsageLogsMissing(ctx, records)
+			if err != nil {
+				errs <- err
+				return
+			}
+			results <- n
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	close(results)
+	total := 0
+	for n := range results {
+		total += n
+	}
+	assert.Equal(t, 2, total, "each missing row must be counted once across concurrent replays")
+
+	var count int64
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM usage_logs`).Scan(&count))
+	assert.Equal(t, int64(3), count)
+}
+
+// scopedPoolDSN appends a search_path option so every pooled connection sees
+// the test schema, in both URL and key/value DSN forms.
+func scopedPoolDSN(t *testing.T, dsn, schema string) string {
+	t.Helper()
+	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
+		u, err := url.Parse(dsn)
+		require.NoError(t, err)
+		q := u.Query()
+		q.Set("options", "-c search_path="+schema)
+		// pgx does not decode '+' back to space in query values.
+		u.RawQuery = strings.ReplaceAll(q.Encode(), "+", "%20")
+		return u.String()
+	}
+	return dsn + " options='-c search_path=" + schema + "'"
+}
+
+// TestUsageDefaultPartition_ExpiredRowsDeleted: rows outside every month
+// partition land in usage_logs_default, which is never dropped; retain_days
+// must still expire them row by row at the same cutoff.
+func TestUsageDefaultPartition_ExpiredRowsDeleted(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Migrations create only the DEFAULT partition, so both rows land there.
+	old := now.AddDate(0, -5, 0)
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{
+		usageTestRecord("def-old", 1, 1, "m", old, 200, "done", 1, 1, 1),
+		usageTestRecord("def-new", 1, 1, "m", now, 200, "done", 1, 1, 1),
+	}))
+	var inDefault int64
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM usage_logs_default`).Scan(&inDefault))
+	require.Equal(t, int64(2), inDefault)
+
+	deleted, err := s.DeleteExpiredDefaultUsageLogs(ctx, now.AddDate(0, 0, -90))
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), deleted)
+
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM usage_logs_default`).Scan(&inDefault))
+	assert.Equal(t, int64(1), inDefault)
+	var kept int64
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM usage_logs WHERE request_id = 'def-new'`).Scan(&kept))
+	assert.Equal(t, int64(1), kept)
 }

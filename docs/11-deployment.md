@@ -274,10 +274,11 @@ func main() {
         slog.Error("http shutdown error", "err", err)
     }
 
-    // 2. 取消后台任务
-    cancelBackground()
+    // 2. 等活跃 handler 真正退出（最多 5s 宽限），再停用量 Recorder
+    stopRecorderAfterHandlers(&activeRequests, 5*time.Second, cancelRecorder, logger)
 
-    // 3. 等待后台任务退出（用量 Recorder 会在退出前 flush）
+    // 3. 取消其余后台任务，等待退出（Recorder 会在退出前 flush）
+    cancelBackground()
     wg.Wait()
 
     // 4. 关闭 DB/Redis 连接
@@ -288,12 +289,16 @@ func main() {
 }
 ```
 
+`activeRequests` 是最外层中间件维护的 `sync.WaitGroup`（每个 handler 进入 +1、退出 -1）。
+
 **关键顺序**：
 
 1. `srv.Shutdown` 等待在途请求完成（包括流式请求）
-2. 后台任务需要显式取消
-3. **用量写入的 flush 必须在最后**——否则 channel 里的记录会丢失
-4. 容器 `stop_grace_period`（30s）必须大于 `Shutdown` 超时（25s）
+2. **`Shutdown` 的超时不会终止仍在跑的 handler**：超时返回后 handler 可能还在执行、
+   还会在最后一刻 `Enqueue` 用量记录。必须先等 `activeRequests` 排空（有界宽限 5s，
+   防止卡死的 handler 拖住停机），再取消 Recorder——否则尾部请求的用量会丢
+3. 其余后台任务显式取消；**用量写入的 flush 必须在 DB 关闭之前**
+4. 容器 `stop_grace_period`（30s）必须覆盖 `Shutdown` 超时（25s）+ 排空宽限（5s）
 
 **流式请求**：`srv.Shutdown` 会等待所有连接关闭。如果某个流式请求持续 5 分钟，`Shutdown` 会被 25s 超时打断。建议对长流式请求在 SIGTERM 后主动发送结束事件并关闭。
 
@@ -530,8 +535,9 @@ pg_restore -h host -U weirgate -d weirgate_restored -Fc /backup/weirgate-2026110
 |---|---|---|
 | 用 CGO 编译 | 依赖 glibc 版本，部署失败 | `CGO_ENABLED=0` |
 | 前端产物没嵌入 | 面板 404 | `make build` 先构建前端；保留 `.gitkeep` 保证可编译 |
-| 优雅关闭时没 flush 用量 | 丢数据 | `Shutdown` 后再 cancel 后台任务 |
-| `stop_grace_period` 小于 `Shutdown` 超时 | 被 SIGKILL，丢失在途请求 | 容器 30s，Shutdown 25s |
+| 优雅关闭时没 flush 用量 | 丢数据 | 等活跃 handler 排空后再停 Recorder，flush 在 DB 关闭前 |
+| `Shutdown` 超时返回就 cancel Recorder | 尾部 handler 的用量丢失 | `stopRecorderAfterHandlers` 有界宽限等 `activeRequests` 排空 |
+| `stop_grace_period` 小于停机总时长 | 被 SIGKILL，丢失在途请求 | 容器 30s ≥ Shutdown 25s + 排空宽限 5s |
 | 健康检查太严格（Redis 故障就 503） | Redis 抖动导致全实例摘除 | Redis 故障返回 200 + degraded |
 | 日志写文件 | 容器重启后丢失 | 写 stdout |
 | 日志打印请求体/Authorization | 泄露用户数据/凭据 | 只打印摘要，统一脱敏 |
@@ -548,3 +554,4 @@ pg_restore -h host -U weirgate -d weirgate_restored -Fc /backup/weirgate-2026110
 |---|---|
 | 2026-11-05 | 初稿（工程版：无前端、ADMIN_TOKEN） |
 | 2026-11-05 | 收敛：Vue3 嵌入构建、compose 环境变量改为 OIDC、健康检查降级策略、规则/鉴权指标 |
+| 2026-11-23 | PR #7 二轮评审修正：优雅关闭先等活跃 handler 排空（有界宽限 5s）再停用量 Recorder，避免尾部请求用量丢失 |

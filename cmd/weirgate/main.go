@@ -223,6 +223,8 @@ func run() error {
 		httpapi.Metrics(reg),
 		httpapi.AccessLog(logger),
 	)
+	var activeRequests sync.WaitGroup
+	handler = trackActive(&activeRequests, handler)
 
 	srv := &http.Server{
 		Addr:              env.HTTPAddr,
@@ -254,8 +256,10 @@ func run() error {
 		logger.Error("http shutdown", "err", err)
 	}
 
-	// Flush usage after the HTTP drain so no completed request is lost.
-	cancelRecorder()
+	// Shutdown's deadline does not terminate active handlers; wait for their
+	// final Enqueue before stopping the recorder so no completed request is
+	// lost, then flush the queue.
+	stopRecorderAfterHandlers(&activeRequests, 5*time.Second, cancelRecorder, logger)
 	<-recorderDone
 	cancelUsage()
 	usageJobs.Wait()
