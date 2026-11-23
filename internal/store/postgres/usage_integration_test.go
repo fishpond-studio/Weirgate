@@ -421,6 +421,30 @@ func TestUsageLogs_RetryAfterCommitIsIdempotent(t *testing.T) {
 	assert.Equal(t, int64(2), count)
 }
 
+// TestUsageLogsMissing_DedupKeysOnConflictPair: the in-batch dedup key must
+// match the DB conflict pair (request_id, created_at). Rows sharing request_id
+// but differing in created_at are distinct and must both be inserted; only
+// exact repeats of the pair collapse.
+func TestUsageLogsMissing_DedupKeysOnConflictPair(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	batch := []usage.Record{
+		usageTestRecord("same-id", 1, 10, "gpt-4o", now, 200, "done", 10, 5, 100),
+		usageTestRecord("same-id", 1, 10, "gpt-4o", now.Add(time.Second), 200, "done", 10, 5, 100),
+		usageTestRecord("same-id", 1, 10, "gpt-4o", now, 200, "done", 10, 5, 100), // exact repeat of the first
+	}
+	inserted, err := s.InsertUsageLogsMissing(ctx, batch)
+	require.NoError(t, err)
+	assert.Equal(t, 2, inserted)
+
+	var count int64
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM usage_logs`).Scan(&count))
+	assert.Equal(t, int64(2), count)
+}
+
 // TestUsageLogs_ConcurrentRecoveryDeduplicates replays the same fallback batch
 // from many goroutines at once. The old check-then-insert path raced here;
 // ON CONFLICT must keep both the table and the reported counts exact.

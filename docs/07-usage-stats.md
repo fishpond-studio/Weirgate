@@ -108,12 +108,15 @@ ON CONFLICT (request_id, created_at) DO NOTHING
 一次 100 行约 2–5ms，远快于 100 次单行插入。
 
 **写入幂等**：迁移 `0003_usage_request_unique` 在 `(request_id, created_at)` 上建唯一索引
-（分区表的唯一约束必须包含分区键，所以 `request_id` 与 `created_at` 成对）。两条写入路径
+（分区表的唯一约束必须包含分区键，所以 `request_id` 与 `created_at` 成对）。建索引前先
+`DELETE ... USING` 清理存量重复（每个键保留最小 `id`）——幂等化之前重试批次可能已写入重复行，
+不去重会让 `CREATE UNIQUE INDEX` 失败、卡住启动。两条写入路径
 （正常批量、恢复重放）都带 `ON CONFLICT DO NOTHING`：「INSERT 已提交但响应丢失」后的重试、
 多实例并发重放同一份 fallback 文件，都不会重复计数。恢复路径的插入条数以
 `RowsAffected` 为准，而不是「检查后认为缺失」的条数——先查后插在并发下会竞态。
 注意 `ON CONFLICT` 不去重**同一条多行 INSERT 内部**的重复，恢复路径在 Go 侧先按
-`request_id` 做批内去重。
+冲突键 `(request_id, created_at)` 做批内去重（`created_at` 取 `UnixMicro`，与 PG
+`timestamptz` 的微秒精度一致）；只按 `request_id` 去重会误丢同 ID 不同时刻的合法行。
 
 ### 1.4 落盘兜底
 
@@ -446,3 +449,4 @@ func (m *PartitionManager) Run(ctx context.Context) {
 | 2026-11-18 | M5 落地：UsageProvider 增加 metric 维度；快照按启用规则的维度组合刷新；补充渠道健康快照的统计口径；落盘目录由 `WEIRGATE_DATA_DIR` 配置 |
 | 2026-11-22 | PR #7 评审修正：明确 `usage_hourly` 不随 retain_days 清理（timeseries 与 summary/logs 超保留期口径不一致属预期）；健康快照的熔断状态改为本机内存视图 |
 | 2026-11-23 | PR #7 二轮评审修正：写入幂等化（迁移 0003 唯一索引 + `ON CONFLICT DO NOTHING`，恢复计数以 `RowsAffected` 为准）；DEFAULT 分区按行过期；聚合失败保留 fallback 文件；停机等活跃 handler 排空后再停 recorder |
+| 2026-11-24 | PR #7 三轮评审修正：迁移 0003 建索引前先清理存量重复（保留最小 id）；批内去重改按冲突键 `(request_id, created_at)`（微秒精度） |

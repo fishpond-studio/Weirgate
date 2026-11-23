@@ -26,6 +26,15 @@ func testDSN(t *testing.T) string {
 // newTestSchema opens a connection scoped to a fresh schema and runs migrations.
 func newTestSchema(t *testing.T) *sql.DB {
 	t.Helper()
+	db := newTestSchemaDB(t)
+	require.NoError(t, Migrate(context.Background(), db, migrations.FS()))
+	return db
+}
+
+// newTestSchemaDB is newTestSchema without migrations, so a test can apply a
+// subset of migrations, seed data, then apply the rest.
+func newTestSchemaDB(t *testing.T) *sql.DB {
+	t.Helper()
 
 	dsn := testDSN(t)
 	db, err := sql.Open("pgx", dsn)
@@ -46,7 +55,6 @@ func newTestSchema(t *testing.T) *sql.DB {
 		db.Close()
 	})
 
-	require.NoError(t, Migrate(ctx, db, migrations.FS()))
 	return db
 }
 

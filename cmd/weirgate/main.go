@@ -223,7 +223,7 @@ func run() error {
 		httpapi.Metrics(reg),
 		httpapi.AccessLog(logger),
 	)
-	var activeRequests sync.WaitGroup
+	var activeRequests activeTracker
 	handler = trackActive(&activeRequests, handler)
 
 	srv := &http.Server{
@@ -258,8 +258,9 @@ func run() error {
 
 	// Shutdown's deadline does not terminate active handlers; wait for their
 	// final Enqueue before stopping the recorder so no completed request is
-	// lost, then flush the queue.
-	stopRecorderAfterHandlers(&activeRequests, 5*time.Second, cancelRecorder, logger)
+	// lost, then flush the queue. On grace expiry srv.Close cancels the
+	// remaining handlers' contexts, followed by a second bounded drain.
+	stopRecorderAfterHandlers(&activeRequests, 5*time.Second, func() { _ = srv.Close() }, cancelRecorder, logger)
 	<-recorderDone
 	cancelUsage()
 	usageJobs.Wait()

@@ -247,8 +247,9 @@ func (r *Recorder) fallbackToFile(batch []Record) {
 }
 
 // RecoverFallback replays fallback files into the DB and deletes each file
-// after a successful write. Records are deduplicated by request_id so a replay
-// after a partially committed batch never double-counts.
+// after a successful write. The store deduplicates on the conflict key
+// (request_id, created_at), so a replay after a partially committed batch
+// never double-counts.
 func (r *Recorder) RecoverFallback(ctx context.Context) {
 	if r.opts.FallbackDir == "" {
 		return

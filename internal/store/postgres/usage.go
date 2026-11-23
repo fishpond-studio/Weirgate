@@ -78,14 +78,22 @@ func (s *Store) InsertUsageLogsMissing(ctx context.Context, records []usage.Reco
 	}
 
 	// ON CONFLICT does not resolve duplicates within a single INSERT statement,
-	// so collapse repeated request IDs in the batch first.
-	seen := make(map[string]bool, len(records))
+	// so collapse repeats of the conflict key first. The key must match the
+	// index exactly — (request_id, created_at), not request_id alone — or rows
+	// that differ only in created_at would be silently dropped. Microsecond
+	// precision mirrors PG timestamptz, so Go-side keys agree with the index.
+	type conflictKey struct {
+		requestID     string
+		createdMicros int64
+	}
+	seen := make(map[conflictKey]bool, len(records))
 	unique := make([]usage.Record, 0, len(records))
 	for _, rec := range records {
-		if seen[rec.RequestID] {
+		key := conflictKey{rec.RequestID, rec.CreatedAt.UnixMicro()}
+		if seen[key] {
 			continue
 		}
-		seen[rec.RequestID] = true
+		seen[key] = true
 		unique = append(unique, rec)
 	}
 
