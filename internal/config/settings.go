@@ -174,6 +174,14 @@ type SettingsStore interface {
 	LoadSettings(ctx context.Context) (map[string]json.RawMessage, error)
 }
 
+// SettingRow is one settings row with its update metadata.
+type SettingRow struct {
+	Key       string
+	Value     json.RawMessage
+	UpdatedAt time.Time
+	UpdatedBy *int64
+}
+
 // Manager holds the current settings snapshot.
 type Manager struct {
 	store   SettingsStore
@@ -222,7 +230,27 @@ func (m *Manager) load(ctx context.Context) (*Settings, error) {
 		return nil
 	}
 
-	keys := map[string]any{
+	keys := settingTargets(&s)
+	for key, dst := range keys {
+		if err := apply(key, dst); err != nil {
+			return nil, err
+		}
+	}
+	for key := range raw {
+		if _, known := keys[key]; !known {
+			slog.Warn("ignoring unknown setting", "key", key)
+		}
+	}
+
+	if err := s.Validate(); err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+// settingTargets maps every writable setting key to its field in s.
+func settingTargets(s *Settings) map[string]any {
+	return map[string]any{
 		"auth.session_ttl":                  &s.Auth.SessionTTL,
 		"auth.login_ip_per_minute":          &s.Auth.LoginIPPerMinute,
 		"rate_limit.token_per_minute":       &s.RateLimit.TokenPerMinute,
@@ -243,21 +271,26 @@ func (m *Manager) load(ctx context.Context) (*Settings, error) {
 		"usage.flush_interval":              &s.Usage.FlushInterval,
 		"usage.retain_days":                 &s.Usage.RetainDays,
 	}
-	for key, dst := range keys {
-		if err := apply(key, dst); err != nil {
-			return nil, err
-		}
-	}
-	for key := range raw {
-		if _, known := keys[key]; !known {
-			slog.Warn("ignoring unknown setting", "key", key)
-		}
-	}
+}
 
-	if err := s.Validate(); err != nil {
-		return nil, err
+// ErrUnknownSetting is returned when a key is not in the whitelist.
+var ErrUnknownSetting = errors.New("unknown setting key")
+
+// ValidateUpdate checks a proposed key/value against the whitelist, the
+// field's JSON type, and the range rules, without touching the snapshot.
+func (m *Manager) ValidateUpdate(key string, value json.RawMessage) error {
+	s := *m.Get()
+	// json.Unmarshal merges into an existing map; start fresh so validation
+	// never mutates the shared snapshot's map.
+	s.RateLimit.ModelPerMinute = nil
+	dst, ok := settingTargets(&s)[key]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrUnknownSetting, key)
 	}
-	return &s, nil
+	if err := json.Unmarshal(value, dst); err != nil {
+		return fmt.Errorf("invalid value for %s: %w", key, err)
+	}
+	return s.Validate()
 }
 
 // NotifyChange asks the reload loop to refresh immediately.
