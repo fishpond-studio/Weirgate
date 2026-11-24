@@ -86,7 +86,7 @@
 **未完成项**
 
 - [x] `POST /api/channels/:id/test`（已在 M3 落地）
-- [ ] 渠道健康快照（最近 5 分钟成功率，随 M5 的用量数据）
+- [x] 渠道健康快照（最近 5 分钟成功率，已随 M5 落地，`GET /api/channels` 返回 `health` 字段）
 
 **验收标准**
 
@@ -185,34 +185,39 @@
 
 ### M5 统计：异步落库 + 预聚合 + 查询 API
 
+**状态：代码已完成**（异步批量写入、落盘兜底与启动恢复、分区管理、每小时预聚合、`usage_percent` 真实快照、summary/timeseries/logs 查询 API 与权限过滤、渠道健康快照全部落地，并通过真实 PG 端到端验证）
+
 **目标**：每请求一条用量记录、分区管理、用量预聚合、面板/明细 API、权限过滤。
 
 | 任务 | 产出 |
 |---|---|
-| UsageRecord 组装 | relay 结束时产出，含映射/重试/结局 |
-| 异步写入 | channel + 批量 insert |
-| 落盘兜底 | fallback 文件 + 启动恢复 |
-| 分区管理 | 自动创建/清理 |
-| 每小时预聚合 | 两小时回看、覆盖写 |
-| 规则用量快照 | `UsageProvider` 实现 |
-| 查询 API | summary / timeseries / logs |
-| 权限过滤 | 普通用户只看自己 |
-| 前端数据契约 | 面板所需字段 |
+| UsageRecord 组装 | ✅ relay 结束时产出，含映射/重试/结局（M3 已有，M5 接真实 recorder） |
+| 异步写入 | ✅ channel(10000) + 批量 insert，满则丢弃计数 |
+| 落盘兜底 | ✅ fallback JSONL + 启动按 request_id 去重补写 |
+| 分区管理 | ✅ 启动/每日确保本月+后两月；整月早于保留期的分区 DROP |
+| 每小时预聚合 | ✅ 每分钟跑、两小时回看、`ON CONFLICT` 覆盖写 |
+| 规则用量快照 | ✅ `usage.Provider` 实现 `UsageProvider`（含 metric 维度），60s 刷新 |
+| 查询 API | ✅ `GET /api/usage/summary` / `timeseries` / `logs` |
+| 权限过滤 | ✅ handler 强制注入 scopeUserID；timeseries 用户过滤时按需回落明细 |
+| 前端数据契约 | ✅ 契约见 02-api-contract §5.6；渠道列表补 `health` 字段 |
+| 配置接入 | ✅ `usage.batch_size` / `flush_interval` / `retain_days`、`channel.health_window` 热更新；`WEIRGATE_DATA_DIR` |
+| 指标 | ✅ batch_size Histogram、snapshot_age Gauge 等全部接入 |
+| 优雅关闭 flush | ✅ HTTP drain 后 flush 用量队列（M7 验收项提前落地） |
 
 **验收标准**
 
-- [ ] 每个请求有且仅有一条 `usage_logs` 记录
-- [ ] `client_gone` 记录的 token 不为 0
-- [ ] 重试请求只记一条，`retry_count` 正确
-- [ ] 批量写入生效（日志显示每次 100 行）
-- [ ] DB 故障时落盘，恢复后补写且不重复
-- [ ] summary 按 model/channel/user/protocol/kind 分组正确
-- [ ] 流式 `end_reason=error` / `incomplete` 的请求在 summary 中计入 errors，`client_gone` 不计
-- [ ] timeseries 的 hour/day 正确；当前小时读明细
-- [ ] 预聚合幂等，迟到数据被两小时回看修正
-- [ ] 分区自动创建；90 天前分区被清理
-- [ ] 普通用户查不到他人用量
-- [ ] `usage` 覆盖率 ≥ 70%
+- [x] 每个请求有且仅有一条 `usage_logs` 记录（规则拒绝且未达上游的请求除外，见 07 §1.1）
+- [x] `client_gone` 记录的 token 不为 0（M3 流式测试断言，M5 落库路径复用）
+- [x] 重试请求只记一条，`retry_count` 正确（relay 单测断言最后渠道与重试次数）
+- [x] 批量写入生效（按 `usage.batch_size` 攒批，`weirgate_usage_batch_size` 可观测；集成测试覆盖满批 flush）
+- [x] DB 故障时落盘，恢复后补写且不重复（真实 PG 停机演练 + 集成测试去重断言）
+- [x] summary 按 model/channel/user/protocol/kind 分组正确（真实 PG 集成测试）
+- [x] 流式 `end_reason=error` / `incomplete` 的请求在 summary 中计入 errors，`client_gone` 不计（含非流式断开的 499）
+- [x] timeseries 的 hour/day 正确；当前小时读明细（bucket 固定 UTC；用户过滤且渠道共享时整段回落明细）
+- [x] 预聚合幂等，迟到数据被两小时回看修正（集成测试重跑与迟到断言）
+- [x] 分区自动创建；90 天前分区被清理（真实 PG 验证本月+后两月创建、旧月 DROP、DEFAULT 保留）
+- [x] 普通用户查不到他人用量（handler 单测 + 真实 PG 端到端：Bob 传 Alice 的 user_id 仍只见自己）
+- [x] `usage` 覆盖率 ≥ 70%（实测 82.0%），`-race` 通过
 
 ---
 
@@ -412,3 +417,4 @@ M1 ─→ M2 ─→ M3 ─→ M5 ─→ M6 ─→ M7
 | 2026-11-05 | 初稿（工程版：5 人 6 周，W1–W6） |
 | 2026-11-05 | 收敛：改为 M1–M7 依赖顺序、3–4 人、无硬期限；加入 OIDC、互转、规则引擎、前端里程碑与验收 |
 | 2026-11-05 | M3 落地：更新 M2/M3 完成状态与验收项记录 |
+| 2026-11-18 | M5 落地：用量异步写入/落盘恢复/分区/预聚合/快照/查询 API 全部完成并通过真实 PG 验收；M2 渠道健康快照随之完成 |

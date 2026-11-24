@@ -41,7 +41,12 @@ func evalUsagePercent(
 		tz = "Asia/Shanghai"
 	}
 
-	used, updatedAt, ok := provider.ChannelUsage(channelID, model, cfg.Basis, cfg.Period, tz, now)
+	metric := cfg.Metric
+	if metric == "" {
+		metric = "tokens"
+	}
+
+	used, updatedAt, ok := provider.ChannelUsage(channelID, model, cfg.Basis, cfg.Period, metric, tz, now)
 	if !ok {
 		// No snapshot available yet: fail-open
 		return false, "", false, nil

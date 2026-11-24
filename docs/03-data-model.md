@@ -274,6 +274,9 @@ CREATE TABLE usage_logs (
 
 **分区管理**：启动时及每天确保当前月和后两个月分区存在。
 
+**保留清理**：`usage.PartitionManager` 每天对整月早于 `usage.retain_days`（默认 90 天）cutoff 的
+`usage_logs_YYYY_MM` 分区执行 `DROP TABLE`；`usage_logs_default` 与当前/未来分区永远不会被删。
+
 ```go
 func EnsurePartitions(ctx context.Context, db *sql.DB, months int) error {
     now := time.Now().UTC()
@@ -311,6 +314,8 @@ CREATE INDEX idx_usage_hourly_bucket ON usage_hourly (bucket DESC);
 ```
 
 聚合任务每分钟把上一小时的 `usage_logs` 汇总进来，用 `ON CONFLICT DO UPDATE` 保证幂等。`latency_count` 只统计 `latency_ms IS NOT NULL` 的行，避免把 NULL 当 0 拉低平均值。
+
+实际实现回看**上两个完整小时**以修正迟到数据；聚合与查询连接的会话时区固定为 UTC，bucket 按 UTC 对齐。
 
 **这张表从第一版就启用**：仪表盘的 `interval=hour` 查询直接读它；当前未完成的小时回落到明细表。
 
@@ -536,3 +541,4 @@ ORDER BY requests DESC;
 |---|---|
 | 2026-11-05 | 初稿（工程版，7 表，group 三元组） |
 | 2026-11-05 | 收敛：去掉 group/usage_hourly 可选化；新增 OIDC users、owner_id、model_mapping、channel_rules、audit_logs、settings；abilities 改二元组；usage_logs 增加协议/映射/重试字段 |
+| 2026-11-18 | M5：补充分区保留清理规则、预聚合两小时回看与 UTC bucket 对齐说明 |

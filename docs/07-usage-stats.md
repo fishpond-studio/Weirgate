@@ -102,9 +102,21 @@ INSERT INTO usage_logs (
 ) VALUES
   ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19),
   ($20,$21, ...)
+ON CONFLICT (request_id, created_at) DO NOTHING
 ```
 
 一次 100 行约 2–5ms，远快于 100 次单行插入。
+
+**写入幂等**：迁移 `0003_usage_request_unique` 在 `(request_id, created_at)` 上建唯一索引
+（分区表的唯一约束必须包含分区键，所以 `request_id` 与 `created_at` 成对）。建索引前先
+`DELETE ... USING` 清理存量重复（每个键保留最小 `id`）——幂等化之前重试批次可能已写入重复行，
+不去重会让 `CREATE UNIQUE INDEX` 失败、卡住启动。两条写入路径
+（正常批量、恢复重放）都带 `ON CONFLICT DO NOTHING`：「INSERT 已提交但响应丢失」后的重试、
+多实例并发重放同一份 fallback 文件，都不会重复计数。恢复路径的插入条数以
+`RowsAffected` 为准，而不是「检查后认为缺失」的条数——先查后插在并发下会竞态。
+注意 `ON CONFLICT` 不去重**同一条多行 INSERT 内部**的重复，恢复路径在 Go 侧先按
+冲突键 `(request_id, created_at)` 做批内去重（`created_at` 取 `UnixMicro`，与 PG
+`timestamptz` 的微秒精度一致）；只按 `request_id` 去重会误丢同 ID 不同时刻的合法行。
 
 ### 1.4 落盘兜底
 
@@ -130,7 +142,11 @@ func (r *Recorder) fallbackToFile(batch []UsageRecord) {
 }
 ```
 
-**恢复任务**：启动时扫描 fallback 文件，尝试重新写入 DB，成功后删除文件。写入前按 `request_id` 去重，避免重复计数。
+**恢复任务**：启动时扫描 fallback 文件，尝试重新写入 DB，成功后删除文件。重放走
+`ON CONFLICT DO NOTHING` 幂等写入（见 1.3），并发重放也不会重复计数。明细重放成功后
+还要对文件内记录的时间范围补跑小时聚合（`AggregateRange`）；**聚合失败时文件保留**，
+等下次启动重试——否则明细已入库、文件被删，旧小时桶在 `usage_hourly` 里永久缺失。
+重放本身幂等，重试不会重复计数。
 
 **注意**：落盘也可能失败（磁盘满）。这时只能记日志并放弃——不要让网关因为统计失败而不可用。
 
@@ -189,7 +205,7 @@ func (s *Store) UsageSummary(
 
 **注意**：`groupBy` 必须先映射到固定列名，不能直接拼用户输入。
 
-**错误口径**：`errors` 统计 `status_code >= 400` 或 `end_reason` 为 `error` / `incomplete` 的请求；`client_gone` 不计为错误。这样流式响应"HTTP 200 但中途出错"也能被仪表盘看见。
+**错误口径**：`errors` 统计 `status_code >= 400` 或 `end_reason` 为 `error` / `incomplete` 的请求；`client_gone` 不计为错误——即使非流式路径下客户端断开会产生传输层 499 状态码，也按 `end_reason` 排除。这样流式响应"HTTP 200 但中途出错"也能被仪表盘看见。
 
 ### 2.3 时间序列
 
@@ -218,6 +234,12 @@ func (s *Store) UsageTimeseries(ctx, start, end, interval, model, channelID, sco
 | 当前天 | `usage_logs` |
 
 边界必须精确：`usage_hourly` 的 bucket 是 `date_trunc('hour', created_at)`；查询范围包含当前小时时，不能用预聚合数据替代。
+
+**时区**：预聚合与 timeseries 查询都在固定 `timezone = 'UTC'` 的连接上执行，bucket 始终按 UTC 对齐，不受 PG 服务器时区影响；`day` 即 UTC 自然日。
+
+**用户过滤的例外**：`usage_hourly` 没有 user 维度。`scopeUserID != 0` 时，仅当查询范围内的渠道都只被该用户使用过，历史部分才读 `usage_hourly`；否则整个范围回落明细表，保证普通用户看不到他人流量。共享池下这是正确性优先的取舍。
+
+**无渠道行也要参与独占判定**：小时聚合把 `NULL` 渠道折叠成 `channel_id = 0`（见 3.1），所以独占检查必须用 `coalesce(channel_id, 0)` 把无渠道行归入 0 号组一起判定，而不是 `channel_id IS NOT NULL` 跳过它们。否则他人的无渠道流量会落进 0 号桶，被任意 scoped 用户的历史快路径读到——泄漏他人用量。渠道 ID 从 1 起，0 永远不是真实渠道，折叠不会与真实渠道混淆。
 
 ### 2.4 明细查询
 
@@ -270,6 +292,11 @@ ON CONFLICT (bucket, model, channel_id, entry_protocol, kind) DO UPDATE SET
 
 **延迟数据**：异步写入可能让某条记录晚于聚合任务到达。聚合任务每次回看**上一个小时和上上个小时**（两小时窗口），用覆盖写修正迟到数据。更早的迟到记录概率极低，接受误差。
 
+**聚合失败不能留永久空洞**：固定两小时回看只在「失败很快恢复」时够用。若插入正常但聚合持续失败超过两小时（或失败跨越进程重启），更早的小时桶会永久缺失，admin timeseries 静默少计（summary/logs 读明细表，不受影响）。两道防线：
+
+- **失败水位线（运行期）**：`Aggregator` 记住最近一次失败窗口的起点 `pendingFrom`；每次聚合取 `min(当前整点-2h, pendingFrom)`，失败就保留水位线、成功才清零。于是任意时长的运行期故障，恢复后都能在一轮里把积压区间整段补回（区间上界受保留期约束）。
+- **启动缺口探测（跨重启）**：内存水位线不跨重启。`Run` 启动时先调 `UsageHourlyGapStart`——只读比对每个整点的明细 `count(*)` 与 `usage_hourly` 的 `sum(requests)`，返回最早一个缺失或 stale（迟到数据 arriving 后未再聚合）的桶；有缺口就把它种进 `pendingFrom`，随后第一轮聚合即补齐。探测失败只记日志、退回两小时窗口，不阻塞启动。这是「定位缺口 + 覆盖写修复」，不是每次启动全量重建（避免写放大）。
+
 ### 3.2 查询当前小时
 
 当前小时还没聚合，必须读明细表。实现上按 bucket 边界拆分查询：
@@ -296,8 +323,9 @@ func (s *Store) timeseriesHybrid(ctx, start, end, trunc, ...) {
 // internal/rules/usage_provider.go
 type UsageProvider interface {
     // ChannelUsage 返回指定渠道、模型、基准与周期的已用量和快照时间。
-    // model 仅在 basis=channel_model 时参与统计；timezone 决定周期边界。
-    ChannelUsage(channelID int64, model, basis, period, timezone string, now time.Time) (used int64, updatedAt time.Time, ok bool)
+    // model 仅在 basis=channel_model 时参与统计；metric 为 tokens/requests；
+    // timezone 决定周期边界。
+    ChannelUsage(channelID int64, model, basis, period, metric, timezone string, now time.Time) (used int64, updatedAt time.Time, ok bool)
 }
 ```
 
@@ -305,7 +333,7 @@ type UsageProvider interface {
 
 ```go
 type UsageSnapshot struct {
-    // key: channelID|basis|model|period|timezone
+    // key: channelID|basis|model|period|metric|timezone
     items   map[string]UsageItem
     builtAt time.Time
 }
@@ -327,7 +355,12 @@ GROUP BY channel_id;
 - `basis=channel_total`：按渠道汇总，不加模型条件
 - `basis=channel_model`：在上面的 SQL 基础上加 `AND model = $3`，快照 key 也带 model
 - `basis=custom`：分母用规则里的 `baseline`，`used` 仍按上述维度统计
+- `metric=tokens`（默认）：`used = sum(prompt_tokens + completion_tokens)`；`metric=requests`：`used = count(*)`
 - `period` 按配置时区的自然日/周/月开始时间计算
+
+**刷新范围**：快照任务从渠道缓存读取所有启用的 `usage_percent` 规则，只对实际出现的
+`(basis, period, metric, timezone)` 维度组合执行聚合 SQL（每种组合一条 GROUP BY 查询），
+避免对全渠道 × 全维度做无谓扫描。规则删除后对应快照条目在下一轮刷新时消失。
 
 **快照过期**：`rules` 读取时若 `now - updatedAt > 5min`，该规则**放行并告警**（fail-open）。统计故障不应导致所有渠道被熔断。
 
@@ -355,8 +388,11 @@ func (m *PartitionManager) Run(ctx context.Context) {
 
 - 启动时确保当前月和后两个月分区存在
 - `CREATE TABLE IF NOT EXISTS ... PARTITION OF` 幂等
-- 保留 90 天：对整月早于 cutoff 的分区执行 `DROP TABLE`
+- 保留 90 天（`usage.retain_days` 可配）：对整月早于 cutoff 的分区执行 `DROP TABLE`
+- **DEFAULT 分区按行过期**：落在所有月分区之外的记录（如恢复的超旧数据）进 `usage_logs_default`，
+  该分区永不 DROP；清理任务随后按同一 cutoff 逐行 `DELETE` 其中的过期记录，保证 retain_days 不留死角
 - `DROP TABLE` 分区**不可逆**，执行前确认不需要归档
+- **`usage_hourly` 不参与保留清理**：`DROP TABLE` 只删 `usage_logs` 明细分区，预聚合 bucket 永久保留（每渠道×模型×小时一行，体量可忽略）。因此查询范围超出 `usage.retain_days` 时，timeseries（读 `usage_hourly`）仍有数据，而 summary / logs（读明细表）没有——两者口径不一致是预期行为，不是数据丢失
 
 ## 6. 监控指标
 
@@ -387,12 +423,29 @@ func (m *PartitionManager) Run(ctx context.Context) {
 | 每个重试写一条记录 | 用量虚高 | 每请求只写一条，`retry_count` 记次数 |
 | 聚合任务只回看一小时 | 迟到数据丢失 | 回看两小时，覆盖写 |
 | 聚合任务用累加而不是覆盖 | 重复跑数据虚高 | `ON CONFLICT DO UPDATE` + `EXCLUDED` |
+| 聚合失败超回看窗口 / 跨重启 | 小时桶永久缺失、timeseries 少计 | 失败水位线 + 启动缺口探测补跑 |
+| 独占检查跳过 NULL 渠道 | 他人无渠道流量泄漏进历史快路径 | `coalesce(channel_id,0)` 与聚合同口径分组 |
 | 查询当前小时却读 `usage_hourly` | 数据缺失 | 边界拆分，当前 bucket 读明细 |
 | `usage_percent` 每请求查聚合 SQL | DB 被打爆 | 60s 内存快照 |
 | 快照过期仍按旧值熔断 | 统计故障导致全渠道停用 | fail-open + 告警 |
 | 普通用户查询不带 user_id | 越权看到他人用量 | handler 强制注入 |
 | `DROP PARTITION` 前没归档 | 数据永久丢失 | 先导出再删 |
 | 落盘文件不清理 | 磁盘占满 | 恢复后删除 |
+| 提交成功但响应丢失后重试 | 用量翻倍 | 唯一索引 + `ON CONFLICT DO NOTHING` |
+| 恢复时先查存在再插入 | 并发重放竞态重复 | 直接幂等插入，以 `RowsAffected` 计数 |
+| 明细重放成功但聚合失败就删文件 | 旧小时桶永久缺失 | 文件保留到聚合也成功 |
+| 停机先停 recorder 再等 handler | 尾部请求用量丢失 | 等活跃 handler 排空（有界宽限）再停 |
+
+## 8. 渠道健康快照
+
+`usage` 包同时维护渠道健康快照（供 `GET /api/channels` 的 `health` 字段使用，见
+[04-channel-scheduling.md](04-channel-scheduling.md#7-渠道健康状态)）：每 60 秒对最近
+`channel.health_window`（默认 5 分钟）的 `usage_logs` 按渠道聚合成功率：
+
+- 成功率 = 非错误请求数 / 总请求数；错误口径与 summary 相同（`status_code >= 400` 或 `end_reason IN ('error','incomplete')`，`client_gone` 一律排除）
+- `ok` ≥ 95%，`degraded` 50%–95%，`down` < 50%；窗口内无请求为 `unknown`
+- cooldown 打开的渠道强制为 `down`（由 rules 引擎提供打开状态；该状态只读本机内存、不查 Redis，其他实例打开的熔断在下一次请求准入同步时收敛）
+- 健康只用于展示与通知，不参与路由决策
 
 ---
 
@@ -402,3 +455,8 @@ func (m *PartitionManager) Run(ctx context.Context) {
 |---|---|
 | 2026-11-05 | 初稿（工程版：7 表、usage_hourly 按阈值启用） |
 | 2026-11-05 | 收敛：预聚合默认启用、每请求一条记录、权限范围、usage_percent 快照供给、迟到数据修正 |
+| 2026-11-18 | M5 落地：UsageProvider 增加 metric 维度；快照按启用规则的维度组合刷新；补充渠道健康快照的统计口径；落盘目录由 `WEIRGATE_DATA_DIR` 配置 |
+| 2026-11-22 | PR #7 评审修正：明确 `usage_hourly` 不随 retain_days 清理（timeseries 与 summary/logs 超保留期口径不一致属预期）；健康快照的熔断状态改为本机内存视图 |
+| 2026-11-23 | PR #7 二轮评审修正：写入幂等化（迁移 0003 唯一索引 + `ON CONFLICT DO NOTHING`，恢复计数以 `RowsAffected` 为准）；DEFAULT 分区按行过期；聚合失败保留 fallback 文件；停机等活跃 handler 排空后再停 recorder |
+| 2026-11-24 | PR #7 三轮评审修正：迁移 0003 建索引前先清理存量重复（保留最小 id）；批内去重改按冲突键 `(request_id, created_at)`（微秒精度） |
+| 2026-11-24 | PR #7 四轮评审修正：用户级 timeseries 独占检查把 NULL 渠道按 `coalesce(channel_id,0)` 归组（与小时聚合同口径），杜绝他人无渠道流量泄漏；聚合增加失败水位线 + 启动缺口探测（`UsageHourlyGapStart`），修复超两小时故障 / 跨重启留下的小时桶永久空洞 |

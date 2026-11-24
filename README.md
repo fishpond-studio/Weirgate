@@ -71,7 +71,7 @@
 
 ## 当前状态
 
-已完成 **M1（骨架）**、**M2（调度）**、**M3（协议互转与流式转发）** 与 **M4（六类规则引擎与状态上报）**，M5 起尚未开始。
+已完成 **M1（骨架）**、**M2（调度）**、**M3（协议互转与流式转发）**、**M4（六类规则引擎与状态上报）** 与 **M5（用量统计）**，M6 起尚未开始。
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
@@ -79,7 +79,7 @@
 | M2 调度 | 渠道/规则 CRUD、abilities 同步、渠道缓存、加权调度、模型映射、审计 | ✅ |
 | M3 互转 | canon 中间表示、OpenAI/Claude/Gemini 六方向转换、流式互转与结局分类 | ✅ |
 | M4 规则引擎 | 六类规则判定（时段/拒绝/上下文/用量/并发/冷却）、租约释放、状态上报 | ✅ |
-| M5 统计 | 用量落库、预聚合、查询 API | ⬜ |
+| M5 统计 | 用量异步落库与落盘恢复、分区管理、预聚合、规则用量快照、查询 API、渠道健康 | ✅ |
 | M6 前端 | Vue3 管理面板 | ⬜ |
 | M7 上线 | 通知、部署、监控 | ⬜ |
 
@@ -111,9 +111,13 @@ GET  /api/channels/{id}/rules   渠道规则列表
 POST /api/channels/{id}/rules   新增规则
 PUT  /api/rules/{id}            更新规则
 DELETE /api/rules/{id}          删除规则
+
+GET  /api/usage/summary         用量汇总（model/channel/user/entry_protocol/kind 分组）
+GET  /api/usage/timeseries      用量时间序列（hour/day；已完成 bucket 读预聚合）
+GET  /api/usage/logs            用量明细（request_id/model/channel/status 过滤 + 分页）
 ```
 
-用量查询、系统设置写入与通知管理端点尚未实现，随 M5、M7 落地。
+系统设置写入与通知管理端点尚未实现，随后续里程碑落地。
 
 ### 代码结构
 
@@ -129,6 +133,7 @@ internal/metrics/      Prometheus 收集器
 internal/relay/        请求编排、三类上游适配器、同协议透传、流式转发与重试降级
 internal/rules/        六类渠道准入规则引擎（时段、拒绝、上下文、用量百分比、并发排队、冷却退避）
 internal/store/        postgres / redis 原语
+internal/usage/        用量异步写入、落盘恢复、预聚合、规则快照、分区管理、渠道健康
 protocol/              独立 module：dto / canon / convert（六方向互转与黄金用例）
 migrations/            内嵌的 SQL 迁移
 ```

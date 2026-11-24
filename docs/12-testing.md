@@ -297,6 +297,22 @@ func TestConcurrencyRule(t *testing.T) {
 
 Redis 故障降级用关闭连接或指向不可达端口的 client 测试。
 
+### 3.3.1 用量统计（M5）
+
+已落地的测试（`internal/usage`、`internal/store/postgres/usage_integration_test.go`、
+`internal/httpapi/usage_e2e_integration_test.go`）：
+
+| 层 | 覆盖 |
+|---|---|
+| Recorder 单测 | 攒批/定时 flush、队满丢弃计数、重试 3 次后落盘、恢复重放幂等（fake store 按 request_id 去重，含批内重复与撕裂尾行；真实冲突键去重见 SQL 集成）、关闭时冲刷队列、先关句柄再删文件（Windows）、恢复后按记录时间范围回调聚合回填、聚合失败保留文件待下次重试 |
+| Provider 单测 | tokens/requests 两种 metric、channel_total/channel_model/custom、周期边界（日/周一起始/月，时区）、刷新失败保留旧快照、零用量渠道有 key、同周期不同 basis 共享窗口时 channel_total 不重复累加 |
+| Aggregator 单测 | 两小时回看窗口、AggregateRange 整点对齐且错误上抛（恢复保留文件）、失败水位线把窗口拉回最早失败小时修复长 outage 并在成功后清零、启动缺口探测种入水位线、探测失败退回两小时窗口 |
+| SQL 集成（真实 PG） | 100 行批量插入、NULL 字段映射、五种 group_by、错误口径（error/incomplete 计入、client_gone 与 499 排除）、分页、预聚合幂等与迟到修正、hour/day 混合 bucket（UTC 对齐）、用户过滤共享渠道回落明细、NULL 渠道独占判定（coalesce 归组不泄漏他人无渠道流量、自身 NULL 行仍走快路径）、小时缺口探测（缺失/stale 桶返回最早桶、覆盖写修复后无缺口）、分区创建/清理（DEFAULT 不可删）、提交后重试幂等（ON CONFLICT）、多连接并发重放去重（RowsAffected 计数）、DEFAULT 分区过期行删除、迁移 0003 升级前去重（保留最小 id）、批内去重按冲突键（同 request_id 不同 created_at 均插入） |
+| 端到端（真实 PG + httptest 上游） | 每请求一条记录、渠道 test 不写用量、Bob 传他人 user_id 仍只见自己、健康快照 degraded 出现在 `GET /api/channels` |
+| 停机单测（`cmd/weirgate`） | 活跃 handler 排空后才停 recorder（尾部 Enqueue 不丢）、宽限超时兜底不拖住停机、宽限到期强制断连后二次排空仍 flush 尾部记录、trackActive 中间件阻塞 recorder 取消直至 handler 退出、计数器归零再上升的并发 churn（-race） |
+
+覆盖率要求：`usage` ≥ 70%（当前 83.9%）。
+
 ### 3.4 流式转发测试
 
 ```go
@@ -527,6 +543,7 @@ jobs:
 - `-short` 跳过集成测试，快速反馈
 - 集成测试用真实 PG/Redis（GitHub Actions services）
 - 前端构建进 CI，确保嵌入产物可编译
+- 另设 `windows-latest` job 跑 build + `go test -short`（两个模块），捕获 Windows 文件句柄/路径语义回归；`-race` 需要 CGO 与 C 编译器，留在 ubuntu job
 
 ## 7. 性能测试
 
@@ -603,3 +620,8 @@ require.Eventually(t, func() bool {
 |---|---|
 | 2026-11-05 | 初稿（工程版：双协议同协议测试） |
 | 2026-11-05 | 收敛：黄金用例六方向、规则引擎 Redis 测试、OIDC 模拟、流式互转矩阵、CI 加前端构建 |
+| 2026-11-18 | M5：登记用量统计的测试矩阵（Recorder/Provider 单测、SQL 集成、端到端）与覆盖率实测 |
+| 2026-11-22 | PR #7 评审修正：登记新增回归测试（跨 basis 不重复累加、恢复聚合回填、Windows 先关后删）；覆盖率更新为 83.8%；CI 增加 windows-latest 单测 job |
+| 2026-11-23 | PR #7 二轮评审修正：登记写入幂等/并发重放/DEFAULT 行过期集成测试与停机排空单测；覆盖率更新为 83.4% |
+| 2026-11-24 | PR #7 三轮评审修正：登记迁移 0003 升级前去重、批内去重按冲突键的集成测试，以及强制断连二次排空、activeTracker 并发 churn 停机单测 |
+| 2026-11-24 | PR #7 四轮评审修正：登记 NULL 渠道独占判定、小时缺口探测（缺失/stale）集成测试与 Aggregator 失败水位线/启动补跑单测；覆盖率更新为 83.9% |
