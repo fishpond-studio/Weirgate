@@ -239,6 +239,8 @@ func (s *Store) UsageTimeseries(ctx, start, end, interval, model, channelID, sco
 
 **用户过滤的例外**：`usage_hourly` 没有 user 维度。`scopeUserID != 0` 时，仅当查询范围内的渠道都只被该用户使用过，历史部分才读 `usage_hourly`；否则整个范围回落明细表，保证普通用户看不到他人流量。共享池下这是正确性优先的取舍。
 
+**无渠道行也要参与独占判定**：小时聚合把 `NULL` 渠道折叠成 `channel_id = 0`（见 3.1），所以独占检查必须用 `coalesce(channel_id, 0)` 把无渠道行归入 0 号组一起判定，而不是 `channel_id IS NOT NULL` 跳过它们。否则他人的无渠道流量会落进 0 号桶，被任意 scoped 用户的历史快路径读到——泄漏他人用量。渠道 ID 从 1 起，0 永远不是真实渠道，折叠不会与真实渠道混淆。
+
 ### 2.4 明细查询
 
 ```go
@@ -289,6 +291,11 @@ ON CONFLICT (bucket, model, channel_id, entry_protocol, kind) DO UPDATE SET
 **幂等性**：`ON CONFLICT DO UPDATE` 用 `EXCLUDED` 覆盖，不是累加；重复跑不会重复计数。
 
 **延迟数据**：异步写入可能让某条记录晚于聚合任务到达。聚合任务每次回看**上一个小时和上上个小时**（两小时窗口），用覆盖写修正迟到数据。更早的迟到记录概率极低，接受误差。
+
+**聚合失败不能留永久空洞**：固定两小时回看只在「失败很快恢复」时够用。若插入正常但聚合持续失败超过两小时（或失败跨越进程重启），更早的小时桶会永久缺失，admin timeseries 静默少计（summary/logs 读明细表，不受影响）。两道防线：
+
+- **失败水位线（运行期）**：`Aggregator` 记住最近一次失败窗口的起点 `pendingFrom`；每次聚合取 `min(当前整点-2h, pendingFrom)`，失败就保留水位线、成功才清零。于是任意时长的运行期故障，恢复后都能在一轮里把积压区间整段补回（区间上界受保留期约束）。
+- **启动缺口探测（跨重启）**：内存水位线不跨重启。`Run` 启动时先调 `UsageHourlyGapStart`——只读比对每个整点的明细 `count(*)` 与 `usage_hourly` 的 `sum(requests)`，返回最早一个缺失或 stale（迟到数据 arriving 后未再聚合）的桶；有缺口就把它种进 `pendingFrom`，随后第一轮聚合即补齐。探测失败只记日志、退回两小时窗口，不阻塞启动。这是「定位缺口 + 覆盖写修复」，不是每次启动全量重建（避免写放大）。
 
 ### 3.2 查询当前小时
 
@@ -416,6 +423,8 @@ func (m *PartitionManager) Run(ctx context.Context) {
 | 每个重试写一条记录 | 用量虚高 | 每请求只写一条，`retry_count` 记次数 |
 | 聚合任务只回看一小时 | 迟到数据丢失 | 回看两小时，覆盖写 |
 | 聚合任务用累加而不是覆盖 | 重复跑数据虚高 | `ON CONFLICT DO UPDATE` + `EXCLUDED` |
+| 聚合失败超回看窗口 / 跨重启 | 小时桶永久缺失、timeseries 少计 | 失败水位线 + 启动缺口探测补跑 |
+| 独占检查跳过 NULL 渠道 | 他人无渠道流量泄漏进历史快路径 | `coalesce(channel_id,0)` 与聚合同口径分组 |
 | 查询当前小时却读 `usage_hourly` | 数据缺失 | 边界拆分，当前 bucket 读明细 |
 | `usage_percent` 每请求查聚合 SQL | DB 被打爆 | 60s 内存快照 |
 | 快照过期仍按旧值熔断 | 统计故障导致全渠道停用 | fail-open + 告警 |
@@ -450,3 +459,4 @@ func (m *PartitionManager) Run(ctx context.Context) {
 | 2026-11-22 | PR #7 评审修正：明确 `usage_hourly` 不随 retain_days 清理（timeseries 与 summary/logs 超保留期口径不一致属预期）；健康快照的熔断状态改为本机内存视图 |
 | 2026-11-23 | PR #7 二轮评审修正：写入幂等化（迁移 0003 唯一索引 + `ON CONFLICT DO NOTHING`，恢复计数以 `RowsAffected` 为准）；DEFAULT 分区按行过期；聚合失败保留 fallback 文件；停机等活跃 handler 排空后再停 recorder |
 | 2026-11-24 | PR #7 三轮评审修正：迁移 0003 建索引前先清理存量重复（保留最小 id）；批内去重改按冲突键 `(request_id, created_at)`（微秒精度） |
+| 2026-11-24 | PR #7 四轮评审修正：用户级 timeseries 独占检查把 NULL 渠道按 `coalesce(channel_id,0)` 归组（与小时聚合同口径），杜绝他人无渠道流量泄漏；聚合增加失败水位线 + 启动缺口探测（`UsageHourlyGapStart`），修复超两小时故障 / 跨重启留下的小时桶永久空洞 |

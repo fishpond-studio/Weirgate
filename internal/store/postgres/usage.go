@@ -147,6 +147,35 @@ ON CONFLICT (bucket, model, channel_id, entry_protocol, kind) DO UPDATE SET
 	return nil
 }
 
+// UsageHourlyGapStart finds the oldest whole-hour bucket before `before`
+// whose usage_hourly request total disagrees with usage_logs — either the
+// bucket is missing entirely or it is stale because aggregation failed after
+// late records arrived. The current (incomplete) hour is excluded by the
+// caller passing the truncated hour as `before`. Read-only: it only locates
+// the gap; the aggregator's overwrite upsert does the healing.
+func (s *Store) UsageHourlyGapStart(ctx context.Context, before time.Time) (time.Time, bool, error) {
+	var gap sql.NullTime
+	err := s.db.QueryRowContext(ctx, `
+SELECT min(l.h)
+FROM (
+  SELECT date_trunc('hour', created_at, 'UTC') AS h, count(*) AS c
+  FROM usage_logs
+  WHERE created_at < $1
+  GROUP BY 1
+) l
+LEFT JOIN (
+  SELECT bucket, sum(requests) AS r FROM usage_hourly GROUP BY bucket
+) u ON u.bucket = l.h
+WHERE u.bucket IS NULL OR u.r <> l.c`, before.UTC()).Scan(&gap)
+	if err != nil {
+		return time.Time{}, false, fmt.Errorf("usage hourly gap start: %w", err)
+	}
+	if !gap.Valid {
+		return time.Time{}, false, nil
+	}
+	return gap.Time.UTC(), true, nil
+}
+
 // UsageByChannelModel aggregates requests and tokens per (channel, model)
 // over [from, to) for the usage_percent snapshot.
 func (s *Store) UsageByChannelModel(ctx context.Context, from, to time.Time) ([]usage.ChannelModelUsage, error) {

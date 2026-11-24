@@ -152,6 +152,11 @@ type QueryStore interface {
 	UsageTimeseries(ctx context.Context, q TimeseriesQuery) ([]TimeseriesPoint, error)
 	UsageLogs(ctx context.Context, f LogFilter) ([]Log, int64, error)
 	AggregateUsageHourly(ctx context.Context, from, to time.Time) error
+	// UsageHourlyGapStart returns the oldest whole-hour bucket before `before`
+	// whose usage_hourly totals disagree with usage_logs (missing or stale),
+	// or false when every bucket agrees. Used once at startup to catch up
+	// after aggregation outages longer than the rolling lookback window.
+	UsageHourlyGapStart(ctx context.Context, before time.Time) (time.Time, bool, error)
 	UsageByChannelModel(ctx context.Context, from, to time.Time) ([]ChannelModelUsage, error)
 	ChannelUsageStats(ctx context.Context, since time.Time) ([]ChannelStats, error)
 }

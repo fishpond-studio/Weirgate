@@ -13,11 +13,14 @@ type AggregateMetrics interface {
 
 // Aggregator rolls usage_logs into usage_hourly every minute, looking back two
 // whole hours so late-arriving records are corrected by the overwrite upsert.
+// pendingFrom remembers the oldest unaggregated hour after a failure so an
+// outage longer than the lookback cannot leave permanent holes.
 type Aggregator struct {
-	store   QueryStore
-	logger  *slog.Logger
-	metrics AggregateMetrics
-	now     func() time.Time
+	store       QueryStore
+	logger      *slog.Logger
+	metrics     AggregateMetrics
+	now         func() time.Time
+	pendingFrom time.Time
 }
 
 // NewAggregator builds an Aggregator.
@@ -32,7 +35,11 @@ func NewAggregator(store QueryStore, logger *slog.Logger, metrics AggregateMetri
 }
 
 // Run aggregates once immediately, then every minute until ctx is canceled.
+// At startup it first detects hourly buckets left missing or stale by an
+// aggregation outage that spanned a restart, since the in-memory failure
+// watermark does not survive one.
 func (a *Aggregator) Run(ctx context.Context) {
+	a.catchUp(ctx)
 	a.AggregateOnce(ctx)
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -46,13 +53,34 @@ func (a *Aggregator) Run(ctx context.Context) {
 	}
 }
 
-// AggregateOnce re-aggregates the previous two complete hours.
+func (a *Aggregator) catchUp(ctx context.Context) {
+	currentHour := a.now().UTC().Truncate(time.Hour)
+	gap, found, err := a.store.UsageHourlyGapStart(ctx, currentHour)
+	if err != nil {
+		a.logger.Error("usage hourly gap detection failed", "err", err)
+		return
+	}
+	if found {
+		a.pendingFrom = gap
+		a.logger.Info("usage hourly catch-up scheduled", "from", gap)
+	}
+}
+
+// AggregateOnce re-aggregates the previous two complete hours, extending the
+// window back to the oldest failed hour so a long outage heals in one run
+// once the store recovers.
 func (a *Aggregator) AggregateOnce(ctx context.Context) {
 	currentHour := a.now().UTC().Truncate(time.Hour)
 	from := currentHour.Add(-2 * time.Hour)
-	if err := a.aggregate(ctx, from, currentHour); err != nil {
-		a.logger.Error("usage hourly aggregation failed", "err", err, "from", from, "to", currentHour)
+	if !a.pendingFrom.IsZero() && a.pendingFrom.Before(from) {
+		from = a.pendingFrom
 	}
+	if err := a.aggregate(ctx, from, currentHour); err != nil {
+		a.pendingFrom = from
+		a.logger.Error("usage hourly aggregation failed", "err", err, "from", from, "to", currentHour)
+		return
+	}
+	a.pendingFrom = time.Time{}
 }
 
 // AggregateRange re-aggregates every whole hour touched by [from, to], used to

@@ -120,6 +120,11 @@ func (s *Store) UsageTimeseries(ctx context.Context, q usage.TimeseriesQuery) ([
 	// that user alone; otherwise fall back to the detail table for the whole
 	// range. Shared channels are the common case, so correctness wins over
 	// the pre-aggregation fast path here.
+	//
+	// NULL-channel rows are folded into channel_id = 0 by the hourly upsert,
+	// so the check must group them the same way (coalesce to 0) instead of
+	// skipping them; otherwise another user's channel-less traffic would leak
+	// into this user's historical buckets.
 	histEnd := q.End
 	if histEnd.After(currentBucket) {
 		histEnd = currentBucket
@@ -129,11 +134,11 @@ func (s *Store) UsageTimeseries(ctx context.Context, q usage.TimeseriesQuery) ([
 		var shared int64
 		err := s.db.QueryRowContext(ctx, `
 SELECT count(*) FROM (
-  SELECT channel_id FROM usage_logs
-  WHERE created_at >= $1 AND created_at < $2 AND channel_id IS NOT NULL
+  SELECT coalesce(channel_id, 0) AS ch FROM usage_logs
+  WHERE created_at >= $1 AND created_at < $2
     AND ($3 = '' OR model = $3)
     AND ($4 = 0 OR channel_id = $4)
-  GROUP BY channel_id
+  GROUP BY 1
   HAVING count(DISTINCT user_id) > 1 OR bool_or(user_id <> $5)
 ) mixed`, q.Start.UTC(), histEnd.UTC(), q.Model, q.ChannelID, q.ScopeUserID).Scan(&shared)
 		if err != nil {

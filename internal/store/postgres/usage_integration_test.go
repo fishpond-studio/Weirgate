@@ -505,6 +505,106 @@ func TestUsageLogs_ConcurrentRecoveryDeduplicates(t *testing.T) {
 	assert.Equal(t, int64(3), count)
 }
 
+// TestUsageTimeseries_UserScopeNullChannelNoLeak guards the regression where
+// the scope check skipped NULL-channel rows while the hourly upsert folds them
+// into channel_id = 0: another user's channel-less traffic then leaked into a
+// scoped user's historical buckets. The check must group NULL channels the
+// same way the upsert does.
+func TestUsageTimeseries_UserScopeNullChannelNoLeak(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+
+	currentHour := time.Now().UTC().Truncate(time.Hour)
+	prevHour := currentHour.Add(-time.Hour)
+	olderHour := currentHour.Add(-2 * time.Hour)
+
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{
+		usageTestRecord("nc1", 1, 10, "gpt-4o", prevHour.Add(time.Minute), 200, "done", 10, 5, 100),
+		usageTestRecord("nc2", 2, 0, "gpt-4o", prevHour.Add(2*time.Minute), 200, "done", 30, 15, 100), // NULL channel
+		usageTestRecord("nc3", 3, 0, "gpt-4o", olderHour.Add(time.Minute), 200, "done", 7, 3, 100),    // NULL channel, exclusive hour
+	}))
+	require.NoError(t, s.AggregateUsageHourly(ctx, currentHour.Add(-2*time.Hour), currentHour))
+
+	// User 1 shares the prevHour range with user 2's NULL-channel row. The
+	// folded channel-0 bucket holds user 2's traffic, so the query must fall
+	// back to detail and return only user 1's single request.
+	points, err := s.UsageTimeseries(ctx, usage.TimeseriesQuery{
+		Start: prevHour, End: currentHour, Interval: "hour", ScopeUserID: 1,
+	})
+	require.NoError(t, err)
+	require.Len(t, points, 1)
+	assert.Equal(t, int64(1), points[0].Requests, "must not leak the other user's NULL-channel traffic")
+	assert.Equal(t, int64(10), points[0].PromptTokens)
+
+	// User 3's own NULL-channel traffic in an hour nobody else used must still
+	// be served by the hourly fast path. Delete the detail row after aggregating
+	// so only usage_hourly can answer — proving the fast path is taken and counts
+	// the folded channel-0 bucket rather than silently dropping it.
+	_, err = db.ExecContext(ctx, `DELETE FROM usage_logs WHERE request_id = 'nc3'`)
+	require.NoError(t, err)
+	points, err = s.UsageTimeseries(ctx, usage.TimeseriesQuery{
+		Start: olderHour, End: olderHour.Add(time.Hour), Interval: "hour", ScopeUserID: 3,
+	})
+	require.NoError(t, err)
+	require.Len(t, points, 1)
+	assert.Equal(t, int64(1), points[0].Requests, "own NULL-channel traffic must survive the fast path")
+	assert.Equal(t, int64(7), points[0].PromptTokens)
+}
+
+// TestUsageHourly_GapStartDetectsMissingAndStale covers the permanent-hole
+// regression: when aggregation fails longer than the rolling lookback (or
+// across a restart), older hourly buckets go missing or stale. UsageHourlyGapStart
+// must report the oldest disagreeing bucket so the aggregator can heal it, and
+// return false once detail and hourly agree again.
+func TestUsageHourly_GapStartDetectsMissingAndStale(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+
+	currentHour := time.Now().UTC().Truncate(time.Hour)
+	h4 := currentHour.Add(-4 * time.Hour)
+	h3 := currentHour.Add(-3 * time.Hour)
+	h1 := currentHour.Add(-time.Hour)
+
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{
+		usageTestRecord("gap4", 1, 10, "gpt-4o", h4.Add(time.Minute), 200, "done", 10, 5, 100),
+		usageTestRecord("gap3", 1, 10, "gpt-4o", h3.Add(time.Minute), 200, "done", 10, 5, 100),
+		usageTestRecord("gap1", 1, 10, "gpt-4o", h1.Add(time.Minute), 200, "done", 10, 5, 100),
+	}))
+
+	// Only the newest hour was aggregated; h3/h4 lie outside the 2h lookback
+	// and would stay missing forever without startup catch-up.
+	require.NoError(t, s.AggregateUsageHourly(ctx, h1, currentHour))
+
+	gap, found, err := s.UsageHourlyGapStart(ctx, currentHour)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, h4, gap.UTC(), "oldest missing bucket must be reported")
+
+	// Healing the reported range (what the seeded aggregator does) fills both
+	// holes; the overwrite upsert makes re-running safe.
+	require.NoError(t, s.AggregateUsageHourly(ctx, gap, currentHour))
+	_, found, err = s.UsageHourlyGapStart(ctx, currentHour)
+	require.NoError(t, err)
+	assert.False(t, found, "no gaps remain after healing")
+
+	// A late record for an already-aggregated hour leaves the bucket stale
+	// (undercounted). The count mismatch must be detected even though the
+	// bucket exists, then healed by re-aggregation.
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{
+		usageTestRecord("gap1-late", 1, 10, "gpt-4o", h1.Add(2*time.Minute), 200, "done", 1, 1, 50),
+	}))
+	gap, found, err = s.UsageHourlyGapStart(ctx, currentHour)
+	require.NoError(t, err)
+	require.True(t, found)
+	assert.Equal(t, h1, gap.UTC(), "stale (undercounted) bucket must be detected")
+	require.NoError(t, s.AggregateUsageHourly(ctx, gap, currentHour))
+	_, found, err = s.UsageHourlyGapStart(ctx, currentHour)
+	require.NoError(t, err)
+	assert.False(t, found)
+}
+
 // scopedPoolDSN appends a search_path option so every pooled connection sees
 // the test schema, in both URL and key/value DSN forms.
 func scopedPoolDSN(t *testing.T, dsn, schema string) string {

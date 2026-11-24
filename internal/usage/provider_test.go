@@ -21,6 +21,9 @@ type fakeQueryStore struct {
 	aggFrom   time.Time
 	aggTo     time.Time
 	aggCalls  int
+	gapStart  time.Time
+	gapFound  bool
+	gapErr    error
 }
 
 func (f *fakeQueryStore) UsageSummary(context.Context, SummaryQuery) (*SummaryResult, error) {
@@ -36,6 +39,9 @@ func (f *fakeQueryStore) AggregateUsageHourly(_ context.Context, from, to time.T
 	f.aggCalls++
 	f.aggFrom, f.aggTo = from, to
 	return f.err
+}
+func (f *fakeQueryStore) UsageHourlyGapStart(context.Context, time.Time) (time.Time, bool, error) {
+	return f.gapStart, f.gapFound, f.gapErr
 }
 func (f *fakeQueryStore) UsageByChannelModel(_ context.Context, from, to time.Time) ([]ChannelModelUsage, error) {
 	f.callCount++
@@ -198,6 +204,58 @@ func TestAggregator_AggregateRangeAlignsHours(t *testing.T) {
 	assert.Error(t, a.AggregateRange(context.Background(),
 		time.Date(2026, 11, 17, 3, 45, 0, 0, time.UTC),
 		time.Date(2026, 11, 17, 5, 10, 0, 0, time.UTC)))
+}
+
+func TestAggregator_FailureWatermarkHealsLongOutage(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 18, 10, 30, 0, 0, time.UTC)
+	store := &fakeQueryStore{err: errors.New("down")}
+	a := NewAggregator(store, nil, nil, func() time.Time { return now })
+
+	// First failure pins the watermark at the start of the 2h lookback.
+	a.AggregateOnce(context.Background())
+	assert.Equal(t, time.Date(2026, 11, 18, 8, 0, 0, 0, time.UTC), store.aggFrom)
+
+	// Three hours later the normal lookback would start at 11:00 and skip the
+	// failed 08:00–11:00 hours; the watermark must pull the window back to 08:00.
+	now = time.Date(2026, 11, 18, 13, 30, 0, 0, time.UTC)
+	a.AggregateOnce(context.Background())
+	assert.Equal(t, time.Date(2026, 11, 18, 8, 0, 0, 0, time.UTC), store.aggFrom)
+	assert.Equal(t, time.Date(2026, 11, 18, 13, 0, 0, 0, time.UTC), store.aggTo)
+
+	// Recovery aggregates the whole outstanding range in one run.
+	store.err = nil
+	a.AggregateOnce(context.Background())
+	assert.Equal(t, time.Date(2026, 11, 18, 8, 0, 0, 0, time.UTC), store.aggFrom)
+
+	// After success the watermark clears and the window returns to 2h.
+	now = time.Date(2026, 11, 18, 14, 30, 0, 0, time.UTC)
+	a.AggregateOnce(context.Background())
+	assert.Equal(t, time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC), store.aggFrom)
+}
+
+func TestAggregator_StartupCatchUpSeedsWatermark(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 18, 10, 30, 0, 0, time.UTC)
+	gap := time.Date(2026, 11, 18, 5, 0, 0, 0, time.UTC)
+	store := &fakeQueryStore{gapStart: gap, gapFound: true}
+	a := NewAggregator(store, nil, nil, func() time.Time { return now })
+
+	a.catchUp(context.Background())
+	a.AggregateOnce(context.Background())
+	assert.Equal(t, gap, store.aggFrom, "startup gap must extend the window past the 2h lookback")
+	assert.Equal(t, time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC), store.aggTo)
+}
+
+func TestAggregator_CatchUpErrorFallsBackToLookback(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 18, 10, 30, 0, 0, time.UTC)
+	store := &fakeQueryStore{gapErr: errors.New("scan failed")}
+	a := NewAggregator(store, nil, nil, func() time.Time { return now })
+
+	a.catchUp(context.Background())
+	a.AggregateOnce(context.Background())
+	assert.Equal(t, time.Date(2026, 11, 18, 8, 0, 0, 0, time.UTC), store.aggFrom)
 }
 
 type fakeCircuit struct{ open map[int64]bool }
