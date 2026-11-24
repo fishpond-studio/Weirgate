@@ -8,7 +8,7 @@ Weirgate 是**单进程、单实例**的 AI 网关：
 - 对内把请求路由到 OpenAI 兼容 / Claude / Gemini 三类上游
 - 在入口协议与上游协议之间做**完整互转**（以 canon 为中间表示）
 - 按渠道执行用户可配置的**规则引擎**（时段、用量、并发、上下文、冷却、拒绝）
-- 记录每次请求的用量，提供聚合查询、Vue3 管理面板与 IM 推送
+- 记录每次请求的用量，提供聚合查询、React 管理面板与 IM 推送
 
 它**不做**：计费/额度、多副本集群、插件系统、多数据库方言、本地注册与密码登录。
 
@@ -27,8 +27,8 @@ weirgate/
 │   ├── httpapi/              HTTP 路由与中间件
 │   │   ├── router.go
 │   │   ├── middleware/       AccessLog / Auth / CSRF / RateLimit
-│   │   ├── handler/          ai.go / channel.go / rule.go / token.go / usage.go / user.go / auth.go / notify.go / audit.go
-│   │   └── webdist/          go:embed 的前端构建产物（由 CI 生成）
+│   │   └── handler/          ai.go / channel.go / rule.go / token.go / usage.go / user.go / auth.go / notify.go / audit.go
+│   ├── webdist/              go:embed 的前端构建产物（make web 复制进 assets/）
 │   ├── relay/                请求编排（核心流程）
 │   │   ├── relay.go
 │   │   ├── attempt.go        单次尝试
@@ -83,7 +83,7 @@ weirgate/
 │       ├── canon_to_claude.go
 │       ├── gemini_to_canon.go
 │       └── canon_to_gemini.go
-├── web/                      Vue3 管理面板（独立 npm 项目，构建产物嵌入 Go 二进制）
+├── web/                      React 管理面板（独立 npm 项目，构建产物嵌入 Go 二进制）
 ├── migrations/               SQL 迁移文件
 └── deploy/                   Dockerfile、compose、脚本
 ```
@@ -402,3 +402,4 @@ type GatewayError struct {
 | 2026-11-05 | 初稿（工程版） |
 | 2026-11-05 | 收敛为「会议版范围 + 工程版规范」：加入 auth / rules / 前端模块，调度改二元组，protocol 改为 canon 互转 |
 | 2026-11-18 | M5 落地：更新 usage 包文件清单与依赖方向（usage→relay 适配器、store 实现 usage 接口）；渠道健康改为 usage 包的展示型快照 |
+| 2026-11-25 | M6 选型：前端由 Vue3 改为 React 19 + shadcn/ui；webdist 嵌入位置修正为 `internal/webdist/assets/`（与代码一致） |

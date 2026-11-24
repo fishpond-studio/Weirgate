@@ -495,9 +495,9 @@ jobs:
 
       - name: Embed frontend
         run: |
-          rm -rf internal/httpapi/webdist/*
-          touch internal/httpapi/webdist/.gitkeep
-          cp -r web/dist/* internal/httpapi/webdist/
+          rm -rf internal/webdist/assets/*
+          touch internal/webdist/assets/.gitkeep
+          cp -r web/dist/* internal/webdist/assets/
 
       - name: Vet
         run: go vet ./...
@@ -625,3 +625,4 @@ require.Eventually(t, func() bool {
 | 2026-11-23 | PR #7 二轮评审修正：登记写入幂等/并发重放/DEFAULT 行过期集成测试与停机排空单测；覆盖率更新为 83.4% |
 | 2026-11-24 | PR #7 三轮评审修正：登记迁移 0003 升级前去重、批内去重按冲突键的集成测试，以及强制断连二次排空、activeTracker 并发 churn 停机单测 |
 | 2026-11-24 | PR #7 四轮评审修正：登记 NULL 渠道独占判定、小时缺口探测（缺失/stale）集成测试与 Aggregator 失败水位线/启动补跑单测；覆盖率更新为 83.9% |
+| 2026-11-25 | M6 准备：CI 示例的前端嵌入路径修正为 `internal/webdist/assets/`（与代码一致） |
