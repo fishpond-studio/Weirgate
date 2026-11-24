@@ -58,7 +58,7 @@ func newTestHandler(t *testing.T) (http.Handler, *auth.SessionManager, string) {
 		},
 		Auth:              &AuthHandler{Users: nil, Session: sessions},
 		AI:                &AIHandler{Models: staticModels{"gpt-4o"}},
-		SessionMiddleware: SessionMiddleware(sessions),
+		SessionMiddleware: SessionMiddleware(sessions, lookupFor(&auth.User{ID: 1, Role: auth.RoleAdmin})),
 		TokenMiddleware:   AuthMiddleware(auth.NewAuthenticator(nil)),
 		PublicOrigin:      "https://gateway.example.com",
 	})
@@ -206,7 +206,7 @@ func TestAPI_MeWithSession(t *testing.T) {
 	h := NewRouter(RouterConfig{
 		Health: &HealthHandler{DB: okPinger{}, Redis: okPinger{}, Version: "t", StartedAt: time.Now()},
 		Auth:   &AuthHandler{Session: sessions}, AI: &AIHandler{Models: staticModels{}},
-		SessionMiddleware: SessionMiddleware(sessions),
+		SessionMiddleware: SessionMiddleware(sessions, lookupFor(&auth.User{ID: 1, Role: auth.RoleAdmin})),
 		TokenMiddleware:   func(n http.Handler) http.Handler { return n },
 		PublicOrigin:      "https://gateway.example.com",
 	})

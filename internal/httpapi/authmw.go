@@ -41,8 +41,19 @@ func AuthMiddleware(authenticator *auth.Authenticator) func(http.Handler) http.H
 	}
 }
 
-// SessionMiddleware authenticates management requests with a session cookie.
-func SessionMiddleware(sessions *auth.SessionManager) func(http.Handler) http.Handler {
+// SessionUserLookup supplies a user's live authorization state. The session
+// carries a role snapshot frozen at login and is sliding-renewed on every
+// request, so without a per-request check a demoted or disabled user would
+// keep their old privileges indefinitely.
+type SessionUserLookup interface {
+	UserAuthState(ctx context.Context, id int64) (role int, status int, err error)
+}
+
+// SessionMiddleware authenticates management requests with a session cookie,
+// then revalidates the user's live role/status so role and status changes take
+// effect on the very next request. A lookup failure fails closed (500): the
+// management plane must not grant access it cannot authorize.
+func SessionMiddleware(sessions *auth.SessionManager, users SessionUserLookup) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			cookie, err := r.Cookie(sessionCookie)
@@ -57,7 +68,21 @@ func SessionMiddleware(sessions *auth.SessionManager) func(http.Handler) http.Ha
 				return
 			}
 
-			u := &auth.User{ID: sess.UserID, Name: sess.Name, Email: sess.Email, Role: sess.Role}
+			role, status, err := users.UserAuthState(r.Context(), sess.UserID)
+			if errors.Is(err, auth.ErrUserNotFound) {
+				writeAdminError(w, http.StatusUnauthorized, "unauthorized", "session expired or invalid")
+				return
+			}
+			if err != nil {
+				writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to validate session")
+				return
+			}
+			if status != 1 {
+				writeAdminError(w, http.StatusUnauthorized, "unauthorized", "account disabled")
+				return
+			}
+
+			u := &auth.User{ID: sess.UserID, Name: sess.Name, Email: sess.Email, Role: role}
 			ctx := context.WithValue(r.Context(), ctxKeyUser, u)
 			ctx = context.WithValue(ctx, ctxKeySession, sess)
 			next.ServeHTTP(w, r.WithContext(ctx))

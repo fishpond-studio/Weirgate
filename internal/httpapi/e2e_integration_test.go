@@ -174,7 +174,7 @@ func TestM3EndToEndWithPostgres(t *testing.T) {
 		Channel: &ChannelHandler{
 			Channels: store, Cipher: cipher, Decrypter: cipher, Tester: rly, Cache: cacheMgr, Models: store,
 		},
-		SessionMiddleware: SessionMiddleware(sessions),
+		SessionMiddleware: SessionMiddleware(sessions, store),
 		TokenMiddleware:   AuthMiddleware(auth.NewAuthenticator(store)),
 		PublicOrigin:      "https://gw.example.com",
 	}))

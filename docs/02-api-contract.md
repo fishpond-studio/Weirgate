@@ -655,13 +655,15 @@ GET /api/users?role=admin&status=1&page=1&page_size=50
 
 **限制**：不能把最后一个 admin 降级；不能修改自己的角色（避免误操作锁死）。
 
+角色变更立即生效：会话中间件每请求查库取 live `role`/`status`，不信任登录时冻结在会话里的角色快照（会话滑动续期，否则被降级者会无限期保留旧权限）。
+
 #### PUT /api/users/:id/status
 
 ```json
 {"status": 2}
 ```
 
-禁用用户后，其所有 token 立即失效（鉴权时检查 `users.status`）。不能禁用最后一个 admin。
+禁用用户后，其所有 token 立即失效（鉴权时检查 `users.status`），其已有会话也在下一次请求时被拒绝（会话中间件每请求查库校验 `status`）。不能禁用最后一个 admin。
 
 ### 5.5 系统配置（admin）
 

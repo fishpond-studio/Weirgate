@@ -3,6 +3,8 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/fishpond-studio/Weirgate/internal/auth"
@@ -172,5 +174,80 @@ func TestSetUserStatusWithAudit_LastAdminProtected(t *testing.T) {
 	require.NoError(t, err)
 
 	_, err = store.SetUserStatusWithAudit(ctx, 999, 2, channel.AuditEntry{Action: "user.status"})
+	assert.ErrorIs(t, err, auth.ErrUserNotFound)
+}
+
+// TestConcurrentAdminMutations_DeadlockRetriedAndLastAdminKept exercises the
+// lock-order inversion between the target row lock and guardLastAdmin's admin
+// set lock: two transactions demoting different admins can deadlock. The
+// retry must turn the aborted victim into a clean ErrLastAdmin (the winner
+// already removed one admin), never a raw deadlock error, and exactly one
+// active admin must remain. The assertions hold whether or not the deadlock
+// actually fires on a given run.
+func TestConcurrentAdminMutations_DeadlockRetriedAndLastAdminKept(t *testing.T) {
+	ctx := context.Background()
+
+	for round := 0; round < 5; round++ {
+		// Fresh schema per round: a survivor from the previous round would
+		// raise the active-admin count and let both demotions succeed.
+		db := newTestSchema(t)
+		store := NewStore(db)
+		a := seedManagedUser(t, store, fmt.Sprintf("race-admin-a-%d", round), auth.RoleAdmin, 1)
+		b := seedManagedUser(t, store, fmt.Sprintf("race-admin-b-%d", round), auth.RoleAdmin, 1)
+
+		start := make(chan struct{})
+		errs := make(chan error, 2)
+		demote := func(id int64) {
+			<-start
+			_, err := store.SetUserRoleWithAudit(ctx, id, auth.RoleUser,
+				channel.AuditEntry{ActorUserID: id, Action: "user.role"})
+			errs <- err
+		}
+		go demote(a.ID)
+		go demote(b.ID)
+		close(start)
+
+		var succeeded, lastAdmin int
+		for i := 0; i < 2; i++ {
+			err := <-errs
+			switch {
+			case err == nil:
+				succeeded++
+			case errors.Is(err, auth.ErrLastAdmin):
+				lastAdmin++
+			default:
+				t.Fatalf("round %d: unexpected error (deadlock not retried?): %v", round, err)
+			}
+		}
+		assert.Equal(t, 1, succeeded, "round %d: exactly one demotion succeeds", round)
+		assert.Equal(t, 1, lastAdmin, "round %d: the other is rejected as last admin", round)
+
+		n, err := store.CountAdmins(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, 1, n, "round %d: one active admin remains", round)
+	}
+}
+
+func TestUserAuthState(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+
+	admin := seedManagedUser(t, store, "admin-1", auth.RoleAdmin, 1)
+	role, status, err := store.UserAuthState(ctx, admin.ID)
+	require.NoError(t, err)
+	assert.Equal(t, auth.RoleAdmin, role)
+	assert.Equal(t, 1, status)
+
+	// A second admin is required so disabling admin-1 passes the last-admin guard.
+	seedManagedUser(t, store, "admin-2", auth.RoleAdmin, 1)
+	_, err = store.SetUserStatusWithAudit(ctx, admin.ID, 2, channel.AuditEntry{ActorUserID: admin.ID, Action: "user.status"})
+	require.NoError(t, err)
+	role, status, err = store.UserAuthState(ctx, admin.ID)
+	require.NoError(t, err)
+	assert.Equal(t, auth.RoleAdmin, role)
+	assert.Equal(t, 2, status, "live status must reflect the disable immediately")
+
+	_, _, err = store.UserAuthState(ctx, 999)
 	assert.ErrorIs(t, err, auth.ErrUserNotFound)
 }

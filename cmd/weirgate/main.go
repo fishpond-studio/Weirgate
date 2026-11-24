@@ -211,7 +211,7 @@ func run() error {
 		User:              &httpapi.UserHandler{Users: store},
 		Setting:           &httpapi.SettingsHandler{Settings: store, Config: settings},
 		Audit:             &httpapi.AuditHandler{Audit: store},
-		SessionMiddleware: httpapi.SessionMiddleware(sessions),
+		SessionMiddleware: httpapi.SessionMiddleware(sessions, store),
 		TokenMiddleware:   httpapi.AuthMiddleware(authenticator),
 		TokenRateLimit:    httpapi.RateLimitByToken(limiter, rateCfg),
 		SessionRateLimit:  httpapi.RateLimitBySession(limiter, rateCfg),

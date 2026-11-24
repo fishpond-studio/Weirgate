@@ -97,7 +97,7 @@ func settingsRouter(t *testing.T, h *SettingsHandler, sessions *auth.SessionMana
 
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
-	router := SessionMiddleware(sessions)(CSRFMiddleware("https://gw.example.com")(mux))
+	router := SessionMiddleware(sessions, lookupFor(u))(CSRFMiddleware("https://gw.example.com")(mux))
 	return router, sessionID, sess.CSRFToken
 }
 

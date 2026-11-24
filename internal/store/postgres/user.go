@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	"github.com/fishpond-studio/Weirgate/internal/auth"
 	"github.com/fishpond-studio/Weirgate/internal/channel"
 )
@@ -13,6 +15,20 @@ import (
 const userSelect = `
 SELECT id, name, COALESCE(email, ''), role, status, created_at, last_login_at
 FROM users`
+
+// UserAuthState returns the live role and status of a user for per-request
+// session revalidation. Primary-key lookup; the management plane is low-QPS.
+func (s *Store) UserAuthState(ctx context.Context, id int64) (int, int, error) {
+	var role, status int
+	err := s.db.QueryRowContext(ctx, `SELECT role, status FROM users WHERE id = $1`, id).Scan(&role, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, auth.ErrUserNotFound
+	}
+	if err != nil {
+		return 0, 0, fmt.Errorf("user auth state: %w", err)
+	}
+	return role, status, nil
+}
 
 // ListUserInfos returns a filtered, paginated user listing ordered by id.
 func (s *Store) ListUserInfos(ctx context.Context, f auth.UserFilter) ([]auth.UserInfo, int64, error) {
@@ -87,7 +103,23 @@ func (s *Store) SetUserStatusWithAudit(ctx context.Context, id int64, status int
 	})
 }
 
+// mutateUser retries the whole transaction on a PostgreSQL deadlock. The
+// target row is locked before guardLastAdmin locks the admin set, so two
+// concurrent mutations of different admins can acquire those locks in opposite
+// orders; PostgreSQL aborts one victim (40P01) and the retry then serializes
+// behind the winner. The guard re-runs on fresh state, so the last-admin
+// invariant still holds.
 func (s *Store) mutateUser(ctx context.Context, id int64, audit channel.AuditEntry, apply func(*sql.Tx, *auth.UserInfo) error) (*auth.UserInfo, error) {
+	var info *auth.UserInfo
+	err := retryOnDeadlock(ctx, func() error {
+		var err error
+		info, err = s.mutateUserOnce(ctx, id, audit, apply)
+		return err
+	})
+	return info, err
+}
+
+func (s *Store) mutateUserOnce(ctx context.Context, id int64, audit channel.AuditEntry, apply func(*sql.Tx, *auth.UserInfo) error) (*auth.UserInfo, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("begin user update: %w", err)
@@ -119,6 +151,29 @@ func (s *Store) mutateUser(ctx context.Context, id int64, audit channel.AuditEnt
 		return nil, fmt.Errorf("commit user update: %w", err)
 	}
 	return info, nil
+}
+
+// pgDeadlockDetected is PostgreSQL SQLSTATE 40P01 (deadlock_detected). pgx v5
+// surfaces server errors as *pgconn.PgError with the code as a string.
+const pgDeadlockDetected = "40P01"
+
+// deadlockRetries bounds retries after the deadlock victim is aborted; the
+// winning transaction has committed by then, so a retry serializes cleanly.
+const deadlockRetries = 2
+
+func retryOnDeadlock(ctx context.Context, fn func() error) error {
+	var err error
+	for attempt := 0; ; attempt++ {
+		err = fn()
+		if err == nil || !isDeadlock(err) || attempt >= deadlockRetries || ctx.Err() != nil {
+			return err
+		}
+	}
+}
+
+func isDeadlock(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == pgDeadlockDetected
 }
 
 // guardLastAdmin locks every active admin row so concurrent demotions or

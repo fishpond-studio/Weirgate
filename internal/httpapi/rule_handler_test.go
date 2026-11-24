@@ -145,7 +145,7 @@ func TestRuleHandlerCRUDAndPermissions(t *testing.T) {
 
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
-	router := SessionMiddleware(sessions)(CSRFMiddleware("https://gw.example.com")(mux))
+	router := SessionMiddleware(sessions, lookupFor(&auth.User{ID: 1}, &auth.User{ID: 2}))(CSRFMiddleware("https://gw.example.com")(mux))
 
 	// Non-owner cannot create rule
 	rForbidden := withSession(httptest.NewRequest(http.MethodPost, "/api/channels/"+itoa64(chRec.ID)+"/rules",
