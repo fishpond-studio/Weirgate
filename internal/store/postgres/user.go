@@ -32,10 +32,9 @@ func (s *Store) ListUserInfos(ctx context.Context, f auth.UserFilter) ([]auth.Us
 		return nil, 0, fmt.Errorf("count users: %w", err)
 	}
 
-	pageArgs := append(args, f.Limit(), f.Offset())
-	rows, err := s.db.QueryContext(ctx,
-		userSelect+where+fmt.Sprintf(" ORDER BY id LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2),
-		pageArgs...)
+	pageSQL := userSelect + where + fmt.Sprintf(" ORDER BY id LIMIT $%d OFFSET $%d", len(args)+1, len(args)+2)
+	args = append(args, f.Limit(), f.Offset())
+	rows, err := s.db.QueryContext(ctx, pageSQL, args...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list users: %w", err)
 	}
