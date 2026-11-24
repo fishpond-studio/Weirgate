@@ -4,7 +4,7 @@
 
 ### 1.1 前端
 
-前端是独立的 Vue3 项目，位于 `web/`：
+前端是独立的 React 项目（React 19 + Vite + TS + Tailwind CSS + shadcn/ui），位于 `web/`：
 
 ```bash
 cd web
@@ -12,11 +12,11 @@ npm ci
 npm run build          # 产物输出到 web/dist
 ```
 
-构建产物在最终 Go 构建时复制到 `internal/httpapi/webdist/`，通过 `go:embed` 嵌入二进制。
+构建产物在最终 Go 构建时复制到 `internal/webdist/assets/`，通过 `go:embed all:assets` 嵌入二进制。
 
-- 仓库保留 `internal/httpapi/webdist/.gitkeep`，保证 `go:embed all:webdist` 在没构建前端时也能编译
-- `web/dist` 和 `internal/httpapi/webdist/*` 中的构建产物加入 `.gitignore`
-- 本地只写后端时，前端页面返回 404；不影响 API
+- 仓库保留 `internal/webdist/assets/.gitkeep`，保证没构建前端时也能编译
+- `web/dist` 和 `internal/webdist/assets/*` 中的构建产物加入 `.gitignore`
+- 本地只写后端时，前端页面返回占位页；不影响 API
 
 ### 1.2 后端
 
@@ -40,9 +40,9 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
 
 web:
 	cd web && npm ci && npm run build
-	rm -rf internal/httpapi/webdist/*
-	touch internal/httpapi/webdist/.gitkeep
-	cp -r web/dist/* internal/httpapi/webdist/
+	rm -rf internal/webdist/assets/*
+	touch internal/webdist/assets/.gitkeep
+	cp -r web/dist/* internal/webdist/assets/
 
 build-backend:
 	CGO_ENABLED=0 go build -trimpath -o bin/weirgate ./cmd/weirgate
@@ -95,7 +95,7 @@ COPY protocol/go.mod protocol/go.sum ./protocol/
 RUN go mod download
 COPY . .
 # 用前端构建产物覆盖占位目录
-COPY --from=web-builder /web/dist/ ./internal/httpapi/webdist/
+COPY --from=web-builder /web/dist/ ./internal/webdist/assets/
 RUN CGO_ENABLED=0 GOOS=linux go build \
     -trimpath \
     -ldflags "-s -w -X main.version=${VERSION}" \
@@ -119,7 +119,7 @@ ENTRYPOINT ["/weirgate"]
 ┌──────────────────────────────────────────┐
 │  nginx / Caddy（TLS 终止、限流、访问日志） │
 │         ↓                                │
-│  weirgate（单二进制，内含 Vue3 前端）      │
+│  weirgate（单二进制，内含 React 前端）     │
 │         ↓                                │
 │  PostgreSQL + Redis                      │
 └──────────────────────────────────────────┘
@@ -564,3 +564,4 @@ pg_restore -h host -U weirgate -d weirgate_restored -Fc /backup/weirgate-2026110
 | 2026-11-05 | 收敛：Vue3 嵌入构建、compose 环境变量改为 OIDC、健康检查降级策略、规则/鉴权指标 |
 | 2026-11-23 | PR #7 二轮评审修正：优雅关闭先等活跃 handler 排空（有界宽限 5s）再停用量 Recorder，避免尾部请求用量丢失 |
 | 2026-11-24 | PR #7 三轮评审修正：活跃请求改用显式计数器 `activeTracker`；排空宽限到期后 `srv.Close` 强制断连并二次排空；`stop_grace_period` 提到 40s、`TimeoutStopSec` 提到 45 |
+| 2026-11-25 | M6 选型：前端由 Vue3 改为 React 19 + shadcn/ui；嵌入路径修正为 `internal/webdist/assets/`（与代码一致）；未构建前端时返回占位页而非 404 |

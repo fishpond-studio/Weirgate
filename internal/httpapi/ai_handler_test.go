@@ -117,7 +117,7 @@ func TestAIEndpointsAndChannelConnectivityTest(t *testing.T) {
 			Cache:     &countingNotifier{},
 			Models:    staticModels{"gpt-4o"},
 		},
-		SessionMiddleware: SessionMiddleware(sessions),
+		SessionMiddleware: SessionMiddleware(sessions, lookupFor(&auth.User{ID: 1, Role: auth.RoleAdmin}, &auth.User{ID: 2, Role: auth.RoleUser})),
 		TokenMiddleware:   AuthMiddleware(authenticator),
 		TokenRateLimit: RateLimitByToken(limiter, RateLimitConfig{
 			Settings: func() *config.Settings { return &settings },

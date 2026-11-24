@@ -108,7 +108,7 @@ func TestRateLimitBySession_RejectsOverLimit(t *testing.T) {
 		Settings: func() *config.Settings { return settingsWith(2, 10, 10) },
 		Now:      time.Now,
 	}
-	h := SessionMiddleware(sessions)(
+	h := SessionMiddleware(sessions, lookupFor(&auth.User{ID: 1}))(
 		RateLimitBySession(limiter, cfg)(http.HandlerFunc(okHandler)))
 
 	req := httptest.NewRequest(http.MethodGet, "/api/x", nil)
@@ -128,7 +128,7 @@ func TestRateLimitBySession_AllowsUnderLimit(t *testing.T) {
 	require.NoError(t, err)
 
 	cfg := RateLimitConfig{Settings: func() *config.Settings { return settingsWith(10, 10, 10) }, Now: time.Now}
-	h := SessionMiddleware(sessions)(RateLimitBySession(limiter, cfg)(http.HandlerFunc(okHandler)))
+	h := SessionMiddleware(sessions, lookupFor(&auth.User{ID: 1}))(RateLimitBySession(limiter, cfg)(http.HandlerFunc(okHandler)))
 
 	req := httptest.NewRequest(http.MethodGet, "/api/x", nil)
 	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: sessionID})
@@ -209,7 +209,7 @@ func TestRateLimit_FailsOpenOnLimiterError(t *testing.T) {
 	require.NoError(t, err)
 
 	cfg := RateLimitConfig{Settings: func() *config.Settings { return settingsWith(1, 1, 1) }, Now: time.Now}
-	h := SessionMiddleware(sessions)(RateLimitBySession(limiter, cfg)(http.HandlerFunc(okHandler)))
+	h := SessionMiddleware(sessions, lookupFor(&auth.User{ID: 1}))(RateLimitBySession(limiter, cfg)(http.HandlerFunc(okHandler)))
 
 	req := httptest.NewRequest(http.MethodGet, "/api/x", nil)
 	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: sessionID})

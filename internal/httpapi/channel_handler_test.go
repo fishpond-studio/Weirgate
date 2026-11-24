@@ -122,7 +122,7 @@ func adminRouter(t *testing.T, h *ChannelHandler, sessions *auth.SessionManager)
 
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
-	router := SessionMiddleware(sessions)(CSRFMiddleware("https://gw.example.com")(mux))
+	router := SessionMiddleware(sessions, lookupFor(&auth.User{ID: 1, Role: auth.RoleAdmin}))(CSRFMiddleware("https://gw.example.com")(mux))
 	return router, sessionID, sess.CSRFToken
 }
 
@@ -133,7 +133,7 @@ func userRouter(t *testing.T, h *ChannelHandler, sessions *auth.SessionManager) 
 
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
-	router := SessionMiddleware(sessions)(CSRFMiddleware("https://gw.example.com")(mux))
+	router := SessionMiddleware(sessions, lookupFor(&auth.User{ID: 2, Role: auth.RoleUser}))(CSRFMiddleware("https://gw.example.com")(mux))
 	return router, sessionID
 }
 

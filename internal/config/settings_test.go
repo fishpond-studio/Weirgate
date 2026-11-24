@@ -177,3 +177,45 @@ func TestDefaultSettings_UsageDefaults(t *testing.T) {
 	assert.Equal(t, 90, s.Usage.RetainDays)
 	assert.Equal(t, 5*time.Minute, s.Channel.HealthWindow.Std())
 }
+
+func TestValidateUpdate_AcceptsValidValues(t *testing.T) {
+	m := NewManager(&fakeStore{})
+	require.NoError(t, m.ValidateUpdate("relay.max_retries", json.RawMessage(`3`)))
+	require.NoError(t, m.ValidateUpdate("auth.session_ttl", json.RawMessage(`"2h"`)))
+	require.NoError(t, m.ValidateUpdate("rate_limit.model_per_minute", json.RawMessage(`{"gpt-4o": 10}`)))
+	assert.Equal(t, 2, m.Get().Relay.MaxRetries, "validation must not mutate the snapshot")
+}
+
+func TestValidateUpdate_RejectsUnknownKey(t *testing.T) {
+	m := NewManager(&fakeStore{})
+	err := m.ValidateUpdate("some.future.key", json.RawMessage(`true`))
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrUnknownSetting)
+}
+
+func TestValidateUpdate_RejectsWrongType(t *testing.T) {
+	m := NewManager(&fakeStore{})
+	require.Error(t, m.ValidateUpdate("relay.max_retries", json.RawMessage(`"two"`)))
+	require.Error(t, m.ValidateUpdate("auth.session_ttl", json.RawMessage(`30`)))
+	require.Error(t, m.ValidateUpdate("auth.session_ttl", json.RawMessage(`"banana"`)))
+	require.Error(t, m.ValidateUpdate("rate_limit.model_per_minute", json.RawMessage(`5`)))
+}
+
+func TestValidateUpdate_RejectsOutOfRange(t *testing.T) {
+	m := NewManager(&fakeStore{})
+	require.Error(t, m.ValidateUpdate("relay.max_retries", json.RawMessage(`6`)))
+	require.Error(t, m.ValidateUpdate("rate_limit.token_per_minute", json.RawMessage(`0`)))
+	require.Error(t, m.ValidateUpdate("usage.retain_days", json.RawMessage(`366`)))
+	require.Error(t, m.ValidateUpdate("rate_limit.model_per_minute", json.RawMessage(`{"gpt-4o": 0}`)))
+}
+
+func TestValidateUpdate_DoesNotMutateSharedMap(t *testing.T) {
+	store := &fakeStore{raw: map[string]json.RawMessage{
+		"rate_limit.model_per_minute": json.RawMessage(`{"gpt-4o": 10}`),
+	}}
+	m := NewManager(store)
+	require.NoError(t, m.Reload(context.Background()))
+
+	require.Error(t, m.ValidateUpdate("rate_limit.model_per_minute", json.RawMessage(`{"gpt-4o": 0}`)))
+	assert.Equal(t, map[string]int{"gpt-4o": 10}, m.Get().RateLimit.ModelPerMinute)
+}

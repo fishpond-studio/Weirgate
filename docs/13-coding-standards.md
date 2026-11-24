@@ -86,15 +86,16 @@ cmd/weirgate/          可执行入口
 internal/              不对外暴露的代码
   auth/                OIDC、会话、token
   config/              环境变量 + DB 配置快照
-  httpapi/             路由、中间件、handler、嵌入前端
+  httpapi/             路由、中间件、handler
   relay/               编排、重试、透传
   channel/             渠道模型、缓存、调度
   rules/               规则引擎
   usage/               写入、聚合、查询
   notify/              IM 推送
   store/               postgres / redis 原语
+  webdist/             go:embed 前端构建产物（assets/）
 protocol/              独立 module（DTO、canon、convert、流事件）
-web/                   Vue3 管理面板（独立 npm 项目）
+web/                   React 管理面板（独立 npm 项目）
 ```
 
 **为什么用 `internal/`**：Go 强制外部模块不能 import `internal/`。`protocol/` 是唯一对外暴露的 API。
@@ -410,7 +411,7 @@ main                 生产分支，只接受 PR
 - Web 框架（本期用 `net/http` + `ServeMux`，不引 gin/echo）
 - ORM（本期用 `database/sql` + 手写 SQL，不引 GORM）
 - 配置库（本期用手写解析，不引 viper）
-- 前端 UI 库（M6 前定，优先轻量、可按需引入）
+- 前端 UI 库：已定（2026-11-25），见 §8.4
 
 **为什么不用 ORM/Web 框架**：
 
@@ -440,6 +441,27 @@ go build ./... && go test ./...
 ```
 
 频率：每月一次。安全漏洞随时更新。
+
+### 8.4 前端依赖与约定（2026-11-25 定）
+
+**技术栈**（替代原 Vue3 + Pinia + Router 方案）：
+
+| 依赖 | 用途 |
+|---|---|
+| React 19 + Vite + TypeScript | 框架与构建，TS 开 strict |
+| Tailwind CSS + shadcn/ui（Radix） | 样式与组件；shadcn 组件源码拷贝进 `web/src/components/ui/`，归仓库所有 |
+| React Router | 路由 |
+| TanStack Query | 服务端状态（请求缓存、重试、轮询） |
+| ECharts（按需注册） | 仪表盘图表，只注册用到的组件 |
+| zod | 表单校验，与后端契约镜像（六类规则 config 见 04 §6.2） |
+
+**约定**：
+
+- 组件文件 PascalCase，工具/ hooks camelCase；目录 kebab-case
+- API 调用统一走 `web/src/lib/api/`：同源 fetch、CSRF 双提交（读 `weirgate_csrf` Cookie 写 `X-CSRF-Token` 头）、401 统一跳登录
+- 服务端数据放 TanStack Query，不自建全局 store 缓存接口数据
+- 权限以 API 返回的 `role` / `can_edit` 为准；前端隐藏按钮只是体验，不是安全边界（handler 层强制校验）
+- 新增 npm 依赖同样走 §8.1 三问评审；构建产物不入库（`.gitignore`）
 
 ## 9. 文档规范
 
@@ -541,3 +563,4 @@ govulncheck ./...
 |---|---|
 | 2026-11-05 | 初稿（工程版：5 人、6 周、无前端/互转） |
 | 2026-11-05 | 收敛：加入 auth/rules/web 结构、OIDC 依赖、ServeMux 路由、规则租约与协议转换评审要点 |
+| 2026-11-25 | M6 选型：前端定为 React 19 + Vite + TS + Tailwind + shadcn/ui + Router + TanStack Query + ECharts（按需）+ zod（§8.4）；目录约定补 webdist/ |

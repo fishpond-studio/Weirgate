@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -35,6 +36,47 @@ type AuditEntry struct {
 	Before      any
 	After       any
 	IP          string
+}
+
+// AuditLogInfo is one persisted audit record. Before/After are redacted
+// at write time and served as-is.
+type AuditLogInfo struct {
+	ID          int64
+	ActorUserID *int64
+	Action      string
+	ObjectType  string
+	ObjectID    string
+	Before      json.RawMessage
+	After       json.RawMessage
+	IP          string
+	CreatedAt   time.Time
+}
+
+// AuditFilter narrows an audit log listing.
+type AuditFilter struct {
+	ActorUserID *int64
+	ObjectType  string
+	ObjectID    string
+	Start       *time.Time
+	End         *time.Time
+	Page        int
+	Size        int
+}
+
+// Limit returns the effective page size.
+func (f AuditFilter) Limit() int {
+	if f.Size <= 0 || f.Size > 100 {
+		return 50
+	}
+	return f.Size
+}
+
+// Offset returns the row offset for the requested page.
+func (f AuditFilter) Offset() int {
+	if f.Page <= 1 {
+		return 0
+	}
+	return (f.Page - 1) * f.Limit()
 }
 
 // CreateParams carries a validated channel create request.

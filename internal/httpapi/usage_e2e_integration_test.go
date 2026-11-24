@@ -142,7 +142,7 @@ func TestM5UsageEndToEnd(t *testing.T) {
 			Health: health,
 		},
 		Usage:             &UsageHandler{Usage: store},
-		SessionMiddleware: SessionMiddleware(sessions),
+		SessionMiddleware: SessionMiddleware(sessions, store),
 		TokenMiddleware:   AuthMiddleware(auth.NewAuthenticator(store)),
 		PublicOrigin:      "https://gw.example.com",
 	}))
