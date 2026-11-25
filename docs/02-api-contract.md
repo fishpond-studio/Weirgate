@@ -477,7 +477,7 @@ admin 添加渠道，渠道进入共享池。
 | `auto_disable` | 可选；对象 `{enabled, threshold, latency_seconds, status_codes, keywords}`，见下 |
 | `proxy_url` | 可选；出站代理 URL，scheme 限 `http/https/socks5/socks5h`，≤2048 字符；凭据加密落库，**永不返回**（视图仅 `proxy_configured: bool`）。更新时缺省/null 保持、`""` 清除 |
 
-**自动禁用（`auto_disable`）**：`enabled` 开关；`threshold` 连续命中次数 `[1, 1000]`（默认 5）；`latency_seconds` 耗时阈值 `[0, 3600]`（0 表示不检查）；`status_codes` HTTP 状态码列表（≤50 项，100–599）；`keywords` 上游错误关键字列表（≤50 项，1–128 字符，不区分大小写）。任一条件命中即计一次失败，**连续** `threshold` 次后渠道自动停用（`status=2`），写 `channel.auto_disable` 审计（actor 为系统/NULL）；成功或未命中则清零计数。计数在 relay 进程内存中，重启清零；**恢复为手动**（重新启用渠道）。
+**自动禁用（`auto_disable`）**：`enabled` 开关；`threshold` 连续命中次数 `[1, 1000]`（默认 5）；`latency_seconds` 耗时阈值 `[0, 3600]`（0 表示不检查）；`status_codes` HTTP 状态码列表（≤50 项，100–599）；`keywords` 上游错误关键字列表（≤50 项，1–128 字符，不区分大小写）。任一条件命中即计一次失败，**连续** `threshold` 次后渠道自动停用（`status=2`），写 `channel.auto_disable` 审计（actor 为系统/NULL）；成功或未命中则清零计数。客户端取消（`end_reason=client_gone`，含传输层 499）**不计为命中，也不清零已有计数**，与 cooldown/用量错误口径一致——即使 `status_codes` 列入 499 或取消请求超过耗时阈值。计数在 relay 进程内存中，重启清零；**恢复为手动**（重新启用渠道）。
 
 **创建成功后**：同一事务写 `channels` + `abilities` + `audit_logs`；提交后触发缓存重建。
 

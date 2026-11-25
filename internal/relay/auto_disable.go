@@ -65,9 +65,17 @@ func autoDisableMatch(ad channel.AutoDisable, statusCode int, latency time.Durat
 
 // noteAutoDisable evaluates one finished attempt against the channel policy
 // and disables the channel when the consecutive-failure threshold is reached.
-func (r *Relay) noteAutoDisable(ch *channel.Channel, statusCode int, latency time.Duration, upstreamErr string) {
+// Client cancellations (client_gone) are ignored entirely, matching the
+// failure semantics of cooldown, health and usage error metrics.
+func (r *Relay) noteAutoDisable(ch *channel.Channel, statusCode int, endReason StreamEndReason, latency time.Duration, upstreamErr string) {
 	ad := ch.AutoDisable
 	if !ad.Enabled || r.disabler == nil {
+		return
+	}
+	// A client going away is not an upstream failure: it must neither
+	// advance nor reset the streak, even when the admin lists the
+	// transport-level 499 in status_codes or the cancelled request was slow.
+	if endReason == EndReasonClientGone {
 		return
 	}
 	matched := autoDisableMatch(ad, statusCode, latency, upstreamErr)

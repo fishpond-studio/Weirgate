@@ -91,8 +91,8 @@ func TestNoteAutoDisable_TriggersDisableAndAudit(t *testing.T) {
 		},
 	}
 
-	r.noteAutoDisable(ch, 503, time.Millisecond, "")
-	r.noteAutoDisable(ch, 503, time.Millisecond, "")
+	r.noteAutoDisable(ch, 503, EndReasonError, time.Millisecond, "")
+	r.noteAutoDisable(ch, 503, EndReasonError, time.Millisecond, "")
 
 	select {
 	case <-disabler.done:
@@ -107,7 +107,7 @@ func TestNoteAutoDisable_TriggersDisableAndAudit(t *testing.T) {
 	disabler.mu.Unlock()
 
 	// Further matching failures must not disable again until a new streak.
-	r.noteAutoDisable(ch, 503, time.Millisecond, "")
+	r.noteAutoDisable(ch, 503, EndReasonError, time.Millisecond, "")
 	disabler.mu.Lock()
 	assert.Len(t, disabler.ids, 1)
 	disabler.mu.Unlock()
@@ -117,13 +117,63 @@ func TestNoteAutoDisable_DisabledOrNoDisablerIsNoop(t *testing.T) {
 	t.Parallel()
 	r := New(Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	ch := &channel.Channel{ID: 1, AutoDisable: channel.AutoDisable{Enabled: true, Threshold: 1, StatusCodes: []int{500}}}
-	r.noteAutoDisable(ch, 500, time.Millisecond, "")
+	r.noteAutoDisable(ch, 500, EndReasonError, time.Millisecond, "")
 
 	disabler := &recordingDisabler{done: make(chan struct{})}
 	r2 := New(Config{Disabler: disabler, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	ch2 := &channel.Channel{ID: 2, AutoDisable: channel.AutoDisable{Enabled: false, Threshold: 1, StatusCodes: []int{500}}}
-	r2.noteAutoDisable(ch2, 500, time.Millisecond, "")
+	r2.noteAutoDisable(ch2, 500, EndReasonError, time.Millisecond, "")
 	disabler.mu.Lock()
 	assert.Empty(t, disabler.ids)
+	disabler.mu.Unlock()
+}
+
+// TestNoteAutoDisable_ClientGoneIgnored guards the failure-semantics
+// alignment with cooldown/health/usage errors: a client cancellation
+// (transport 499, end_reason client_gone) is not an upstream failure, so it
+// must neither advance nor reset the streak — even when the admin lists 499
+// in status_codes or the cancelled request exceeded the latency threshold.
+func TestNoteAutoDisable_ClientGoneIgnored(t *testing.T) {
+	t.Parallel()
+	disabler := &recordingDisabler{done: make(chan struct{})}
+	r := New(Config{
+		Disabler: disabler,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	ch := &channel.Channel{
+		ID: 9,
+		AutoDisable: channel.AutoDisable{
+			Enabled:        true,
+			Threshold:      2,
+			LatencySeconds: 1,
+			StatusCodes:    []int{499, 503},
+		},
+	}
+
+	// Repeated cancellations hit both the 499 and the latency condition but
+	// must never accumulate a streak or disable the channel.
+	for i := 0; i < 5; i++ {
+		r.noteAutoDisable(ch, 499, EndReasonClientGone, 10*time.Second, "context canceled")
+	}
+	r.autoDisable.mu.Lock()
+	assert.Zero(t, r.autoDisable.streaks[ch.ID], "client_gone must not advance the streak")
+	r.autoDisable.mu.Unlock()
+	disabler.mu.Lock()
+	assert.Empty(t, disabler.ids)
+	disabler.mu.Unlock()
+
+	// A cancellation between two real failures must not reset the streak:
+	// 503 → client_gone → 503 still triggers at threshold 2.
+	r.noteAutoDisable(ch, 503, EndReasonError, time.Millisecond, "")
+	r.noteAutoDisable(ch, 499, EndReasonClientGone, 10*time.Second, "context canceled")
+	r.noteAutoDisable(ch, 503, EndReasonError, time.Millisecond, "")
+
+	select {
+	case <-disabler.done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("client cancellation broke the failure streak")
+	}
+	disabler.mu.Lock()
+	assert.Equal(t, []int64{9}, disabler.ids)
 	disabler.mu.Unlock()
 }

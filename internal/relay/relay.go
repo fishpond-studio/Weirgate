@@ -454,7 +454,7 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 				Latency:    latency,
 				Err:        cause,
 			}, pick.ProbeID)
-			r.noteAutoDisable(pick.Channel, res.statusCode, latency, upstreamSummary)
+			r.noteAutoDisable(pick.Channel, res.statusCode, res.endReason, latency, upstreamSummary)
 		}
 
 		lastAttempt = attempt
