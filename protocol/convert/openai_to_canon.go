@@ -379,8 +379,9 @@ func OpenAIChatResponseToCanon(resp *dto.ChatResponse) (*canon.ChatResponse, err
 	}
 	if resp.Usage != nil {
 		out.Usage = canon.Usage{
-			InputTokens:  resp.Usage.PromptTokens,
-			OutputTokens: resp.Usage.CompletionTokens,
+			InputTokens:          resp.Usage.PromptTokens,
+			OutputTokens:         resp.Usage.CompletionTokens,
+			CacheReadInputTokens: resp.Usage.CachedPromptTokens(),
 		}
 	}
 	if len(resp.Choices) == 0 {
@@ -690,8 +691,9 @@ func (s *OpenAIStreamState) ChunkToCanon(chunk *dto.ChatStreamChunk) ([]canon.St
 	}
 	if chunk.Usage != nil {
 		u := canon.Usage{
-			InputTokens:  chunk.Usage.PromptTokens,
-			OutputTokens: chunk.Usage.CompletionTokens,
+			InputTokens:          chunk.Usage.PromptTokens,
+			OutputTokens:         chunk.Usage.CompletionTokens,
+			CacheReadInputTokens: chunk.Usage.CachedPromptTokens(),
 		}
 		s.usage = &u
 	}

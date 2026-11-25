@@ -23,6 +23,8 @@ type Record struct {
 	IsStream         bool      `json:"is_stream"`
 	PromptTokens     int       `json:"prompt_tokens"`
 	CompletionTokens int       `json:"completion_tokens"`
+	CacheReadTokens  int       `json:"cache_read_tokens"`
+	CacheWriteTokens int       `json:"cache_write_tokens"`
 	StatusCode       int       `json:"status_code"`
 	ErrorCode        string    `json:"error_code"`
 	EndReason        string    `json:"end_reason"`
@@ -47,6 +49,8 @@ type Log struct {
 	IsStream         bool      `json:"is_stream"`
 	PromptTokens     int       `json:"prompt_tokens"`
 	CompletionTokens int       `json:"completion_tokens"`
+	CacheReadTokens  int       `json:"cache_read_tokens"`
+	CacheWriteTokens int       `json:"cache_write_tokens"`
 	StatusCode       int       `json:"status_code"`
 	ErrorCode        *string   `json:"error_code"`
 	EndReason        *string   `json:"end_reason"`
@@ -72,6 +76,8 @@ type SummaryItem struct {
 	Requests         int64   `json:"requests"`
 	PromptTokens     int64   `json:"prompt_tokens"`
 	CompletionTokens int64   `json:"completion_tokens"`
+	CacheReadTokens  int64   `json:"cache_read_tokens"`
+	CacheWriteTokens int64   `json:"cache_write_tokens"`
 	Errors           int64   `json:"errors"`
 	AvgLatencyMs     float64 `json:"avg_latency_ms"`
 }
@@ -96,6 +102,36 @@ type ModelStat struct {
 	AvgLatencyMs     float64 `json:"avg_latency_ms"`
 	CompletionTokens int64   `json:"completion_tokens"`
 	LatencySumMs     int64   `json:"-"`
+}
+
+// AnalysisRow is one aggregate row (overall or per model) with latency sums
+// so the handler can derive averages and throughput.
+type AnalysisRow struct {
+	Key              string `json:"key"`
+	Requests         int64  `json:"requests"`
+	PromptTokens     int64  `json:"prompt_tokens"`
+	CompletionTokens int64  `json:"completion_tokens"`
+	CacheReadTokens  int64  `json:"cache_read_tokens"`
+	CacheWriteTokens int64  `json:"cache_write_tokens"`
+	Errors           int64  `json:"errors"`
+	LatencySumMs     int64  `json:"-"`
+	LatencyCount     int64  `json:"-"`
+}
+
+// AnalysisResult carries the overall row plus per-model rows.
+type AnalysisResult struct {
+	Total AnalysisRow   `json:"total"`
+	Items []AnalysisRow `json:"items"`
+}
+
+// RankingRow is one leaderboard entry ordered by total tokens.
+type RankingRow struct {
+	Key              string `json:"key"`
+	Name             string `json:"name,omitempty"`
+	Requests         int64  `json:"requests"`
+	PromptTokens     int64  `json:"prompt_tokens"`
+	CompletionTokens int64  `json:"completion_tokens"`
+	Errors           int64  `json:"errors"`
 }
 
 // TimeseriesQuery describes a bucketed usage query.

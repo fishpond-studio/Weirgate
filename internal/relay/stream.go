@@ -424,8 +424,9 @@ func relayPassthroughStream(
 						}
 						if chunk.Usage != nil {
 							observedUsage = &canon.Usage{
-								InputTokens:  chunk.Usage.PromptTokens,
-								OutputTokens: chunk.Usage.CompletionTokens,
+								InputTokens:          chunk.Usage.PromptTokens,
+								OutputTokens:         chunk.Usage.CompletionTokens,
+								CacheReadInputTokens: chunk.Usage.CachedPromptTokens(),
 							}
 						}
 					}

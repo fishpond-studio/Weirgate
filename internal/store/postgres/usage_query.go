@@ -31,6 +31,8 @@ func (s *Store) UsageSummary(ctx context.Context, q usage.SummaryQuery) (*usage.
 	const aggSelect = `count(*),
   coalesce(sum(prompt_tokens), 0),
   coalesce(sum(completion_tokens), 0),
+  coalesce(sum(cache_read_tokens), 0),
+  coalesce(sum(cache_write_tokens), 0),
   count(*) FILTER (WHERE ` + usageErrorPredicate + `),
   coalesce(avg(latency_ms), 0)`
 
@@ -41,6 +43,7 @@ FROM usage_logs
 WHERE created_at >= $1 AND created_at < $2 AND ($3 = 0 OR user_id = $3)`,
 		q.Start.UTC(), q.End.UTC(), q.ScopeUserID,
 	).Scan(&result.Total.Requests, &result.Total.PromptTokens, &result.Total.CompletionTokens,
+		&result.Total.CacheReadTokens, &result.Total.CacheWriteTokens,
 		&result.Total.Errors, &result.Total.AvgLatencyMs)
 	if err != nil {
 		return nil, fmt.Errorf("usage summary total: %w", err)
@@ -64,7 +67,7 @@ LIMIT 100`, col, aggSelect, col)
 	for rows.Next() {
 		var item usage.SummaryItem
 		if err := rows.Scan(&item.Key, &item.Requests, &item.PromptTokens, &item.CompletionTokens,
-			&item.Errors, &item.AvgLatencyMs); err != nil {
+			&item.CacheReadTokens, &item.CacheWriteTokens, &item.Errors, &item.AvgLatencyMs); err != nil {
 			return nil, err
 		}
 		result.Items = append(result.Items, item)
@@ -267,8 +270,8 @@ func (s *Store) UsageLogs(ctx context.Context, f usage.LogFilter) ([]usage.Log, 
 	listArgs := append(append([]any{}, args...), size, (page-1)*size)
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, request_id, user_id, token_id, channel_id, entry_protocol, kind, model, upstream_model,
-       is_stream, prompt_tokens, completion_tokens, status_code, error_code, end_reason,
-       latency_ms, first_token_ms, retry_count, upstream_error, created_at
+       is_stream, prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
+       status_code, error_code, end_reason, latency_ms, first_token_ms, retry_count, upstream_error, created_at
 FROM usage_logs
 WHERE `+where+`
 ORDER BY created_at DESC, id DESC
