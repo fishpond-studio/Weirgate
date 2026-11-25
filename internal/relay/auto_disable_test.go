@@ -132,7 +132,7 @@ func TestNoteAutoDisable_DisabledOrNoDisablerIsNoop(t *testing.T) {
 // alignment with cooldown/health/usage errors: a client cancellation
 // (transport 499, end_reason client_gone) is not an upstream failure, so it
 // must neither advance nor reset the streak — even when the admin lists 499
-// in status_codes or the cancelled request exceeded the latency threshold.
+// in status_codes or the canceled request exceeded the latency threshold.
 func TestNoteAutoDisable_ClientGoneIgnored(t *testing.T) {
 	t.Parallel()
 	disabler := &recordingDisabler{done: make(chan struct{})}

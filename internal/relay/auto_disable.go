@@ -74,7 +74,7 @@ func (r *Relay) noteAutoDisable(ch *channel.Channel, statusCode int, endReason S
 	}
 	// A client going away is not an upstream failure: it must neither
 	// advance nor reset the streak, even when the admin lists the
-	// transport-level 499 in status_codes or the cancelled request was slow.
+	// transport-level 499 in status_codes or the canceled request was slow.
 	if endReason == EndReasonClientGone {
 		return
 	}
