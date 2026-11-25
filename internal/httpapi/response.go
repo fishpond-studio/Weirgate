@@ -79,3 +79,19 @@ func writeAdminOK(w http.ResponseWriter, data any) {
 		"data":    data,
 	})
 }
+
+// requireAdmin wraps a management handler so only admins reach it.
+func requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		viewer, ok := UserFrom(r.Context())
+		if !ok {
+			writeAdminError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+			return
+		}
+		if !viewer.IsAdmin() {
+			writeAdminError(w, http.StatusForbidden, "forbidden", "admin role required")
+			return
+		}
+		next(w, r)
+	}
+}

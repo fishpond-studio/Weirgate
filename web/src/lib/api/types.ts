@@ -1,0 +1,213 @@
+export interface Page<T> {
+  items: T[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface Me {
+  id: number
+  name: string
+  email: string
+  role: "admin" | "user"
+}
+
+export type ChannelType = "openai" | "claude" | "gemini"
+export type ChannelHealth = "ok" | "degraded" | "down" | "unknown"
+
+export interface Channel {
+  id: number
+  owner_id: number
+  owner_name: string
+  name: string
+  type: ChannelType
+  models: string[]
+  priority: number
+  weight: number
+  status: number
+  health: ChannelHealth
+  created_at: string
+  updated_at: string
+  can_edit: boolean
+  base_url?: string
+  model_mapping?: Record<string, string>
+}
+
+export interface ChannelCreate {
+  name: string
+  type: ChannelType
+  base_url: string
+  api_key: string
+  models: string[]
+  model_mapping?: Record<string, string>
+  priority?: number
+  weight?: number
+  status?: number
+}
+
+export interface ChannelUpdate {
+  name?: string
+  base_url?: string
+  api_key?: string
+  models?: string[]
+  model_mapping?: Record<string, string>
+  priority?: number
+  weight?: number
+  status?: number
+}
+
+export interface ChannelTestResult {
+  ok: boolean
+  latency_ms: number
+  model: string
+  upstream_model: string
+  error: string | null
+}
+
+export type RuleType =
+  | "time_window"
+  | "usage_percent"
+  | "concurrency"
+  | "context_limit"
+  | "cooldown"
+  | "reject"
+
+export interface Rule {
+  id: number
+  channel_id: number
+  rule_type: RuleType
+  config: unknown
+  enabled: boolean
+  created_by: number
+  created_at: string
+  updated_at: string
+}
+
+export interface Token {
+  id: number
+  user_id: number
+  name: string
+  status: number
+  expires_at: string | null
+  created_at: string
+}
+
+export interface TokenCreated {
+  id: number
+  key: string
+  name: string
+  expires_at: string | null
+}
+
+export interface User {
+  id: number
+  name: string
+  email: string
+  role: "admin" | "user"
+  status: number
+  created_at: string
+  last_login_at: string | null
+}
+
+export interface Setting {
+  key: string
+  value: unknown
+  updated_at: string
+  updated_by: number | null
+}
+
+export interface UsageTotals {
+  requests: number
+  prompt_tokens: number
+  completion_tokens: number
+  errors: number
+  avg_latency_ms: number
+}
+
+export interface UsageSummary {
+  range: { start: string; end: string }
+  total: UsageTotals
+  items: ({ key: string } & UsageTotals)[]
+}
+
+export type UsageGroupBy = "model" | "channel" | "user" | "entry_protocol" | "kind"
+export type UsageInterval = "hour" | "day"
+
+export interface UsageBucket extends UsageTotals {
+  bucket: string
+}
+
+export interface UsageTimeseries {
+  interval: UsageInterval
+  range: { start: string; end: string }
+  items: UsageBucket[]
+}
+
+export interface UsageLog {
+  id: number
+  request_id: string
+  user_id: number
+  token_id: number | null
+  channel_id: number | null
+  entry_protocol: string
+  kind: string
+  model: string
+  upstream_model: string | null
+  is_stream: boolean
+  prompt_tokens: number
+  completion_tokens: number
+  status_code: number
+  error_code: string | null
+  end_reason: string | null
+  latency_ms: number | null
+  first_token_ms: number | null
+  retry_count: number
+  upstream_error: string | null
+  created_at: string
+}
+
+export interface AuditLog {
+  id: number
+  actor_user_id: number | null
+  action: string
+  object_type: string
+  object_id: string
+  before: unknown
+  after: unknown
+  ip: string
+  created_at: string
+}
+
+export interface Health {
+  status: string
+  version: string
+  uptime_seconds: number
+  checks: Record<string, string | number>
+}
+
+export interface ModelStat {
+  model: string
+  requests: number
+  errors: number
+  success_rate: number | null
+  avg_latency_ms: number | null
+  throughput_tps: number | null
+}
+
+export interface ModelStats {
+  window_hours: number
+  items: ModelStat[]
+}
+
+export interface PersonalUsageTotals {
+  requests: number
+  prompt_tokens: number
+  completion_tokens: number
+  errors: number
+  avg_latency_ms: number
+}
+
+export interface PersonalTotals {
+  last_24h: PersonalUsageTotals
+  all_time: PersonalUsageTotals
+}

@@ -210,7 +210,7 @@ func TestChannelCreate_SuccessNotifiesCache(t *testing.T) {
 	assert.NotContains(t, rec.Body.String(), "api_key")
 }
 
-func TestChannelList_HidesBaseURLFromOtherUsers(t *testing.T) {
+func TestChannelList_ForbiddenForNormalUser(t *testing.T) {
 	h, store, _, sessions := newChannelHandlerFixture(t)
 	_, err := store.CreateChannel(context.Background(), channel.CreateParams{
 		OwnerID: 1, Name: "owned-by-admin", Type: "openai", BaseURL: "https://secret-upstream.example.com/v1",
@@ -225,12 +225,10 @@ func TestChannelList_HidesBaseURLFromOtherUsers(t *testing.T) {
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 
-	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, http.StatusForbidden, rec.Code)
 	body := rec.Body.String()
-	assert.NotContains(t, body, "secret-upstream", "base_url must not leak to non-owners")
-	assert.NotContains(t, body, "upstream-model", "model_mapping must not leak to non-owners")
-	assert.Contains(t, body, "owned-by-admin")
-	assert.Contains(t, body, `"can_edit":false`)
+	assert.NotContains(t, body, "secret-upstream", "channel data must not leak to normal users")
+	assert.NotContains(t, body, "owned-by-admin")
 }
 
 func TestChannelList_OwnerSeesDetails(t *testing.T) {

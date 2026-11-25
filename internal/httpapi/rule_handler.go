@@ -25,12 +25,13 @@ type RuleHandler struct {
 	Cache    CacheNotifier
 }
 
-// RegisterRoutes mounts rule endpoints.
+// RegisterRoutes mounts rule endpoints. Rules are part of channel
+// configuration and follow its admin-only permission.
 func (h *RuleHandler) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/channels/{id}/rules", h.list)
-	mux.HandleFunc("POST /api/channels/{id}/rules", h.create)
-	mux.HandleFunc("PUT /api/rules/{id}", h.update)
-	mux.HandleFunc("DELETE /api/rules/{id}", h.remove)
+	mux.HandleFunc("GET /api/channels/{id}/rules", requireAdmin(h.list))
+	mux.HandleFunc("POST /api/channels/{id}/rules", requireAdmin(h.create))
+	mux.HandleFunc("PUT /api/rules/{id}", requireAdmin(h.update))
+	mux.HandleFunc("DELETE /api/rules/{id}", requireAdmin(h.remove))
 }
 
 type ruleView struct {

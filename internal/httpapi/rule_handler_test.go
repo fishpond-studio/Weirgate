@@ -138,16 +138,16 @@ func TestRuleHandlerCRUDAndPermissions(t *testing.T) {
 	h := &RuleHandler{Rules: ruleStore, Channels: chStore, Cache: notifier}
 
 	sessions := auth.NewSessionManager(&memSessions{items: map[string]*auth.Session{}}, []byte("k"), time.Hour)
-	ownerSID, ownerSess, err := sessions.NewSession(context.Background(), &auth.User{ID: 1, Name: "owner", Role: auth.RoleUser})
+	ownerSID, ownerSess, err := sessions.NewSession(context.Background(), &auth.User{ID: 1, Name: "owner", Role: auth.RoleAdmin})
 	require.NoError(t, err)
 	otherSID, otherSess, err := sessions.NewSession(context.Background(), &auth.User{ID: 2, Name: "other", Role: auth.RoleUser})
 	require.NoError(t, err)
 
 	mux := http.NewServeMux()
 	h.RegisterRoutes(mux)
-	router := SessionMiddleware(sessions, lookupFor(&auth.User{ID: 1}, &auth.User{ID: 2}))(CSRFMiddleware("https://gw.example.com")(mux))
+	router := SessionMiddleware(sessions, lookupFor(&auth.User{ID: 1, Role: auth.RoleAdmin}, &auth.User{ID: 2}))(CSRFMiddleware("https://gw.example.com")(mux))
 
-	// Non-owner cannot create rule
+	// Normal users cannot create rules (channel configuration is admin-only)
 	rForbidden := withSession(httptest.NewRequest(http.MethodPost, "/api/channels/"+itoa64(chRec.ID)+"/rules",
 		strings.NewReader(`{"rule_type":"concurrency","config":{"limit":4}}`)), otherSID, otherSess.CSRFToken)
 	wForbidden := httptest.NewRecorder()
@@ -162,12 +162,18 @@ func TestRuleHandlerCRUDAndPermissions(t *testing.T) {
 	require.Equal(t, http.StatusCreated, wCreate.Code)
 	assert.Equal(t, 1, notifier.calls)
 
-	// Non-owner CAN read rules (shared pool transparency)
+	// Normal users cannot read rules either
 	rList := withSession(httptest.NewRequest(http.MethodGet, "/api/channels/"+itoa64(chRec.ID)+"/rules", nil), otherSID, "")
 	wList := httptest.NewRecorder()
 	router.ServeHTTP(wList, rList)
-	require.Equal(t, http.StatusOK, wList.Code)
-	assert.Contains(t, wList.Body.String(), `"concurrency"`)
+	require.Equal(t, http.StatusForbidden, wList.Code)
+
+	// Admin owner reads rules
+	rListAdmin := withSession(httptest.NewRequest(http.MethodGet, "/api/channels/"+itoa64(chRec.ID)+"/rules", nil), ownerSID, "")
+	wListAdmin := httptest.NewRecorder()
+	router.ServeHTTP(wListAdmin, rListAdmin)
+	require.Equal(t, http.StatusOK, wListAdmin.Code)
+	assert.Contains(t, wListAdmin.Body.String(), `"concurrency"`)
 
 	// Owner updates rule
 	rUpdate := withSession(httptest.NewRequest(http.MethodPut, "/api/rules/1",

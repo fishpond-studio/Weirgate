@@ -1,4 +1,4 @@
-.PHONY: build build-backend test test-short test-integration lint vet fmt clean run
+.PHONY: build build-backend web test test-short test-integration lint vet fmt clean run
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 
@@ -6,6 +6,12 @@ build: build-backend
 
 build-backend:
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o bin/weirgate ./cmd/weirgate
+
+web:
+	cd web && npm ci && npm run build
+	rm -rf internal/webdist/assets/*
+	touch internal/webdist/assets/.gitkeep
+	cp -r web/dist/* internal/webdist/assets/
 
 test:
 	go test ./...
