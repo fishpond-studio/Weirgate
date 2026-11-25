@@ -110,6 +110,9 @@ export function ChannelFormDialog({
 
   const [proxyEnabled, setProxyEnabled] = useState(channel?.proxy_configured ?? false)
   const [proxyText, setProxyText] = useState("")
+  // Explicit removal of a stored proxy: ON + empty input means "keep", so
+  // deleting needs its own action that sends proxy_url: "".
+  const [proxyRemove, setProxyRemove] = useState(false)
 
   const [fetched, setFetched] = useState<string[] | null>(null)
   const [fetchError, setFetchError] = useState("")
@@ -200,11 +203,13 @@ export function ChannelFormDialog({
         weight: Number(weight),
         status: enabled ? 1 : 2,
         auto_disable: parseAutoDisable(),
-        ...(proxyEnabled
-          ? proxyText.trim() !== ""
-            ? { proxy_url: proxyText.trim() }
-            : {}
-          : { proxy_url: "" }),
+        ...(proxyRemove
+          ? { proxy_url: "" }
+          : proxyEnabled
+            ? proxyText.trim() !== ""
+              ? { proxy_url: proxyText.trim() }
+              : {}
+            : { proxy_url: "" }),
       }
       if (editing) {
         return updateChannel(channel.id, {
@@ -261,7 +266,12 @@ export function ChannelFormDialog({
     if (auto.keywords.some((k) => k.length > 128)) {
       problems.push("关键字单条不能超过 128 字符")
     }
-    if (proxyEnabled && proxyText.trim() !== "" && !/^(https?|socks5h?):\/\/.+/.test(proxyText.trim())) {
+    if (
+      proxyEnabled &&
+      !proxyRemove &&
+      proxyText.trim() !== "" &&
+      !/^(https?|socks5h?):\/\/.+/.test(proxyText.trim())
+    ) {
       problems.push("代理须为 http/https/socks5/socks5h URL，如 socks5://127.0.0.1:1080")
     }
     setErrors(problems)
@@ -454,18 +464,48 @@ export function ChannelFormDialog({
                   支持 http / https / socks5 / socks5h；凭据加密存储，不会回显
                 </p>
               </div>
-              <Switch checked={proxyEnabled} onCheckedChange={setProxyEnabled} />
+              <Switch
+                checked={proxyEnabled}
+                onCheckedChange={(v) => {
+                  setProxyEnabled(v)
+                  if (!v) setProxyRemove(false)
+                }}
+              />
             </div>
             {proxyEnabled && (
-              <Input
-                placeholder={
-                  editing && channel?.proxy_configured
-                    ? "已配置，留空保持不变"
-                    : "http://127.0.0.1:7890 或 socks5://user:pass@host:1080"
-                }
-                value={proxyText}
-                onChange={(e) => setProxyText(e.target.value)}
-              />
+              <>
+                <Input
+                  placeholder={
+                    editing && channel?.proxy_configured
+                      ? "已配置，输入新地址覆盖，留空保持不变"
+                      : "http://127.0.0.1:7890 或 socks5://user:pass@host:1080"
+                  }
+                  value={proxyText}
+                  disabled={proxyRemove}
+                  onChange={(e) => setProxyText(e.target.value)}
+                />
+                {editing && channel?.proxy_configured && (
+                  <label className="flex cursor-pointer items-center gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      className="size-3.5 accent-[var(--primary)]"
+                      checked={proxyRemove}
+                      onChange={(e) => {
+                        setProxyRemove(e.target.checked)
+                        if (e.target.checked) setProxyText("")
+                      }}
+                    />
+                    <span className={proxyRemove ? "text-destructive" : "text-muted-foreground"}>
+                      保存时移除已配置的代理（移除后直连上游）
+                    </span>
+                  </label>
+                )}
+              </>
+            )}
+            {editing && channel?.proxy_configured && !proxyEnabled && (
+              <p className="text-xs text-destructive">
+                开关已关闭：保存后将移除已存储的代理，流量直连上游。
+              </p>
             )}
           </div>
 
