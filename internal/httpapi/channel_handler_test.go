@@ -13,6 +13,7 @@ import (
 	"github.com/fishpond-studio/Weirgate/internal/channel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 // --- fakes -----------------------------------------------------------------
@@ -34,7 +35,7 @@ func (f *fakeChannels) CreateChannel(_ context.Context, p channel.CreateParams) 
 	rec := &channel.Record{
 		ID: f.nextID, OwnerID: p.OwnerID, OwnerName: "owner", Name: p.Name, Type: p.Type,
 		BaseURL: p.BaseURL, KeyEncrypted: p.KeyEncrypted, Models: p.Models, ModelMapping: p.ModelMapping,
-		Priority: p.Priority, Weight: p.Weight, Status: p.Status,
+		Priority: p.Priority, Weight: p.Weight, Status: p.Status, AutoDisable: p.AutoDisable, ProxyURLEnc: p.ProxyURLEnc,
 		CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}
 	f.nextID++
@@ -58,6 +59,12 @@ func (f *fakeChannels) UpdateChannel(_ context.Context, id int64, p channel.Upda
 	}
 	if p.Weight != nil {
 		rec.Weight = *p.Weight
+	}
+	if p.AutoDisable != nil {
+		rec.AutoDisable = *p.AutoDisable
+	}
+	if p.ProxyURLEnc != nil {
+		rec.ProxyURLEnc = p.ProxyURLEnc
 	}
 	return rec, nil
 }
@@ -344,4 +351,67 @@ func TestModelsEndpoint(t *testing.T) {
 
 func itoa64(v int64) string {
 	return strconv.FormatInt(v, 10)
+}
+
+func TestChannelAutoDisable_ValidationAndView(t *testing.T) {
+	h, _, _, sessions := newChannelHandlerFixture(t)
+	router, sid, csrf := adminRouter(t, h, sessions)
+
+	base := `{"name":"ad-channel","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"]`
+	bad := []string{
+		base + `,"auto_disable":{"enabled":true,"threshold":0}}`,
+		base + `,"auto_disable":{"enabled":true,"threshold":3,"latency_seconds":-1}}`,
+		base + `,"auto_disable":{"enabled":true,"threshold":3,"status_codes":[99]}}`,
+		base + `,"auto_disable":{"enabled":true,"threshold":3,"keywords":["  "]}}`,
+	}
+	for i, body := range bad {
+		req := httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewReader([]byte(body)))
+		req.Header.Set("Content-Type", "application/json")
+		withSession(req, sid, csrf)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "case %d", i)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewReader([]byte(
+		base+`,"auto_disable":{"enabled":true,"threshold":4,"latency_seconds":2.5,"status_codes":[429,503],"keywords":["quota"]}}`)))
+	req.Header.Set("Content-Type", "application/json")
+	withSession(req, sid, csrf)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	assert.True(t, gjson.Get(rec.Body.String(), "data.auto_disable.enabled").Bool())
+	assert.Equal(t, int64(4), gjson.Get(rec.Body.String(), "data.auto_disable.threshold").Int())
+	assert.InDelta(t, 2.5, gjson.Get(rec.Body.String(), "data.auto_disable.latency_seconds").Float(), 1e-9)
+	assert.Equal(t, "quota", gjson.Get(rec.Body.String(), "data.auto_disable.keywords.0").String())
+}
+
+func TestChannelProxy_ValidationAndNeverReturned(t *testing.T) {
+	h, _, _, sessions := newChannelHandlerFixture(t)
+	router, sid, csrf := adminRouter(t, h, sessions)
+
+	base := `{"name":"proxy-channel","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"]`
+	for _, bad := range []string{
+		base + `,"proxy_url":"ftp://127.0.0.1:21"}`,
+		base + `,"proxy_url":"socks5://"}`,
+		base + `,"proxy_url":"not a url"}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewReader([]byte(bad)))
+		req.Header.Set("Content-Type", "application/json")
+		withSession(req, sid, csrf)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewReader([]byte(
+		base+`,"proxy_url":"socks5://user:pass@127.0.0.1:1080"}`)))
+	req.Header.Set("Content-Type", "application/json")
+	withSession(req, sid, csrf)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	assert.True(t, gjson.Get(rec.Body.String(), "data.proxy_configured").Bool())
+	assert.NotContains(t, rec.Body.String(), "127.0.0.1:1080", "proxy URL must never be returned")
+	assert.NotContains(t, rec.Body.String(), "user:pass")
 }

@@ -91,6 +91,14 @@ func (m *Manager) Rebuild(ctx context.Context) error {
 			continue
 		}
 		ch.APIKey = key
+		if len(ch.ProxyURLEnc) > 0 {
+			proxyURL, err := m.cipher.Decrypt(ch.ProxyURLEnc)
+			if err != nil {
+				m.logger.Error("decrypt channel proxy failed", "channel_id", ch.ID, "err", err)
+				continue
+			}
+			ch.ProxyURL = proxyURL
+		}
 		ch.Rules = rules[ch.ID]
 		routable = append(routable, ch)
 	}

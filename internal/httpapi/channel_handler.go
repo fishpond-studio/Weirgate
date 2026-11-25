@@ -78,38 +78,42 @@ func (h *ChannelHandler) RegisterRoutes(mux *http.ServeMux) {
 
 // channelView is the wire shape; base_url and model_mapping are owner/admin only.
 type channelView struct {
-	ID           int64             `json:"id"`
-	OwnerID      int64             `json:"owner_id"`
-	OwnerName    string            `json:"owner_name"`
-	Name         string            `json:"name"`
-	Type         string            `json:"type"`
-	Models       []string          `json:"models"`
-	Priority     int64             `json:"priority"`
-	Weight       int               `json:"weight"`
-	Status       int               `json:"status"`
-	Health       string            `json:"health"`
-	CreatedAt    string            `json:"created_at"`
-	UpdatedAt    string            `json:"updated_at"`
-	CanEdit      bool              `json:"can_edit"`
-	BaseURL      string            `json:"base_url,omitempty"`
-	ModelMapping map[string]string `json:"model_mapping,omitempty"`
+	ID              int64               `json:"id"`
+	OwnerID         int64               `json:"owner_id"`
+	OwnerName       string              `json:"owner_name"`
+	Name            string              `json:"name"`
+	Type            string              `json:"type"`
+	Models          []string            `json:"models"`
+	Priority        int64               `json:"priority"`
+	Weight          int                 `json:"weight"`
+	Status          int                 `json:"status"`
+	Health          string              `json:"health"`
+	CreatedAt       string              `json:"created_at"`
+	UpdatedAt       string              `json:"updated_at"`
+	CanEdit         bool                `json:"can_edit"`
+	BaseURL         string              `json:"base_url,omitempty"`
+	ModelMapping    map[string]string   `json:"model_mapping,omitempty"`
+	AutoDisable     channel.AutoDisable `json:"auto_disable"`
+	ProxyConfigured bool                `json:"proxy_configured"`
 }
 
 func (h *ChannelHandler) newChannelView(rec *channel.Record, viewer *auth.User) channelView {
 	v := channelView{
-		ID:        rec.ID,
-		OwnerID:   rec.OwnerID,
-		OwnerName: rec.OwnerName,
-		Name:      rec.Name,
-		Type:      rec.Type,
-		Models:    rec.Models,
-		Priority:  rec.Priority,
-		Weight:    rec.Weight,
-		Status:    rec.Status,
-		Health:    "unknown",
-		CreatedAt: rec.CreatedAt.UTC().Format(time.RFC3339),
-		UpdatedAt: rec.UpdatedAt.UTC().Format(time.RFC3339),
-		CanEdit:   canEditChannel(viewer, rec.OwnerID),
+		ID:              rec.ID,
+		OwnerID:         rec.OwnerID,
+		OwnerName:       rec.OwnerName,
+		Name:            rec.Name,
+		Type:            rec.Type,
+		Models:          rec.Models,
+		Priority:        rec.Priority,
+		Weight:          rec.Weight,
+		Status:          rec.Status,
+		Health:          "unknown",
+		CreatedAt:       rec.CreatedAt.UTC().Format(time.RFC3339),
+		UpdatedAt:       rec.UpdatedAt.UTC().Format(time.RFC3339),
+		CanEdit:         canEditChannel(viewer, rec.OwnerID),
+		AutoDisable:     rec.AutoDisable,
+		ProxyConfigured: len(rec.ProxyURLEnc) > 0,
 	}
 	if h.Health != nil {
 		v.Health = h.Health.Health(rec.ID)
@@ -174,15 +178,17 @@ func (h *ChannelHandler) list(w http.ResponseWriter, r *http.Request) {
 }
 
 type createChannelRequest struct {
-	Name         string            `json:"name"`
-	Type         string            `json:"type"`
-	BaseURL      string            `json:"base_url"`
-	APIKey       string            `json:"api_key"`
-	Models       []string          `json:"models"`
-	ModelMapping map[string]string `json:"model_mapping"`
-	Priority     *int64            `json:"priority"`
-	Weight       *int              `json:"weight"`
-	Status       *int              `json:"status"`
+	Name         string               `json:"name"`
+	Type         string               `json:"type"`
+	BaseURL      string               `json:"base_url"`
+	APIKey       string               `json:"api_key"`
+	Models       []string             `json:"models"`
+	ModelMapping map[string]string    `json:"model_mapping"`
+	Priority     *int64               `json:"priority"`
+	Weight       *int                 `json:"weight"`
+	Status       *int                 `json:"status"`
+	AutoDisable  *channel.AutoDisable `json:"auto_disable"`
+	ProxyURL     string               `json:"proxy_url"`
 }
 
 func (h *ChannelHandler) create(w http.ResponseWriter, r *http.Request) {
@@ -221,7 +227,7 @@ func (h *ChannelHandler) create(w http.ResponseWriter, r *http.Request) {
 		status = *req.Status
 	}
 
-	rec, err := h.Channels.CreateChannel(r.Context(), channel.CreateParams{
+	createParams := channel.CreateParams{
 		OwnerID:      viewer.ID,
 		Name:         req.Name,
 		Type:         req.Type,
@@ -233,7 +239,19 @@ func (h *ChannelHandler) create(w http.ResponseWriter, r *http.Request) {
 		Weight:       weight,
 		Status:       status,
 		Audit:        auditEntry(r, viewer, "channel.create"),
-	})
+	}
+	if req.AutoDisable != nil {
+		createParams.AutoDisable = *req.AutoDisable
+	}
+	if req.ProxyURL != "" {
+		enc, err := h.Cipher.Encrypt(req.ProxyURL)
+		if err != nil {
+			writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to encrypt proxy URL")
+			return
+		}
+		createParams.ProxyURLEnc = enc
+	}
+	rec, err := h.Channels.CreateChannel(r.Context(), createParams)
 	switch {
 	case errors.Is(err, channel.ErrNameTaken):
 		writeAdminError(w, http.StatusConflict, "name_taken", "a channel with that name already exists")
@@ -275,14 +293,16 @@ func (h *ChannelHandler) get(w http.ResponseWriter, r *http.Request) {
 }
 
 type updateChannelRequest struct {
-	Name         *string            `json:"name"`
-	BaseURL      *string            `json:"base_url"`
-	APIKey       *string            `json:"api_key"`
-	Models       []string           `json:"models"`
-	ModelMapping *map[string]string `json:"model_mapping"`
-	Priority     *int64             `json:"priority"`
-	Weight       *int               `json:"weight"`
-	Status       *int               `json:"status"`
+	Name         *string              `json:"name"`
+	BaseURL      *string              `json:"base_url"`
+	APIKey       *string              `json:"api_key"`
+	Models       []string             `json:"models"`
+	ModelMapping *map[string]string   `json:"model_mapping"`
+	Priority     *int64               `json:"priority"`
+	Weight       *int                 `json:"weight"`
+	Status       *int                 `json:"status"`
+	AutoDisable  *channel.AutoDisable `json:"auto_disable"`
+	ProxyURL     *string              `json:"proxy_url"`
 }
 
 func (h *ChannelHandler) update(w http.ResponseWriter, r *http.Request) {
@@ -322,12 +342,13 @@ func (h *ChannelHandler) update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	params := channel.UpdateParams{
-		Name:     req.Name,
-		Models:   req.Models,
-		Priority: req.Priority,
-		Weight:   req.Weight,
-		Status:   req.Status,
-		Audit:    auditEntry(r, viewer, "channel.update"),
+		Name:        req.Name,
+		Models:      req.Models,
+		Priority:    req.Priority,
+		Weight:      req.Weight,
+		Status:      req.Status,
+		AutoDisable: req.AutoDisable,
+		Audit:       auditEntry(r, viewer, "channel.update"),
 	}
 	if req.BaseURL != nil {
 		trimmed := strings.TrimSuffix(*req.BaseURL, "/")
@@ -343,6 +364,18 @@ func (h *ChannelHandler) update(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		params.KeyEncrypted = enc
+	}
+	if req.ProxyURL != nil {
+		if *req.ProxyURL == "" {
+			params.ProxyURLEnc = []byte{} // explicit clear; nil keeps the existing proxy
+		} else {
+			enc, err := h.Cipher.Encrypt(*req.ProxyURL)
+			if err != nil {
+				writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to encrypt proxy URL")
+				return
+			}
+			params.ProxyURLEnc = enc
+		}
 	}
 
 	rec, err := h.Channels.UpdateChannel(r.Context(), id, params)
@@ -493,6 +526,63 @@ func validateCreate(req createChannelRequest) error {
 	if req.Status != nil && (*req.Status != channel.StatusEnabled && *req.Status != channel.StatusDisabled) {
 		return errors.New("status must be 1 or 2")
 	}
+	if req.AutoDisable != nil {
+		if err := validateAutoDisable(*req.AutoDisable); err != nil {
+			return err
+		}
+	}
+	if err := validateProxyURL(req.ProxyURL); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateProxyURL accepts empty (direct) or http/https/socks5/socks5h URLs.
+func validateProxyURL(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if len(raw) > 2048 {
+		return errors.New("proxy_url is too long")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("proxy_url must be a valid URL")
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return errors.New("proxy_url scheme must be http, https, socks5 or socks5h")
+	}
+	if u.Host == "" {
+		return errors.New("proxy_url must include a host")
+	}
+	return nil
+}
+
+func validateAutoDisable(ad channel.AutoDisable) error {
+	if ad.Threshold < 1 || ad.Threshold > 1000 {
+		return errors.New("auto_disable.threshold must be between 1 and 1000")
+	}
+	if ad.LatencySeconds < 0 || ad.LatencySeconds > 3600 {
+		return errors.New("auto_disable.latency_seconds must be between 0 and 3600")
+	}
+	if len(ad.StatusCodes) > 50 {
+		return errors.New("auto_disable.status_codes accepts at most 50 entries")
+	}
+	for _, code := range ad.StatusCodes {
+		if code < 100 || code > 599 {
+			return errors.New("auto_disable.status_codes entries must be HTTP status codes (100-599)")
+		}
+	}
+	if len(ad.Keywords) > 50 {
+		return errors.New("auto_disable.keywords accepts at most 50 entries")
+	}
+	for _, kw := range ad.Keywords {
+		if strings.TrimSpace(kw) == "" || len(kw) > 128 {
+			return errors.New("auto_disable.keywords entries must be 1-128 non-blank characters")
+		}
+	}
 	return nil
 }
 
@@ -526,6 +616,16 @@ func validateUpdate(req updateChannelRequest, current *channel.Record) error {
 	}
 	if req.Status != nil && (*req.Status != channel.StatusEnabled && *req.Status != channel.StatusDisabled) {
 		return errors.New("status must be 1 or 2")
+	}
+	if req.AutoDisable != nil {
+		if err := validateAutoDisable(*req.AutoDisable); err != nil {
+			return err
+		}
+	}
+	if req.ProxyURL != nil {
+		if err := validateProxyURL(*req.ProxyURL); err != nil {
+			return err
+		}
 	}
 	return nil
 }

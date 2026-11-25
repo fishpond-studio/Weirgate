@@ -264,3 +264,79 @@ func TestRuleAuditWritten(t *testing.T) {
 func ptrInt64(v int64) *int64    { return &v }
 func ptrInt(v int) *int          { return &v }
 func ptrString(v string) *string { return &v }
+
+func TestChannelAutoDisable_RoundTrip(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	owner := seedUser(t, store)
+
+	ad := channel.AutoDisable{
+		Enabled:        true,
+		Threshold:      4,
+		LatencySeconds: 2.5,
+		StatusCodes:    []int{429, 503},
+		Keywords:       []string{"quota", "billing"},
+	}
+	rec, err := store.CreateChannel(ctx, channel.CreateParams{
+		OwnerID: owner, Name: "ad-roundtrip", Type: "openai", BaseURL: "https://up.example.com/v1",
+		KeyEncrypted: []byte{1}, Models: []string{"m"}, Status: channel.StatusEnabled,
+		AutoDisable: ad,
+		Audit:       channel.AuditEntry{ActorUserID: owner, Action: "channel.create"},
+	})
+	require.NoError(t, err)
+
+	got, err := store.GetChannel(ctx, rec.ID)
+	require.NoError(t, err)
+	assert.Equal(t, ad, got.AutoDisable)
+
+	updated, err := store.UpdateChannel(ctx, rec.ID, channel.UpdateParams{
+		AutoDisable: &channel.AutoDisable{Enabled: false, Threshold: 9},
+		Audit:       channel.AuditEntry{ActorUserID: owner, Action: "channel.update"},
+	})
+	require.NoError(t, err)
+	assert.False(t, updated.AutoDisable.Enabled)
+	assert.Equal(t, 9, updated.AutoDisable.Threshold)
+	assert.Empty(t, updated.AutoDisable.StatusCodes)
+
+	// Defaults apply when the policy is omitted at creation.
+	plain := createTestChannel(t, store, owner, "ad-defaults", []string{"m"})
+	assert.False(t, plain.AutoDisable.Enabled)
+	assert.Equal(t, 5, plain.AutoDisable.Threshold)
+	assert.NotNil(t, plain.AutoDisable.StatusCodes)
+	assert.NotNil(t, plain.AutoDisable.Keywords)
+}
+
+func TestChannelProxy_RoundTripAndClear(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	owner := seedUser(t, store)
+
+	rec, err := store.CreateChannel(ctx, channel.CreateParams{
+		OwnerID: owner, Name: "proxy-rt", Type: "openai", BaseURL: "https://up.example.com/v1",
+		KeyEncrypted: []byte{1}, Models: []string{"m"}, Status: channel.StatusEnabled,
+		ProxyURLEnc: []byte{9, 9, 9},
+		Audit:       channel.AuditEntry{ActorUserID: owner, Action: "channel.create"},
+	})
+	require.NoError(t, err)
+
+	got, err := store.GetChannel(ctx, rec.ID)
+	require.NoError(t, err)
+	assert.Equal(t, []byte{9, 9, 9}, got.ProxyURLEnc)
+
+	// nil keeps the existing proxy on update.
+	kept, err := store.UpdateChannel(ctx, rec.ID, channel.UpdateParams{
+		Audit: channel.AuditEntry{ActorUserID: owner, Action: "channel.update"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []byte{9, 9, 9}, kept.ProxyURLEnc)
+
+	// Empty (non-nil) clears it.
+	cleared, err := store.UpdateChannel(ctx, rec.ID, channel.UpdateParams{
+		ProxyURLEnc: []byte{},
+		Audit:       channel.AuditEntry{ActorUserID: owner, Action: "channel.update"},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, cleared.ProxyURLEnc)
+}

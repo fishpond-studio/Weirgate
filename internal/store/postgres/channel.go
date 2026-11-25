@@ -27,12 +27,16 @@ func (s *Store) CreateChannel(ctx context.Context, p channel.CreateParams) (*cha
 	var rec channel.Record
 	var modelsJSON []byte
 	var storedMapping []byte
+	ad := normalizeAutoDisable(p.AutoDisable)
 	err = tx.QueryRowContext(ctx, `
-INSERT INTO channels (owner_id, name, type, base_url, api_key_enc, models, model_mapping, priority, weight, status)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+INSERT INTO channels (owner_id, name, type, base_url, api_key_enc, models, model_mapping, priority, weight, status,
+                      auto_disable_enabled, auto_disable_threshold, auto_disable_latency_seconds,
+                      auto_disable_status_codes, auto_disable_keywords, proxy_url_enc)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
 RETURNING id, owner_id, name, type, base_url, api_key_enc, array_to_json(models)::text, model_mapping,
           priority, weight, status, created_at, updated_at`,
 		p.OwnerID, p.Name, p.Type, p.BaseURL, p.KeyEncrypted, p.Models, mapping, p.Priority, p.Weight, p.Status,
+		ad.Enabled, ad.Threshold, ad.LatencySeconds, ad.StatusCodes, ad.Keywords, p.ProxyURLEnc,
 	).Scan(&rec.ID, &rec.OwnerID, &rec.Name, &rec.Type, &rec.BaseURL, &rec.KeyEncrypted, &modelsJSON,
 		&storedMapping, &rec.Priority, &rec.Weight, &rec.Status, &rec.CreatedAt, &rec.UpdatedAt)
 	if err != nil {
@@ -43,6 +47,8 @@ RETURNING id, owner_id, name, type, base_url, api_key_enc, array_to_json(models)
 	}
 	rec.ModelMapping = p.ModelMapping
 	rec.KeyEncrypted = p.KeyEncrypted
+	rec.AutoDisable = ad
+	rec.ProxyURLEnc = p.ProxyURLEnc
 
 	if err := insertAbilities(ctx, tx, rec.ID, p.Models, p.Priority, p.Weight, p.Status); err != nil {
 		return nil, err
@@ -99,6 +105,12 @@ func (s *Store) UpdateChannel(ctx context.Context, id int64, p channel.UpdatePar
 	if p.Status != nil {
 		current.Status = *p.Status
 	}
+	if p.AutoDisable != nil {
+		current.AutoDisable = normalizeAutoDisable(*p.AutoDisable)
+	}
+	if p.ProxyURLEnc != nil {
+		current.ProxyURLEnc = p.ProxyURLEnc
+	}
 
 	mapping, err := marshalMapping(current.ModelMapping)
 	if err != nil {
@@ -108,10 +120,14 @@ func (s *Store) UpdateChannel(ctx context.Context, id int64, p channel.UpdatePar
 	_, err = tx.ExecContext(ctx, `
 UPDATE channels SET
   name = $2, base_url = $3, api_key_enc = $4, models = $5, model_mapping = $6,
-  priority = $7, weight = $8, status = $9, updated_at = now()
+  priority = $7, weight = $8, status = $9,
+  auto_disable_enabled = $10, auto_disable_threshold = $11, auto_disable_latency_seconds = $12,
+  auto_disable_status_codes = $13, auto_disable_keywords = $14, proxy_url_enc = $15, updated_at = now()
 WHERE id = $1`,
 		id, current.Name, current.BaseURL, current.KeyEncrypted, current.Models, mapping,
-		current.Priority, current.Weight, current.Status)
+		current.Priority, current.Weight, current.Status,
+		current.AutoDisable.Enabled, current.AutoDisable.Threshold, current.AutoDisable.LatencySeconds,
+		current.AutoDisable.StatusCodes, current.AutoDisable.Keywords, current.ProxyURLEnc)
 	if err != nil {
 		return nil, translateChannelErr(err)
 	}
@@ -244,7 +260,10 @@ func buildChannelWhere(f channel.Filter) (string, []any) {
 
 const channelSelect = `
 SELECT c.id, c.owner_id, COALESCE(u.name, ''), c.name, c.type, c.base_url, c.api_key_enc,
-       array_to_json(c.models)::text, c.model_mapping, c.priority, c.weight, c.status, c.created_at, c.updated_at
+       array_to_json(c.models)::text, c.model_mapping, c.priority, c.weight, c.status, c.created_at, c.updated_at,
+       c.auto_disable_enabled, c.auto_disable_threshold, c.auto_disable_latency_seconds,
+       array_to_json(c.auto_disable_status_codes)::text, array_to_json(c.auto_disable_keywords)::text,
+       c.proxy_url_enc
 FROM channels c
 LEFT JOIN users u ON u.id = c.owner_id`
 
@@ -293,10 +312,13 @@ func scanChannelRow(row scanner) (*channel.Record, error) {
 	var rec channel.Record
 	var modelsJSON []byte
 	var mapping []byte
+	var codesJSON, keywordsJSON []byte
 
 	err := row.Scan(&rec.ID, &rec.OwnerID, &rec.OwnerName, &rec.Name, &rec.Type, &rec.BaseURL,
 		&rec.KeyEncrypted, &modelsJSON, &mapping, &rec.Priority, &rec.Weight, &rec.Status,
-		&rec.CreatedAt, &rec.UpdatedAt)
+		&rec.CreatedAt, &rec.UpdatedAt,
+		&rec.AutoDisable.Enabled, &rec.AutoDisable.Threshold, &rec.AutoDisable.LatencySeconds,
+		&codesJSON, &keywordsJSON, &rec.ProxyURLEnc)
 	if err != nil {
 		return nil, fmt.Errorf("scan channel: %w", err)
 	}
@@ -310,7 +332,28 @@ func scanChannelRow(row scanner) (*channel.Record, error) {
 	if rec.ModelMapping == nil {
 		rec.ModelMapping = map[string]string{}
 	}
+	if err := json.Unmarshal(codesJSON, &rec.AutoDisable.StatusCodes); err != nil {
+		return nil, fmt.Errorf("decode auto_disable_status_codes: %w", err)
+	}
+	if err := json.Unmarshal(keywordsJSON, &rec.AutoDisable.Keywords); err != nil {
+		return nil, fmt.Errorf("decode auto_disable_keywords: %w", err)
+	}
+	rec.AutoDisable = normalizeAutoDisable(rec.AutoDisable)
 	return &rec, nil
+}
+
+// normalizeAutoDisable fills defaults so stored and in-memory forms agree.
+func normalizeAutoDisable(ad channel.AutoDisable) channel.AutoDisable {
+	if ad.Threshold < 1 {
+		ad.Threshold = 5
+	}
+	if ad.StatusCodes == nil {
+		ad.StatusCodes = []int{}
+	}
+	if ad.Keywords == nil {
+		ad.Keywords = []string{}
+	}
+	return ad
 }
 
 func insertAbilities(ctx context.Context, tx *sql.Tx, channelID int64, models []string, priority int64, weight, status int) error {
@@ -362,9 +405,10 @@ func insertAudit(ctx context.Context, tx *sql.Tx, e channel.AuditEntry) error {
 		return fmt.Errorf("encode audit after: %w", err)
 	}
 
+	// Actor 0 means "system" (e.g. auto-disable); the FK requires NULL.
 	_, err = tx.ExecContext(ctx, `
 INSERT INTO audit_logs (actor_user_id, action, object_type, object_id, before, after, ip)
-VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::inet)`,
+VALUES (NULLIF($1, 0), $2, $3, $4, $5, $6, NULLIF($7, '')::inet)`,
 		e.ActorUserID, e.Action, e.ObjectType, e.ObjectID, nullJSON(e.Before, before), nullJSON(e.After, after), e.IP)
 	if err != nil {
 		return fmt.Errorf("insert audit: %w", err)
@@ -401,6 +445,7 @@ func auditChannelView(rec channel.Record) map[string]any {
 		"priority":      rec.Priority,
 		"weight":        rec.Weight,
 		"status":        rec.Status,
+		"auto_disable":  rec.AutoDisable,
 	}
 }
 

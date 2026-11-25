@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -46,17 +47,26 @@ type Config struct {
 	Recorder   UsageRecorder
 	HTTPClient *http.Client
 	Logger     *slog.Logger
+	// Disabler and NotifyCache enable the per-channel auto-disable policy;
+	// leaving Disabler nil turns the feature off.
+	Disabler    ChannelDisabler
+	NotifyCache func()
 }
 
 // Relay orchestrates AI protocol requests across candidate channels.
 type Relay struct {
-	cache      func() *channel.Cache
-	settings   func() *config.Settings
-	adaptors   *adaptor.Registry
-	rules      RuleEngine
-	recorder   UsageRecorder
-	httpClient *http.Client
-	logger     *slog.Logger
+	cache        func() *channel.Cache
+	settings     func() *config.Settings
+	adaptors     *adaptor.Registry
+	rules        RuleEngine
+	recorder     UsageRecorder
+	httpClient   *http.Client
+	logger       *slog.Logger
+	disabler     ChannelDisabler
+	notifyCache  func()
+	autoDisable  autoDisableTracker
+	proxyMu      sync.Mutex
+	proxyClients map[string]*http.Client
 }
 
 type runtimeOptions struct {
@@ -94,12 +104,14 @@ func New(cfg Config) *Relay {
 	}
 
 	r := &Relay{
-		cache:    cfg.Cache,
-		settings: settingsFn,
-		adaptors: adaptors,
-		rules:    rules,
-		recorder: recorder,
-		logger:   logger,
+		cache:       cfg.Cache,
+		settings:    settingsFn,
+		adaptors:    adaptors,
+		rules:       rules,
+		recorder:    recorder,
+		logger:      logger,
+		disabler:    cfg.Disabler,
+		notifyCache: cfg.NotifyCache,
 	}
 
 	if cfg.HTTPClient != nil {
@@ -430,15 +442,19 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 
 		if !reqCtx.IsTest {
 			var cause error
+			var upstreamSummary string
 			if res.err != nil {
 				cause = res.err.Cause
+				upstreamSummary = res.err.UpstreamSummary
 			}
+			latency := time.Since(attempt.StartedAt)
 			r.reportOutcome(pick.Channel.ID, AttemptOutcome{
 				StatusCode: res.statusCode,
 				EndReason:  res.endReason,
-				Latency:    time.Since(attempt.StartedAt),
+				Latency:    latency,
 				Err:        cause,
 			}, pick.ProbeID)
+			r.noteAutoDisable(pick.Channel, res.statusCode, latency, upstreamSummary)
 		}
 
 		lastAttempt = attempt
@@ -730,6 +746,8 @@ func (r *Relay) recordUsage(
 		IsStream:         reqCtx.IsStream,
 		PromptTokens:     res.usage.InputTokens,
 		CompletionTokens: res.usage.OutputTokens,
+		CacheReadTokens:  res.usage.CacheReadInputTokens,
+		CacheWriteTokens: res.usage.CacheCreationInputTokens,
 		StatusCode:       statusCode,
 		ErrorCode:        errorCode,
 		EndReason:        endReason,
