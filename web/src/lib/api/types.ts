@@ -31,6 +31,16 @@ export interface Channel {
   can_edit: boolean
   base_url?: string
   model_mapping?: Record<string, string>
+  auto_disable: AutoDisableConfig
+  proxy_configured: boolean
+}
+
+export interface AutoDisableConfig {
+  enabled: boolean
+  threshold: number
+  latency_seconds: number
+  status_codes: number[]
+  keywords: string[]
 }
 
 export interface ChannelCreate {
@@ -43,6 +53,8 @@ export interface ChannelCreate {
   priority?: number
   weight?: number
   status?: number
+  auto_disable?: AutoDisableConfig
+  proxy_url?: string
 }
 
 export interface ChannelUpdate {
@@ -54,6 +66,8 @@ export interface ChannelUpdate {
   priority?: number
   weight?: number
   status?: number
+  auto_disable?: AutoDisableConfig
+  proxy_url?: string
 }
 
 export interface ChannelTestResult {
@@ -120,6 +134,8 @@ export interface UsageTotals {
   requests: number
   prompt_tokens: number
   completion_tokens: number
+  cache_read_tokens: number
+  cache_write_tokens: number
   errors: number
   avg_latency_ms: number
 }
@@ -156,6 +172,8 @@ export interface UsageLog {
   is_stream: boolean
   prompt_tokens: number
   completion_tokens: number
+  cache_read_tokens: number
+  cache_write_tokens: number
   status_code: number
   error_code: string | null
   end_reason: string | null
@@ -210,4 +228,42 @@ export interface PersonalUsageTotals {
 export interface PersonalTotals {
   last_24h: PersonalUsageTotals
   all_time: PersonalUsageTotals
+}
+
+export interface AnalysisRow {
+  key: string
+  requests: number
+  prompt_tokens: number
+  completion_tokens: number
+  cache_read_tokens: number
+  cache_write_tokens: number
+  errors: number
+  avg_latency_ms: number | null
+  success_rate: number | null
+  throughput_tps: number | null
+  rpm: number
+  tpm: number
+}
+
+export interface UsageAnalysis {
+  range: { start: string; end: string }
+  total: AnalysisRow
+  items: AnalysisRow[]
+}
+
+export interface RankingRow {
+  rank: number
+  key: string
+  name: string
+  requests: number
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  errors: number
+}
+
+export interface UsageRanking {
+  kind: "model" | "user"
+  range: { start: string; end: string }
+  items: RankingRow[]
 }

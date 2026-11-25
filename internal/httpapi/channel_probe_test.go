@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -156,4 +158,46 @@ func TestFetchModels_RedirectNotFollowed(t *testing.T) {
 
 	got, _ := leaked.Load().(string)
 	assert.Empty(t, got, "upstream API key must not reach the redirect target; got %q", got)
+}
+
+func TestFetchModels_ResolvesStoredProxyAndKey(t *testing.T) {
+	t.Parallel()
+	var proxied int
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxied++
+		assert.Equal(t, "Bearer sk-stored-12345678", r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{"data":[{"id":"via-proxy"}]}`))
+	}))
+	t.Cleanup(proxySrv.Close)
+
+	h, store, _, sessions := newChannelHandlerFixture(t)
+	h.Cipher = roundTripCipher{}
+	h.Decrypter = roundTripCipher{}
+	keyEnc, _ := roundTripCipher{}.Encrypt("sk-stored-12345678")
+	proxyEnc, _ := roundTripCipher{}.Encrypt(proxySrv.URL)
+	rec, err := store.CreateChannel(context.Background(), channel.CreateParams{
+		OwnerID: 1, Name: "stored-proxy", Type: "openai", BaseURL: "http://up.example.com/v1",
+		KeyEncrypted: keyEnc, Models: []string{"m"},
+		Status: channel.StatusEnabled, ProxyURLEnc: proxyEnc,
+	})
+	require.NoError(t, err)
+	router, sid, csrf := adminRouter(t, h, sessions)
+
+	body := `{"type":"openai","base_url":"http://up.example.com/v1","api_key":"","channel_id":` + strconv.FormatInt(rec.ID, 10) + `}`
+	req := httptest.NewRequest(http.MethodPost, "/api/channels/fetch-models", bytes.NewReader([]byte(body)))
+	req.Header.Set("Content-Type", "application/json")
+	withSession(req, sid, csrf)
+	resp := httptest.NewRecorder()
+	router.ServeHTTP(resp, req)
+	require.Equal(t, http.StatusOK, resp.Code)
+	assert.Equal(t, 1, proxied, "probe must use the stored proxy")
+	assert.Equal(t, "via-proxy", gjson.Get(resp.Body.String(), "data.items.0").String())
+}
+
+type roundTripCipher struct{}
+
+func (roundTripCipher) Encrypt(plain string) ([]byte, error) { return []byte("enc:" + plain), nil }
+
+func (roundTripCipher) Decrypt(data []byte) (string, error) {
+	return strings.TrimPrefix(string(data), "enc:"), nil
 }

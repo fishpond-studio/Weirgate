@@ -11,6 +11,8 @@ const EMPTY: Omit<UsageBucket, "bucket"> = {
   requests: 0,
   prompt_tokens: 0,
   completion_tokens: 0,
+  cache_read_tokens: 0,
+  cache_write_tokens: 0,
   errors: 0,
   avg_latency_ms: 0,
 }

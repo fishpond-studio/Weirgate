@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/fishpond-studio/Weirgate/internal/auth"
+	"github.com/fishpond-studio/Weirgate/internal/config"
 	"github.com/fishpond-studio/Weirgate/internal/usage"
 )
 
@@ -18,12 +19,15 @@ type UsageQuerier interface {
 	UsageLogs(ctx context.Context, f usage.LogFilter) ([]usage.Log, int64, error)
 	UsagePersonalTotals(ctx context.Context, userID int64, now time.Time) (*usage.PersonalTotals, error)
 	ModelStats(ctx context.Context, since time.Time) ([]usage.ModelStat, error)
+	UsageAnalysis(ctx context.Context, start, end time.Time) (*usage.AnalysisResult, error)
+	UsageRanking(ctx context.Context, start, end time.Time, kind string) ([]usage.RankingRow, error)
 }
 
 // UsageHandler serves /api/usage/* with handler-enforced permission scoping.
 type UsageHandler struct {
-	Usage  UsageQuerier
-	Models ModelLister
+	Usage    UsageQuerier
+	Models   ModelLister
+	Settings func() *config.Settings
 }
 
 // RegisterRoutes mounts usage endpoints.
@@ -33,12 +37,15 @@ func (h *UsageHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/usage/logs", h.logs)
 	mux.HandleFunc("GET /api/usage/totals", h.totals)
 	mux.HandleFunc("GET /api/model-stats", h.modelStats)
+	mux.HandleFunc("GET /api/usage/analysis", requireAdmin(h.analysis))
+	mux.HandleFunc("GET /api/usage/ranking", h.ranking)
 }
 
 const (
 	maxSummarySpan    = 31 * 24 * time.Hour
 	maxHourSpan       = 7 * 24 * time.Hour
 	maxDaySpan        = 90 * 24 * time.Hour
+	maxRankingSpan    = 366 * 24 * time.Hour
 	maxUsagePageSize  = 1000
 	defaultUsagePages = 100
 )
@@ -203,6 +210,114 @@ func (h *UsageHandler) modelStats(w http.ResponseWriter, r *http.Request) {
 	writeAdminOK(w, map[string]any{
 		"window_hours": 12,
 		"items":        items,
+	})
+}
+
+// analysisView derives rate metrics from one aggregate row.
+func analysisView(row usage.AnalysisRow, minutes float64) map[string]any {
+	v := map[string]any{
+		"key":                row.Key,
+		"requests":           row.Requests,
+		"prompt_tokens":      row.PromptTokens,
+		"completion_tokens":  row.CompletionTokens,
+		"cache_read_tokens":  row.CacheReadTokens,
+		"cache_write_tokens": row.CacheWriteTokens,
+		"errors":             row.Errors,
+		"avg_latency_ms":     nil,
+		"success_rate":       nil,
+		"throughput_tps":     nil,
+		"rpm":                0.0,
+		"tpm":                0.0,
+	}
+	if row.LatencyCount > 0 {
+		v["avg_latency_ms"] = float64(row.LatencySumMs) / float64(row.LatencyCount)
+	}
+	if row.Requests > 0 {
+		v["success_rate"] = float64(row.Requests-row.Errors) / float64(row.Requests)
+	}
+	if row.LatencySumMs > 0 {
+		v["throughput_tps"] = float64(row.CompletionTokens) / (float64(row.LatencySumMs) / 1000)
+	}
+	if minutes > 0 {
+		v["rpm"] = float64(row.Requests) / minutes
+		v["tpm"] = float64(row.PromptTokens+row.CompletionTokens) / minutes
+	}
+	return v
+}
+
+// analysis serves the admin data board: totals and per-model breakdown with
+// RPM/TPM, success rate, latency and throughput over the selected range.
+func (h *UsageHandler) analysis(w http.ResponseWriter, r *http.Request) {
+	start, end, msg := parseUsageRange(r, maxDaySpan)
+	if msg != "" {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", msg)
+		return
+	}
+	result, err := h.Usage.UsageAnalysis(r.Context(), start, end)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to query usage analysis")
+		return
+	}
+	minutes := end.Sub(start).Minutes()
+	items := make([]map[string]any, 0, len(result.Items))
+	for _, row := range result.Items {
+		items = append(items, analysisView(row, minutes))
+	}
+	writeAdminOK(w, map[string]any{
+		"range": rangeView(start, end),
+		"total": analysisView(result.Total, minutes),
+		"items": items,
+	})
+}
+
+// ranking serves the token leaderboard. The user board can be switched off
+// for non-admins via ranking.user_ranking_enabled; admins always see it.
+func (h *UsageHandler) ranking(w http.ResponseWriter, r *http.Request) {
+	viewer, ok := UserFrom(r.Context())
+	if !ok {
+		writeAdminError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	kind := r.URL.Query().Get("kind")
+	if kind == "" {
+		kind = "model"
+	}
+	if kind != "model" && kind != "user" {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "kind must be model or user")
+		return
+	}
+	if kind == "user" && !viewer.IsAdmin() && h.Settings != nil &&
+		h.Settings().Ranking.UserRankingEnabled == 0 {
+		writeAdminError(w, http.StatusForbidden, "ranking_disabled", "user ranking is disabled by the administrator")
+		return
+	}
+	start, end, msg := parseUsageRange(r, maxRankingSpan)
+	if msg != "" {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", msg)
+		return
+	}
+	rows, err := h.Usage.UsageRanking(r.Context(), start, end, kind)
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to query ranking")
+		return
+	}
+	items := make([]map[string]any, 0, len(rows))
+	for i, row := range rows {
+		items = append(items, map[string]any{
+			"rank":              i + 1,
+			"key":               row.Key,
+			"name":              row.Name,
+			"requests":          row.Requests,
+			"prompt_tokens":     row.PromptTokens,
+			"completion_tokens": row.CompletionTokens,
+			"total_tokens":      row.PromptTokens + row.CompletionTokens,
+			"errors":            row.Errors,
+		})
+	}
+	writeAdminOK(w, map[string]any{
+		"kind":  kind,
+		"range": rangeView(start, end),
+		"items": items,
 	})
 }
 

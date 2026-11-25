@@ -22,6 +22,8 @@ func (r RelayRecorder) Enqueue(rec relay.UsageRecord) {
 		IsStream:         rec.IsStream,
 		PromptTokens:     rec.PromptTokens,
 		CompletionTokens: rec.CompletionTokens,
+		CacheReadTokens:  rec.CacheReadTokens,
+		CacheWriteTokens: rec.CacheWriteTokens,
 		StatusCode:       rec.StatusCode,
 		ErrorCode:        rec.ErrorCode,
 		EndReason:        rec.EndReason,

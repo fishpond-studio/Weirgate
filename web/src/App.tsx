@@ -15,6 +15,12 @@ const ChannelsPage = lazy(() =>
 const ModelsPage = lazy(() =>
   import("@/pages/ModelsPage").then((m) => ({ default: m.ModelsPage })),
 )
+const RankingPage = lazy(() =>
+  import("@/pages/RankingPage").then((m) => ({ default: m.RankingPage })),
+)
+const AnalyticsPage = lazy(() =>
+  import("@/pages/AnalyticsPage").then((m) => ({ default: m.AnalyticsPage })),
+)
 const TokensPage = lazy(() =>
   import("@/pages/TokensPage").then((m) => ({ default: m.TokensPage })),
 )
@@ -50,10 +56,12 @@ export default function App() {
             <Route element={<AppLayout />}>
               <Route index element={<DashboardPage />} />
               <Route path="/models" element={<ModelsPage />} />
+              <Route path="/ranking" element={<RankingPage />} />
               <Route path="/tokens" element={<TokensPage />} />
               <Route path="/usage" element={<UsageLogsPage />} />
               <Route element={<RequireAdmin />}>
                 <Route path="/channels" element={<ChannelsPage />} />
+                <Route path="/analytics" element={<AnalyticsPage />} />
                 <Route path="/users" element={<UsersPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
                 <Route path="/audit" element={<AuditLogsPage />} />

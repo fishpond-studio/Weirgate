@@ -3,6 +3,7 @@ import { NavLink, Outlet, useLocation } from "react-router-dom"
 import { useQuery } from "@tanstack/react-query"
 import {
   Activity,
+  BarChart3,
   Boxes,
   ChevronDown,
   KeyRound,
@@ -11,6 +12,7 @@ import {
   Menu,
   ScrollText,
   Settings,
+  Trophy,
   Users,
   Waypoints,
   X,
@@ -32,12 +34,14 @@ import {
 const navItems = [
   { to: "/", label: "仪表盘", icon: LayoutDashboard, end: true },
   { to: "/models", label: "可用模型", icon: Boxes },
+  { to: "/ranking", label: "排行榜", icon: Trophy },
   { to: "/tokens", label: "令牌管理", icon: KeyRound },
   { to: "/usage", label: "用量明细", icon: Activity },
 ]
 
 const adminNavItems = [
   { to: "/channels", label: "渠道管理", icon: Waypoints },
+  { to: "/analytics", label: "数据看板", icon: BarChart3 },
   { to: "/users", label: "用户管理", icon: Users },
   { to: "/settings", label: "系统配置", icon: Settings },
   { to: "/audit", label: "审计日志", icon: ScrollText },

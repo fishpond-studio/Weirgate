@@ -58,8 +58,9 @@ func extractPassthroughChatUsage(entry EntryProtocol, body []byte) canon.Usage {
 		}
 		if json.Unmarshal(body, &resp) == nil && resp.Usage != nil {
 			return canon.Usage{
-				InputTokens:  resp.Usage.PromptTokens,
-				OutputTokens: resp.Usage.CompletionTokens,
+				InputTokens:          resp.Usage.PromptTokens,
+				OutputTokens:         resp.Usage.CompletionTokens,
+				CacheReadInputTokens: resp.Usage.CachedPromptTokens(),
 			}
 		}
 	case EntryAnthropic:

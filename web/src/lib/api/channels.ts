@@ -66,6 +66,8 @@ export interface UpstreamProbe {
   type: ChannelType
   base_url: string
   api_key: string
+  proxy_url?: string
+  channel_id?: number
 }
 
 export function fetchUpstreamModels(body: UpstreamProbe): Promise<{ items: string[] }> {

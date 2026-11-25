@@ -23,8 +23,21 @@ type Record struct {
 	Priority     int64
 	Weight       int
 	Status       int
+	AutoDisable  AutoDisable
+	ProxyURLEnc  []byte // encrypted proxy URL; nil means direct
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
+}
+
+// AutoDisable is the per-channel failure policy evaluated by the relay.
+// A channel is disabled after Threshold consecutive condition-matching
+// failures; recovery is manual. LatencySeconds 0 disables the latency check.
+type AutoDisable struct {
+	Enabled        bool     `json:"enabled"`
+	Threshold      int      `json:"threshold"`
+	LatencySeconds float64  `json:"latency_seconds"`
+	StatusCodes    []int    `json:"status_codes"`
+	Keywords       []string `json:"keywords"`
 }
 
 // AuditEntry is a management action recorded alongside the change.
@@ -91,6 +104,8 @@ type CreateParams struct {
 	Priority     int64
 	Weight       int
 	Status       int
+	AutoDisable  AutoDisable
+	ProxyURLEnc  []byte
 	Audit        AuditEntry
 }
 
@@ -104,6 +119,8 @@ type UpdateParams struct {
 	Priority     *int64
 	Weight       *int
 	Status       *int
+	AutoDisable  *AutoDisable
+	ProxyURLEnc  []byte // nil means keep the existing proxy
 	Audit        AuditEntry
 }
 
@@ -158,6 +175,8 @@ func (r *Record) AsChannel() *Channel {
 		Priority:     r.Priority,
 		Weight:       r.Weight,
 		Status:       r.Status,
+		AutoDisable:  r.AutoDisable,
+		ProxyURLEnc:  r.ProxyURLEnc,
 		CreatedAt:    r.CreatedAt,
 		UpdatedAt:    r.UpdatedAt,
 	}

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"sort"
@@ -10,23 +11,25 @@ import (
 	"time"
 
 	"github.com/fishpond-studio/Weirgate/internal/channel"
+	"github.com/fishpond-studio/Weirgate/internal/relay"
 )
 
 type fetchModelsRequest struct {
-	Type    string `json:"type"`
-	BaseURL string `json:"base_url"`
-	APIKey  string `json:"api_key"`
+	Type      string `json:"type"`
+	BaseURL   string `json:"base_url"`
+	APIKey    string `json:"api_key"`
+	ProxyURL  string `json:"proxy_url"`
+	ChannelID int64  `json:"channel_id"`
 }
 
-// probeClient never follows redirects: net/http copies the initial request's
-// headers (including Authorization / x-api-key / x-goog-api-key) onto redirect
-// requests, so a malicious or compromised upstream could 302 the probe to an
-// attacker host and harvest the admin's upstream API key. A redirect response
-// is surfaced as an upstream error instead.
-var probeClient = &http.Client{
-	CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	},
+// probeNoRedirect never follows redirects: net/http copies the initial
+// request's headers (including Authorization / x-api-key / x-goog-api-key)
+// onto redirect requests, so a malicious or compromised upstream could 302
+// the probe to an attacker host and harvest the admin's upstream API key.
+// A redirect response is surfaced as an upstream error instead. Applies to
+// every probe client, including proxied ones.
+func probeNoRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
 }
 
 // fetchModels proxies the upstream model catalog so the channel form can
@@ -46,6 +49,23 @@ func (h *ChannelHandler) fetchModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := h.resolveStoredProbeSecrets(r, req.ChannelID, &req.ProxyURL, &req.APIKey); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if err := validateProxyURL(req.ProxyURL); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	client := &http.Client{CheckRedirect: probeNoRedirect}
+	if req.ProxyURL != "" {
+		tr, err := relay.NewProxiedTransport(req.ProxyURL, 10*time.Second)
+		if err != nil {
+			writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		client = &http.Client{Transport: tr, CheckRedirect: probeNoRedirect}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	url := strings.TrimSuffix(req.BaseURL, "/") + "/models"
@@ -67,7 +87,7 @@ func (h *ChannelHandler) fetchModels(w http.ResponseWriter, r *http.Request) {
 	}
 	upReq.Header.Set("Accept", "application/json")
 
-	resp, err := probeClient.Do(upReq)
+	resp, err := client.Do(upReq)
 	if err != nil {
 		writeAdminError(w, http.StatusBadGateway, "upstream_error", "failed to reach upstream")
 		return
@@ -90,6 +110,39 @@ func (h *ChannelHandler) fetchModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeAdminOK(w, map[string]any{"items": ids})
+}
+
+// resolveStoredProbeSecrets fills empty proxy/key from a saved channel so
+// edit-mode probes work without echoing secrets back to the form.
+func (h *ChannelHandler) resolveStoredProbeSecrets(r *http.Request, channelID int64, proxyURL, apiKey *string) error {
+	if channelID <= 0 || (*proxyURL != "" && *apiKey != "") {
+		return nil
+	}
+	rec, err := h.Channels.GetChannel(r.Context(), channelID)
+	if err != nil {
+		return errors.New("channel_id does not reference an existing channel")
+	}
+	if *proxyURL == "" && len(rec.ProxyURLEnc) > 0 {
+		if h.Decrypter == nil {
+			return errors.New("channel decrypter is not configured")
+		}
+		dec, err := h.Decrypter.Decrypt(rec.ProxyURLEnc)
+		if err != nil {
+			return errors.New("failed to decrypt stored proxy")
+		}
+		*proxyURL = dec
+	}
+	if *apiKey == "" {
+		if h.Decrypter == nil {
+			return errors.New("channel decrypter is not configured")
+		}
+		dec, err := h.Decrypter.Decrypt(rec.KeyEncrypted)
+		if err != nil {
+			return errors.New("failed to decrypt stored API key")
+		}
+		*apiKey = dec
+	}
+	return nil
 }
 
 // parseModelCatalog extracts model IDs from the three upstream shapes.
@@ -134,11 +187,13 @@ func parseModelCatalog(proto channel.Protocol, body []byte) ([]string, error) {
 }
 
 type transientTestRequest struct {
-	Type    string `json:"type"`
-	BaseURL string `json:"base_url"`
-	APIKey  string `json:"api_key"`
-	Model   string `json:"model"`
-	Prompt  string `json:"prompt"`
+	Type      string `json:"type"`
+	BaseURL   string `json:"base_url"`
+	APIKey    string `json:"api_key"`
+	Model     string `json:"model"`
+	Prompt    string `json:"prompt"`
+	ProxyURL  string `json:"proxy_url"`
+	ChannelID int64  `json:"channel_id"`
 }
 
 // testTransient probes an unsaved channel configuration so the create form
@@ -157,6 +212,10 @@ func (h *ChannelHandler) testTransient(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if err := h.resolveStoredProbeSecrets(r, req.ChannelID, &req.ProxyURL, &req.APIKey); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	if len(req.APIKey) < 8 {
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", "api_key must be at least 8 characters")
 		return
@@ -165,17 +224,22 @@ func (h *ChannelHandler) testTransient(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", "model is required (1-255 characters)")
 		return
 	}
+	if err := validateProxyURL(req.ProxyURL); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
 	if h.Tester == nil {
 		writeAdminError(w, http.StatusServiceUnavailable, "unavailable", "channel tester is not configured")
 		return
 	}
 
 	ch := &channel.Channel{
-		Type:    channel.Protocol(req.Type),
-		BaseURL: req.BaseURL,
-		APIKey:  req.APIKey,
-		Models:  []string{req.Model},
-		Status:  channel.StatusEnabled,
+		Type:     channel.Protocol(req.Type),
+		BaseURL:  req.BaseURL,
+		APIKey:   req.APIKey,
+		Models:   []string{req.Model},
+		Status:   channel.StatusEnabled,
+		ProxyURL: req.ProxyURL,
 	}
 	res := h.Tester.TestChannel(r.Context(), ch, req.Model, req.Prompt)
 	writeAdminOK(w, res)

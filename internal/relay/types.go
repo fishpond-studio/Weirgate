@@ -87,6 +87,8 @@ type UsageRecord struct {
 	IsStream         bool
 	PromptTokens     int
 	CompletionTokens int
+	CacheReadTokens  int
+	CacheWriteTokens int
 	StatusCode       int
 	ErrorCode        string
 	EndReason        string
