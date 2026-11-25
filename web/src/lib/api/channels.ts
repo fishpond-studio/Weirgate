@@ -1,0 +1,85 @@
+import { apiFetch, queryString } from "./client"
+import type {
+  Channel,
+  ChannelCreate,
+  ChannelTestResult,
+  ChannelType,
+  ChannelUpdate,
+  Page,
+} from "./types"
+
+export interface ChannelListParams {
+  type?: string
+  model?: string
+  status?: number
+  mine?: boolean
+  page?: number
+  page_size?: number
+}
+
+export function listChannels(params: ChannelListParams = {}): Promise<Page<Channel>> {
+  return apiFetch<Page<Channel>>(
+    `/api/channels${queryString({
+      type: params.type,
+      model: params.model,
+      status: params.status,
+      mine: params.mine ? "true" : undefined,
+      page: params.page,
+      page_size: params.page_size,
+    })}`,
+  )
+}
+
+export function createChannel(body: ChannelCreate): Promise<Channel> {
+  return apiFetch<Channel>("/api/channels", {
+    method: "POST",
+    body: JSON.stringify(body),
+  })
+}
+
+export function updateChannel(id: number, body: ChannelUpdate): Promise<Channel> {
+  return apiFetch<Channel>(`/api/channels/${id}`, {
+    method: "PUT",
+    body: JSON.stringify(body),
+  })
+}
+
+export function deleteChannel(id: number): Promise<null> {
+  return apiFetch<null>(`/api/channels/${id}`, { method: "DELETE" })
+}
+
+export function testChannel(
+  id: number,
+  body: { model?: string; prompt?: string } = {},
+): Promise<ChannelTestResult> {
+  return apiFetch<ChannelTestResult>(`/api/channels/${id}/test`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  })
+}
+
+export function listModels(): Promise<{ items: string[] }> {
+  return apiFetch<{ items: string[] }>("/api/models")
+}
+
+export interface UpstreamProbe {
+  type: ChannelType
+  base_url: string
+  api_key: string
+}
+
+export function fetchUpstreamModels(body: UpstreamProbe): Promise<{ items: string[] }> {
+  return apiFetch<{ items: string[] }>("/api/channels/fetch-models", {
+    method: "POST",
+    body: JSON.stringify(body),
+  })
+}
+
+export function testTransientChannel(
+  body: UpstreamProbe & { model: string; prompt?: string },
+): Promise<ChannelTestResult> {
+  return apiFetch<ChannelTestResult>("/api/channels/test", {
+    method: "POST",
+    body: JSON.stringify(body),
+  })
+}

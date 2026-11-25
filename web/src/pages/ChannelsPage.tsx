@@ -1,0 +1,343 @@
+import { useState } from "react"
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { MoreHorizontal, Plus } from "lucide-react"
+import { toast } from "sonner"
+import { PageHeader } from "@/components/layout/PageHeader"
+import { ChannelFormDialog } from "@/components/channels/ChannelFormDialog"
+import { ChannelRulesDialog } from "@/components/channels/ChannelRulesDialog"
+import { ChannelTestDialog } from "@/components/channels/ChannelTestDialog"
+import { HealthBadge } from "@/components/channels/HealthBadge"
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/AlertDialog"
+import { Badge } from "@/components/ui/Badge"
+import { Button } from "@/components/ui/Button"
+import { Card, CardContent } from "@/components/ui/Card"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/DropdownMenu"
+import { Input } from "@/components/ui/Input"
+import { Label } from "@/components/ui/Label"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/Select"
+import { Skeleton } from "@/components/ui/Skeleton"
+import { Switch } from "@/components/ui/Switch"
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/Table"
+import { deleteChannel, listChannels } from "@/lib/api/channels"
+import type { Channel } from "@/lib/api/types"
+import { errorMessage, formatDateTime } from "@/lib/utils"
+
+const PAGE_SIZE = 20
+const ALL = "all"
+
+export function ChannelsPage() {
+  const queryClient = useQueryClient()
+  const [type, setType] = useState(ALL)
+  const [status, setStatus] = useState(ALL)
+  const [model, setModel] = useState("")
+  const [mine, setMine] = useState(false)
+  const [page, setPage] = useState(1)
+
+  const [formTarget, setFormTarget] = useState<{ channel?: Channel } | null>(null)
+  const [rulesTarget, setRulesTarget] = useState<Channel | null>(null)
+  const [testTarget, setTestTarget] = useState<Channel | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<Channel | null>(null)
+
+  const params = {
+    type: type === ALL ? undefined : type,
+    status: status === ALL ? undefined : Number(status),
+    model: model.trim() || undefined,
+    mine,
+    page,
+    page_size: PAGE_SIZE,
+  }
+  const channels = useQuery({
+    queryKey: ["channels", params],
+    queryFn: () => listChannels(params),
+    placeholderData: keepPreviousData,
+  })
+
+  const remove = useMutation({
+    mutationFn: (id: number) => deleteChannel(id),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["channels"] })
+      toast.success("渠道已删除")
+      setDeleteTarget(null)
+    },
+    onError: (err) => toast.error(errorMessage(err)),
+  })
+
+  const total = channels.data?.total ?? 0
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
+
+  const resetPage = () => setPage(1)
+
+  return (
+    <div>
+      <PageHeader
+        title="渠道管理"
+        description="上游渠道、健康状态与调度规则"
+        actions={
+          <Button onClick={() => setFormTarget({})}>
+            <Plus /> 新建渠道
+          </Button>
+        }
+      />
+
+      <Card>
+        <CardContent className="space-y-4">
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="space-y-1">
+              <Label className="text-xs">协议类型</Label>
+              <Select
+                value={type}
+                onValueChange={(v) => {
+                  setType(v)
+                  resetPage()
+                }}
+              >
+                <SelectTrigger className="w-32">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={ALL}>全部</SelectItem>
+                  <SelectItem value="openai">OpenAI</SelectItem>
+                  <SelectItem value="claude">Claude</SelectItem>
+                  <SelectItem value="gemini">Gemini</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <Label className="text-xs">状态</Label>
+              <Select
+                value={status}
+                onValueChange={(v) => {
+                  setStatus(v)
+                  resetPage()
+                }}
+              >
+                <SelectTrigger className="w-28">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={ALL}>全部</SelectItem>
+                  <SelectItem value="1">启用</SelectItem>
+                  <SelectItem value="2">停用</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <Label className="text-xs">模型</Label>
+              <Input
+                className="w-48"
+                placeholder="按模型过滤"
+                value={model}
+                onChange={(e) => {
+                  setModel(e.target.value)
+                  resetPage()
+                }}
+              />
+            </div>
+            <div className="flex items-center gap-2 pb-2">
+              <Switch
+                checked={mine}
+                onCheckedChange={(v) => {
+                  setMine(v)
+                  resetPage()
+                }}
+              />
+              <Label>只看我的</Label>
+            </div>
+          </div>
+
+          {channels.isLoading ? (
+            <div className="space-y-2">
+              {Array.from({ length: 5 }, (_, i) => (
+                <Skeleton key={i} className="h-10 w-full" />
+              ))}
+            </div>
+          ) : channels.isError ? (
+            <p className="py-6 text-center text-sm text-destructive">
+              {errorMessage(channels.error)}
+            </p>
+          ) : channels.data?.items.length === 0 ? (
+            <p className="py-10 text-center text-sm text-muted-foreground">暂无渠道</p>
+          ) : (
+            <>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>名称</TableHead>
+                    <TableHead>类型</TableHead>
+                    <TableHead>模型</TableHead>
+                    <TableHead>优先级</TableHead>
+                    <TableHead>权重</TableHead>
+                    <TableHead>状态</TableHead>
+                    <TableHead>健康</TableHead>
+                    <TableHead>所有者</TableHead>
+                    <TableHead>更新时间</TableHead>
+                    <TableHead className="w-12" />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {channels.data?.items.map((ch) => (
+                    <TableRow key={ch.id}>
+                      <TableCell className="font-medium">{ch.name}</TableCell>
+                      <TableCell>
+                        <Badge variant="outline">{ch.type}</Badge>
+                      </TableCell>
+                      <TableCell className="max-w-52">
+                        <span className="block truncate text-xs text-muted-foreground">
+                          {ch.models.join(", ")}
+                        </span>
+                      </TableCell>
+                      <TableCell>{ch.priority}</TableCell>
+                      <TableCell>{ch.weight}</TableCell>
+                      <TableCell>
+                        <Badge variant={ch.status === 1 ? "secondary" : "outline"}>
+                          {ch.status === 1 ? "启用" : "停用"}
+                        </Badge>
+                      </TableCell>
+                      <TableCell>
+                        <HealthBadge health={ch.health} />
+                      </TableCell>
+                      <TableCell>{ch.owner_name}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground">
+                        {formatDateTime(ch.updated_at)}
+                      </TableCell>
+                      <TableCell>
+                        {ch.can_edit && (
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button variant="ghost" size="icon">
+                                <MoreHorizontal />
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                              <DropdownMenuItem onClick={() => setFormTarget({ channel: ch })}>
+                                编辑
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onClick={() => setRulesTarget(ch)}>
+                                调度规则
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onClick={() => setTestTarget(ch)}>
+                                连通性测试
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                variant="destructive"
+                                onClick={() => setDeleteTarget(ch)}
+                              >
+                                删除
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+              <div className="flex items-center justify-between text-sm text-muted-foreground">
+                <span>
+                  共 {total} 条 · 第 {page} / {totalPages} 页
+                </span>
+                <div className="flex gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={page <= 1}
+                    onClick={() => setPage((p) => p - 1)}
+                  >
+                    上一页
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={page >= totalPages}
+                    onClick={() => setPage((p) => p + 1)}
+                  >
+                    下一页
+                  </Button>
+                </div>
+              </div>
+            </>
+          )}
+        </CardContent>
+      </Card>
+
+      {formTarget && (
+        <ChannelFormDialog
+          channel={formTarget.channel}
+          open
+          onOpenChange={(o) => {
+            if (!o) setFormTarget(null)
+          }}
+        />
+      )}
+      {rulesTarget && (
+        <ChannelRulesDialog
+          channel={rulesTarget}
+          open
+          onOpenChange={(o) => {
+            if (!o) setRulesTarget(null)
+          }}
+        />
+      )}
+      {testTarget && (
+        <ChannelTestDialog
+          channel={testTarget}
+          open
+          onOpenChange={(o) => {
+            if (!o) setTestTarget(null)
+          }}
+        />
+      )}
+      <AlertDialog
+        open={deleteTarget !== null}
+        onOpenChange={(o) => {
+          if (!o) setDeleteTarget(null)
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>删除渠道</AlertDialogTitle>
+            <AlertDialogDescription>
+              确定删除渠道「{deleteTarget?.name}」？删除后不再参与调度。
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={remove.isPending}
+              onClick={() => deleteTarget && remove.mutate(deleteTarget.id)}
+            >
+              删除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </div>
+  )
+}
