@@ -226,7 +226,7 @@ export function AuditLogsPage() {
                       <TableCell className="text-xs whitespace-nowrap text-muted-foreground">
                         {formatDateTime(log.created_at)}
                       </TableCell>
-                      <TableCell>{log.actor_user_id ?? "系统"}</TableCell>
+                      <TableCell>{log.actor_user_id || "系统"}</TableCell>
                       <TableCell>
                         <Badge variant="outline" className="font-mono text-xs">
                           {log.action}
