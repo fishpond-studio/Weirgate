@@ -62,15 +62,18 @@ type HealthReporter interface {
 	Health(channelID int64) string
 }
 
-// RegisterRoutes mounts channel endpoints on mux.
+// RegisterRoutes mounts channel endpoints on mux. Channel configuration is
+// admin-only; normal users see abstracted metrics via /api/model-stats.
 func (h *ChannelHandler) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/channels", h.list)
-	mux.HandleFunc("POST /api/channels", h.create)
-	mux.HandleFunc("GET /api/channels/{id}", h.get)
-	mux.HandleFunc("PUT /api/channels/{id}", h.update)
-	mux.HandleFunc("DELETE /api/channels/{id}", h.remove)
-	mux.HandleFunc("POST /api/channels/{id}/test", h.testConnectivity)
-	mux.HandleFunc("GET /api/models", h.models)
+	mux.HandleFunc("GET /api/channels", requireAdmin(h.list))
+	mux.HandleFunc("POST /api/channels", requireAdmin(h.create))
+	mux.HandleFunc("GET /api/channels/{id}", requireAdmin(h.get))
+	mux.HandleFunc("PUT /api/channels/{id}", requireAdmin(h.update))
+	mux.HandleFunc("DELETE /api/channels/{id}", requireAdmin(h.remove))
+	mux.HandleFunc("POST /api/channels/{id}/test", requireAdmin(h.testConnectivity))
+	mux.HandleFunc("POST /api/channels/fetch-models", requireAdmin(h.fetchModels))
+	mux.HandleFunc("POST /api/channels/test", requireAdmin(h.testTransient))
+	mux.HandleFunc("GET /api/models", requireAdmin(h.models))
 }
 
 // channelView is the wire shape; base_url and model_mapping are owner/admin only.
