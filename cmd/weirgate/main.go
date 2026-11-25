@@ -206,7 +206,7 @@ func run() error {
 			Channels: store,
 			Cache:    channelCache,
 		},
-		Usage:             &httpapi.UsageHandler{Usage: store},
+		Usage:             &httpapi.UsageHandler{Usage: store, Models: store},
 		Token:             &httpapi.TokenHandler{Tokens: store},
 		User:              &httpapi.UserHandler{Users: store},
 		Setting:           &httpapi.SettingsHandler{Settings: store, Config: settings},

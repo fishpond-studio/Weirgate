@@ -16,11 +16,14 @@ type UsageQuerier interface {
 	UsageSummary(ctx context.Context, q usage.SummaryQuery) (*usage.SummaryResult, error)
 	UsageTimeseries(ctx context.Context, q usage.TimeseriesQuery) ([]usage.TimeseriesPoint, error)
 	UsageLogs(ctx context.Context, f usage.LogFilter) ([]usage.Log, int64, error)
+	UsagePersonalTotals(ctx context.Context, userID int64, now time.Time) (*usage.PersonalTotals, error)
+	ModelStats(ctx context.Context, since time.Time) ([]usage.ModelStat, error)
 }
 
 // UsageHandler serves /api/usage/* with handler-enforced permission scoping.
 type UsageHandler struct {
-	Usage UsageQuerier
+	Usage  UsageQuerier
+	Models ModelLister
 }
 
 // RegisterRoutes mounts usage endpoints.
@@ -28,6 +31,8 @@ func (h *UsageHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/usage/summary", h.summary)
 	mux.HandleFunc("GET /api/usage/timeseries", h.timeseries)
 	mux.HandleFunc("GET /api/usage/logs", h.logs)
+	mux.HandleFunc("GET /api/usage/totals", h.totals)
+	mux.HandleFunc("GET /api/model-stats", h.modelStats)
 }
 
 const (
@@ -126,6 +131,79 @@ func rangeView(start, end time.Time) map[string]string {
 		"start": start.UTC().Format(time.RFC3339),
 		"end":   end.UTC().Format(time.RFC3339),
 	}
+}
+
+// totals reports the viewer's own last-24h and lifetime usage; the scope is
+// always the session user, never a query parameter.
+func (h *UsageHandler) totals(w http.ResponseWriter, r *http.Request) {
+	viewer, ok := UserFrom(r.Context())
+	if !ok {
+		writeAdminError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	result, err := h.Usage.UsagePersonalTotals(r.Context(), viewer.ID, time.Now())
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to query usage totals")
+		return
+	}
+	writeAdminOK(w, result)
+}
+
+const modelStatsWindow = 12 * time.Hour
+
+// modelStats reports per-model success rate, latency and output throughput
+// over the last 12 hours, including configured models with no traffic.
+func (h *UsageHandler) modelStats(w http.ResponseWriter, r *http.Request) {
+	if _, ok := UserFrom(r.Context()); !ok {
+		writeAdminError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	stats, err := h.Usage.ModelStats(r.Context(), time.Now().Add(-modelStatsWindow))
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to query model stats")
+		return
+	}
+
+	seen := make(map[string]bool, len(stats))
+	items := make([]map[string]any, 0, len(stats))
+	appendItem := func(model string, requests, errors int64, avgLatency float64, completion, latencySum int64) {
+		item := map[string]any{
+			"model":          model,
+			"requests":       requests,
+			"errors":         errors,
+			"success_rate":   nil,
+			"avg_latency_ms": nil,
+			"throughput_tps": nil,
+		}
+		if requests > 0 {
+			item["success_rate"] = float64(requests-errors) / float64(requests)
+			item["avg_latency_ms"] = avgLatency
+		}
+		if latencySum > 0 {
+			item["throughput_tps"] = float64(completion) / (float64(latencySum) / 1000)
+		}
+		items = append(items, item)
+	}
+	for _, s := range stats {
+		seen[s.Model] = true
+		appendItem(s.Model, s.Requests, s.Errors, s.AvgLatencyMs, s.CompletionTokens, s.LatencySumMs)
+	}
+	if h.Models != nil {
+		catalog, err := h.Models.ListModels(r.Context())
+		if err != nil {
+			writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to list models")
+			return
+		}
+		for _, model := range catalog {
+			if !seen[model] {
+				appendItem(model, 0, 0, 0, 0, 0)
+			}
+		}
+	}
+	writeAdminOK(w, map[string]any{
+		"window_hours": 12,
+		"items":        items,
+	})
 }
 
 func (h *UsageHandler) summary(w http.ResponseWriter, r *http.Request) {

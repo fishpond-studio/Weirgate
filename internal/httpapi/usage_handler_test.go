@@ -16,13 +16,16 @@ import (
 )
 
 type captureUsageStore struct {
-	summaryQ    usage.SummaryQuery
-	timeseriesQ usage.TimeseriesQuery
-	logFilter   usage.LogFilter
-	summary     *usage.SummaryResult
-	points      []usage.TimeseriesPoint
-	logs        []usage.Log
-	total       int64
+	summaryQ     usage.SummaryQuery
+	timeseriesQ  usage.TimeseriesQuery
+	logFilter    usage.LogFilter
+	summary      *usage.SummaryResult
+	points       []usage.TimeseriesPoint
+	logs         []usage.Log
+	total        int64
+	totals       *usage.PersonalTotals
+	totalsUserID int64
+	modelStats   []usage.ModelStat
 }
 
 func (c *captureUsageStore) UsageSummary(_ context.Context, q usage.SummaryQuery) (*usage.SummaryResult, error) {
@@ -44,6 +47,18 @@ func (c *captureUsageStore) UsageTimeseries(_ context.Context, q usage.Timeserie
 func (c *captureUsageStore) UsageLogs(_ context.Context, f usage.LogFilter) ([]usage.Log, int64, error) {
 	c.logFilter = f
 	return c.logs, c.total, nil
+}
+
+func (c *captureUsageStore) UsagePersonalTotals(_ context.Context, userID int64, _ time.Time) (*usage.PersonalTotals, error) {
+	c.totalsUserID = userID
+	if c.totals != nil {
+		return c.totals, nil
+	}
+	return &usage.PersonalTotals{}, nil
+}
+
+func (c *captureUsageStore) ModelStats(_ context.Context, _ time.Time) ([]usage.ModelStat, error) {
+	return c.modelStats, nil
 }
 
 func usageRequest(t *testing.T, h *UsageHandler, user *auth.User, target string) *httptest.ResponseRecorder {
@@ -187,4 +202,51 @@ func TestUsageLogs_PaginationAndFilters(t *testing.T) {
 	rec = usageRequest(t, h, user,
 		"/api/usage/logs?start=2026-11-01T00:00:00Z&end=2026-11-02T00:00:00Z&page_size=-3")
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestUsageTotals_AlwaysScopedToViewer(t *testing.T) {
+	t.Parallel()
+	store := &captureUsageStore{totals: &usage.PersonalTotals{
+		Last24h: usage.SummaryItem{Requests: 2, PromptTokens: 10, CompletionTokens: 5},
+		AllTime: usage.SummaryItem{Requests: 9, PromptTokens: 100, CompletionTokens: 50},
+	}}
+	h := &UsageHandler{Usage: store}
+
+	rec := usageRequest(t, h, nil, "/api/usage/totals")
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+
+	admin := &auth.User{ID: 1, Role: auth.RoleAdmin}
+	rec = usageRequest(t, h, admin, "/api/usage/totals?user_id=42")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, int64(1), store.totalsUserID, "totals must ignore user_id and use the viewer")
+	assert.Equal(t, int64(9), gjson.Get(rec.Body.String(), "data.all_time.requests").Int())
+	assert.Equal(t, int64(2), gjson.Get(rec.Body.String(), "data.last_24h.requests").Int())
+}
+
+func TestModelStats_MergesCatalogAndComputesRates(t *testing.T) {
+	t.Parallel()
+	store := &captureUsageStore{modelStats: []usage.ModelStat{
+		{Model: "gpt-4o", Requests: 10, Errors: 1, AvgLatencyMs: 200, CompletionTokens: 500, LatencySumMs: 2000},
+	}}
+	h := &UsageHandler{Usage: store, Models: staticModels{"gpt-4o", "idle-model"}}
+	user := &auth.User{ID: 7, Role: auth.RoleUser}
+
+	rec := usageRequest(t, h, nil, "/api/model-stats")
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+
+	rec = usageRequest(t, h, user, "/api/model-stats")
+	require.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Equal(t, int64(12), gjson.Get(body, "data.window_hours").Int())
+	items := gjson.Get(body, "data.items").Array()
+	require.Len(t, items, 2)
+	assert.Equal(t, "gpt-4o", items[0].Get("model").String())
+	assert.InDelta(t, 0.9, items[0].Get("success_rate").Float(), 1e-9)
+	assert.InDelta(t, 200.0, items[0].Get("avg_latency_ms").Float(), 1e-9)
+	assert.InDelta(t, 250.0, items[0].Get("throughput_tps").Float(), 1e-9)
+	assert.Equal(t, "idle-model", items[1].Get("model").String())
+	assert.Equal(t, int64(0), items[1].Get("requests").Int())
+	assert.True(t, items[1].Get("success_rate").Value() == nil)
+	assert.True(t, items[1].Get("avg_latency_ms").Value() == nil)
+	assert.True(t, items[1].Get("throughput_tps").Value() == nil)
 }

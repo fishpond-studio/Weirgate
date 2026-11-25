@@ -82,6 +82,22 @@ type SummaryResult struct {
 	Items []SummaryItem `json:"items"`
 }
 
+// PersonalTotals carries one user's recent and lifetime aggregates.
+type PersonalTotals struct {
+	Last24h SummaryItem `json:"last_24h"`
+	AllTime SummaryItem `json:"all_time"`
+}
+
+// ModelStat aggregates one model's traffic over the stats window.
+type ModelStat struct {
+	Model            string  `json:"model"`
+	Requests         int64   `json:"requests"`
+	Errors           int64   `json:"errors"`
+	AvgLatencyMs     float64 `json:"avg_latency_ms"`
+	CompletionTokens int64   `json:"completion_tokens"`
+	LatencySumMs     int64   `json:"-"`
+}
+
 // TimeseriesQuery describes a bucketed usage query.
 type TimeseriesQuery struct {
 	Start    time.Time
