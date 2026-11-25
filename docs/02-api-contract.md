@@ -394,7 +394,9 @@ IdP 回调。校验 `state`、用 `code` 换 token、验证 ID Token（签名、
 
 所有 `/api/*` 接口需要有效会话。标注 **admin** 的接口还要求 `role=admin`，否则返回 403。
 
-### 5.1 渠道管理
+### 5.1 渠道管理（admin）
+
+渠道配置属于管理面：**本节全部接口（含 `GET /api/models`）要求 `role=admin`**，普通用户返回 403。普通用户通过 `GET /api/model-stats`（§5.6）查看抽象后的模型状态指标。
 
 #### GET /api/channels
 
@@ -434,17 +436,16 @@ GET /api/channels?type=openai&model=gpt-4o&status=1&mine=1&page=1&page_size=50
 
 **字段可见性**：
 
-| 字段 | 普通用户 | owner / admin |
-|---|---|---|
-| `name` / `type` / `models` / `priority` / `weight` / `status` / `health` | ✅ | ✅ |
-| `base_url` / `model_mapping` | ❌ | ✅ |
-| `api_key` | ❌（永远不返回） | ❌（永远不返回） |
+| 字段 | admin |
+|---|---|
+| `name` / `type` / `models` / `priority` / `weight` / `status` / `health` / `base_url` / `model_mapping` | ✅ |
+| `api_key` | ❌（永远不返回） |
 
-`can_edit` 表示当前用户是否有权修改。
+`can_edit` 表示当前用户是否有权修改（admin 恒为 `true`）。
 
 #### POST /api/channels
 
-**任何登录用户**都可以添加渠道，渠道进入共享池。
+admin 添加渠道，渠道进入共享池。
 
 ```json
 {
@@ -484,11 +485,11 @@ owner 或 admin。字段同 POST，但所有字段可选。**特殊规则**：`a
 
 #### DELETE /api/channels/:id
 
-owner 或 admin。软删除（`status = 2`），同时把 `abilities.enabled` 置为 `false`。**不物理删除**，保留历史用量关联。
+admin。软删除（`status = 2`），同时把 `abilities.enabled` 置为 `false`。**不物理删除**，保留历史用量关联。
 
 #### POST /api/channels/:id/test
 
-owner 或 admin。测试渠道连通性。
+admin。测试已保存渠道的连通性。
 
 ```json
 {
@@ -514,9 +515,19 @@ owner 或 admin。测试渠道连通性。
 
 **实现要点**：走完整的 relay 流程（含协议转换），但**不写 usage_logs**、不参与规则统计。用一个内部标记区分。
 
+#### POST /api/channels/fetch-models
+
+admin。代理上游模型目录，供渠道表单勾选模型。请求体 `{type, base_url, api_key}`（`api_key` 可为空，兼容无鉴权上游）；网关按协议拼接 `GET {base_url}/models` 并设置对应鉴权头，10 秒超时，响应体上限 1 MiB。
+
+**响应**：`{"success":true,"data":{"items":["gpt-4o",...]}}`（去重、字典序；Gemini 的 `models/` 前缀已剥离）。上游不可达或非 200 返回 502 `upstream_error`。
+
+#### POST /api/channels/test
+
+admin。**瞬态测活**：用未落库的渠道配置 `{type, base_url, api_key, model, prompt?}` 走一次真实 relay 探测，响应 shape 与 `POST /api/channels/:id/test` 相同。校验与创建一致（`api_key` ≥ 8，`model` 1–255）。不写 usage_logs、不落库。
+
 #### GET /api/models
 
-登录用户可用。返回当前 `abilities` 中启用的对外模型列表，供面板的渠道/规则表单选择。
+admin。返回当前 `abilities` 中启用的对外模型列表，供面板的渠道/规则表单选择。
 
 ```json
 {
@@ -531,7 +542,7 @@ owner 或 admin。测试渠道连通性。
 
 ### 5.2 渠道规则
 
-规则**读取权限：任意登录用户**（共享池透明，便于理解为什么某渠道被跳过）；**写入权限：渠道 owner 或 admin**。所有变更写 `audit_logs`。
+规则属于渠道配置，**读写均要求 admin**（与 §5.1 一致）。所有变更写 `audit_logs`。
 
 #### GET /api/channels/:id/rules
 
@@ -845,6 +856,47 @@ GET /api/usage/logs?start=...&end=...&request_id=...&model=gpt-4o&channel_id=2&s
 
 `items` 按 `created_at DESC, id DESC` 排序。`start` / `end` 必填，跨度 ≤ 31 天。
 
+#### GET /api/usage/totals
+
+登录用户可用。**恒以会话用户为 scope**（忽略 `user_id` 参数），返回本人近 24h 与历史全量聚合，供仪表盘个人统计卡片。无跨度上限（全量扫描本人记录）。
+
+```json
+{
+  "success": true,
+  "data": {
+    "last_24h": { "requests": 2, "prompt_tokens": 12, "completion_tokens": 12, "errors": 0, "avg_latency_ms": 51 },
+    "all_time": { "requests": 9, "prompt_tokens": 100, "completion_tokens": 50, "errors": 1, "avg_latency_ms": 40 }
+  }
+}
+```
+
+#### GET /api/model-stats
+
+登录用户可用（双角色）。近 **12 小时**按模型聚合的状态指标，并合并渠道目录中无流量的模型（指标为 `null` / 0）。
+
+```json
+{
+  "success": true,
+  "data": {
+    "window_hours": 12,
+    "items": [
+      {
+        "model": "gpt-4o",
+        "requests": 10,
+        "errors": 1,
+        "success_rate": 0.9,
+        "avg_latency_ms": 200,
+        "throughput_tps": 250
+      }
+    ]
+  }
+}
+```
+
+- `success_rate` = (requests − errors) / requests；errors 语义与用量查询一致（`client_gone` 不计错误）。
+- `throughput_tps` = Σcompletion_tokens ÷ Σlatency_seconds（输出吞吐，含首字节等待）。
+- 无流量模型：`requests=0`，三个指标均为 `null`。面板状态阈值：≥99% 正常，≥95% 降级，<95% 异常。
+
 ### 5.7 审计日志（admin）
 
 ```
@@ -973,3 +1025,4 @@ X-RateLimit-Reset: 1762300030
 | 2026-11-05 | M3：`/v1/messages` 补充兼容 Anthropic SDK 的 `x-api-key` 鉴权头 |
 | 2026-11-18 | M5：补充 `/api/usage/timeseries` 与 `/api/usage/logs` 的响应契约与排序规则；渠道列表 `health` 字段随健康快照落地；登记 M5 用量指标 |
 | 2026-11-22 | PR #7 评审修正：明确 `/api/usage/summary` 分组 `LIMIT 100` 截断口径（`total` 不受影响） |
+| 2026-11-25 | M6：渠道管理（含规则、`/api/models`）收紧为 admin 专属；新增 `POST /api/channels/fetch-models`、`POST /api/channels/test`（瞬态测活）、`GET /api/usage/totals`、`GET /api/model-stats`（12h 模型状态） |
