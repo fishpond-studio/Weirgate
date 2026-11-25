@@ -18,6 +18,17 @@ type fetchModelsRequest struct {
 	APIKey  string `json:"api_key"`
 }
 
+// probeClient never follows redirects: net/http copies the initial request's
+// headers (including Authorization / x-api-key / x-goog-api-key) onto redirect
+// requests, so a malicious or compromised upstream could 302 the probe to an
+// attacker host and harvest the admin's upstream API key. A redirect response
+// is surfaced as an upstream error instead.
+var probeClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 // fetchModels proxies the upstream model catalog so the channel form can
 // offer a checkable list. The API key may be empty for keyless upstreams.
 func (h *ChannelHandler) fetchModels(w http.ResponseWriter, r *http.Request) {
@@ -56,7 +67,7 @@ func (h *ChannelHandler) fetchModels(w http.ResponseWriter, r *http.Request) {
 	}
 	upReq.Header.Set("Accept", "application/json")
 
-	resp, err := http.DefaultClient.Do(upReq)
+	resp, err := probeClient.Do(upReq)
 	if err != nil {
 		writeAdminError(w, http.StatusBadGateway, "upstream_error", "failed to reach upstream")
 		return

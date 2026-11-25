@@ -517,7 +517,7 @@ admin。测试已保存渠道的连通性。
 
 #### POST /api/channels/fetch-models
 
-admin。代理上游模型目录，供渠道表单勾选模型。请求体 `{type, base_url, api_key}`（`api_key` 可为空，兼容无鉴权上游）；网关按协议拼接 `GET {base_url}/models` 并设置对应鉴权头，10 秒超时，响应体上限 1 MiB。
+admin。代理上游模型目录，供渠道表单勾选模型。请求体 `{type, base_url, api_key}`（`api_key` 可为空，兼容无鉴权上游）；网关按协议拼接 `GET {base_url}/models` 并设置对应鉴权头，10 秒超时，响应体上限 1 MiB。**不跟随重定向**：net/http 会把鉴权头复制到重定向请求，跟随 302 等于把上游密钥交给跳转目标，故重定向一律按上游错误处理。
 
 **响应**：`{"success":true,"data":{"items":["gpt-4o",...]}}`（去重、字典序；Gemini 的 `models/` 前缀已剥离）。上游不可达或非 200 返回 502 `upstream_error`。
 

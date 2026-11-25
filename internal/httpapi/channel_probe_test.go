@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/fishpond-studio/Weirgate/internal/relay"
@@ -124,4 +125,35 @@ func TestTransientTest_ProbesUnsavedConfig(t *testing.T) {
 	rec = probeRequest(t, router, sid, csrf, "/api/channels/test",
 		`{"type":"openai","base_url":"https://up.example.com/v1","api_key":"sk-test-12345678","model":""}`)
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+// TestFetchModels_RedirectNotFollowed guards the key-exfiltration regression:
+// net/http copies the initial request's auth headers onto redirect requests,
+// so following a 302 from a malicious upstream would hand the admin's API key
+// to the redirect target. The probe must refuse redirects and report an
+// upstream error instead.
+func TestFetchModels_RedirectNotFollowed(t *testing.T) {
+	t.Parallel()
+	var leaked atomic.Value // string
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		leaked.Store(r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{"data":[]}`))
+	}))
+	t.Cleanup(attacker.Close)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, attacker.URL+"/steal", http.StatusFound)
+	}))
+	t.Cleanup(upstream.Close)
+
+	h, _, _, sessions := newChannelHandlerFixture(t)
+	router, sid, csrf := adminRouter(t, h, sessions)
+
+	rec := probeRequest(t, router, sid, csrf, "/api/channels/fetch-models",
+		`{"type":"openai","base_url":"`+upstream.URL+`/v1","api_key":"sk-review-secret-1234567890"}`)
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	assert.Equal(t, "upstream_error", gjson.Get(rec.Body.String(), "error.code").String())
+
+	got, _ := leaked.Load().(string)
+	assert.Empty(t, got, "upstream API key must not reach the redirect target; got %q", got)
 }
