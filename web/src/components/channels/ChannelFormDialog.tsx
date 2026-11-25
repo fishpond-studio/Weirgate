@@ -349,20 +349,16 @@ export function ChannelFormDialog({
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={
-                  fetchModels.isPending ||
-                  !/^https?:\/\/.+/.test(baseURL.trim()) ||
-                  (editing && apiKey.length < 8)
-                }
+                disabled={fetchModels.isPending || !/^https?:\/\/.+/.test(baseURL.trim())}
                 onClick={() => fetchModels.mutate()}
               >
                 <RefreshCw className={cn(fetchModels.isPending && "animate-spin")} />
                 获取模型列表
               </Button>
             </div>
-            {editing && apiKey.length < 8 && (
+            {editing && (
               <p className="text-xs text-muted-foreground">
-                编辑时获取模型列表需先填写 API Key（已保存的密钥不会回显）。
+                编辑态获取模型与测活使用已保存的密钥/代理，无需重新填写。
               </p>
             )}
             <Textarea
