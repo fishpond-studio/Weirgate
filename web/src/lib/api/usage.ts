@@ -1,0 +1,49 @@
+import { apiFetch, queryString } from "./client"
+import type {
+  Page,
+  PersonalTotals,
+  UsageGroupBy,
+  UsageInterval,
+  UsageLog,
+  UsageSummary,
+  UsageTimeseries,
+} from "./types"
+
+export interface UsageRangeParams {
+  start: string
+  end: string
+  user_id?: number
+}
+
+export function usageSummary(
+  params: UsageRangeParams & { group_by?: UsageGroupBy },
+): Promise<UsageSummary> {
+  return apiFetch<UsageSummary>(`/api/usage/summary${queryString({ ...params })}`)
+}
+
+export function usageTimeseries(
+  params: UsageRangeParams & {
+    interval: UsageInterval
+    model?: string
+    channel_id?: number
+  },
+): Promise<UsageTimeseries> {
+  return apiFetch<UsageTimeseries>(`/api/usage/timeseries${queryString({ ...params })}`)
+}
+
+export interface UsageLogParams extends UsageRangeParams {
+  request_id?: string
+  model?: string
+  channel_id?: number
+  status?: "all" | "success" | "error"
+  page?: number
+  page_size?: number
+}
+
+export function usageLogs(params: UsageLogParams): Promise<Page<UsageLog>> {
+  return apiFetch<Page<UsageLog>>(`/api/usage/logs${queryString({ ...params })}`)
+}
+
+export function usageTotals(): Promise<PersonalTotals> {
+  return apiFetch<PersonalTotals>("/api/usage/totals")
+}
