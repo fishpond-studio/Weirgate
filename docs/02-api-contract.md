@@ -474,6 +474,10 @@ admin 添加渠道，渠道进入共享池。
 | `priority` | 可选，默认 0 |
 | `weight` | 可选，默认 0，范围 `[0, 1000]` |
 | `status` | 可选，默认 1 |
+| `auto_disable` | 可选；对象 `{enabled, threshold, latency_seconds, status_codes, keywords}`，见下 |
+| `proxy_url` | 可选；出站代理 URL，scheme 限 `http/https/socks5/socks5h`，≤2048 字符；凭据加密落库，**永不返回**（视图仅 `proxy_configured: bool`）。更新时缺省/null 保持、`""` 清除 |
+
+**自动禁用（`auto_disable`）**：`enabled` 开关；`threshold` 连续命中次数 `[1, 1000]`（默认 5）；`latency_seconds` 耗时阈值 `[0, 3600]`（0 表示不检查）；`status_codes` HTTP 状态码列表（≤50 项，100–599）；`keywords` 上游错误关键字列表（≤50 项，1–128 字符，不区分大小写）。任一条件命中即计一次失败，**连续** `threshold` 次后渠道自动停用（`status=2`），写 `channel.auto_disable` 审计（actor 为系统/NULL）；成功或未命中则清零计数。计数在 relay 进程内存中，重启清零；**恢复为手动**（重新启用渠道）。
 
 **创建成功后**：同一事务写 `channels` + `abilities` + `audit_logs`；提交后触发缓存重建。
 
@@ -517,13 +521,13 @@ admin。测试已保存渠道的连通性。
 
 #### POST /api/channels/fetch-models
 
-admin。代理上游模型目录，供渠道表单勾选模型。请求体 `{type, base_url, api_key}`（`api_key` 可为空，兼容无鉴权上游）；网关按协议拼接 `GET {base_url}/models` 并设置对应鉴权头，10 秒超时，响应体上限 1 MiB。**不跟随重定向**：net/http 会把鉴权头复制到重定向请求，跟随 302 等于把上游密钥交给跳转目标，故重定向一律按上游错误处理。
+admin。代理上游模型目录，供渠道表单勾选模型。请求体 `{type, base_url, api_key, proxy_url?, channel_id?}`（`api_key` 可为空，兼容无鉴权上游；传 `channel_id` 时空 `proxy_url`/`api_key` 回退到已存渠道的解密值，编辑态无需回显密钥）；网关按协议拼接 `GET {base_url}/models` 并设置对应鉴权头，10 秒超时，响应体上限 1 MiB。**不跟随重定向**（含代理 client）：net/http 会把鉴权头复制到重定向请求，跟随 302 等于把上游密钥交给跳转目标，故重定向一律按上游错误处理。
 
 **响应**：`{"success":true,"data":{"items":["gpt-4o",...]}}`（去重、字典序；Gemini 的 `models/` 前缀已剥离）。上游不可达或非 200 返回 502 `upstream_error`。
 
 #### POST /api/channels/test
 
-admin。**瞬态测活**：用未落库的渠道配置 `{type, base_url, api_key, model, prompt?}` 走一次真实 relay 探测，响应 shape 与 `POST /api/channels/:id/test` 相同。校验与创建一致（`api_key` ≥ 8，`model` 1–255）。不写 usage_logs、不落库。
+admin。**瞬态测活**：用未落库的渠道配置 `{type, base_url, api_key, model, prompt?, proxy_url?, channel_id?}` 走一次真实 relay 探测（`channel_id` 回退规则同上），响应 shape 与 `POST /api/channels/:id/test` 相同。校验与创建一致（`api_key` ≥ 8，`model` 1–255）。不写 usage_logs、不落库。
 
 #### GET /api/models
 
@@ -897,6 +901,24 @@ GET /api/usage/logs?start=...&end=...&request_id=...&model=gpt-4o&channel_id=2&s
 - `throughput_tps` = Σcompletion_tokens ÷ Σlatency_seconds（输出吞吐，含首字节等待）。
 - 无流量模型：`requests=0`，三个指标均为 `null`。面板状态阈值：≥99% 正常，≥95% 降级，<95% 异常。
 
+#### GET /api/usage/analysis（admin）
+
+```
+GET /api/usage/analysis?start=2026-11-01T00:00:00Z&end=2026-11-08T00:00:00Z
+```
+
+数据看板：选定时间段（≤90 天）的总览与按模型拆分。`total` / `items[]` 字段：`requests`、`prompt_tokens`、`completion_tokens`、`cache_read_tokens`、`cache_write_tokens`、`errors`、`avg_latency_ms`、`success_rate`、`throughput_tps`、`rpm`（requests ÷ 区间分钟数）、`tpm`（总 Token ÷ 区间分钟数）。无数据时速率指标为 `null`/0。分流饼图由前端基于 `items` 按 Token 或按请求计算占比。
+
+#### GET /api/usage/ranking
+
+```
+GET /api/usage/ranking?start=...&end=...&kind=model|user
+```
+
+登录用户可用。Token 消耗排行榜（按 prompt+completion 降序，LIMIT 50），时间段 ≤366 天。`kind=user` 时返回用户 ID 与名称，且受 `ranking.user_ranking_enabled` 控制：设为 0 时普通用户返回 403 `ranking_disabled`，**管理员始终可见**。`kind` 默认 `model`。响应 `items[]`：`rank`、`key`、`name`、`requests`、`prompt_tokens`、`completion_tokens`、`total_tokens`、`errors`。
+
+**缓存 Token 口径**：`cache_read_tokens` / `cache_write_tokens` 贯穿明细、汇总与分析。OpenAI `prompt_tokens_details.cached_tokens` 与 Gemini `cachedContentTokenCount` 计为缓存读（隐式缓存无写入）；Anthropic `cache_read_input_tokens` / `cache_creation_input_tokens` 分别计为读/写。同协议透传路径与转换路径口径一致。
+
 ### 5.7 审计日志（admin）
 
 ```
@@ -1026,3 +1048,4 @@ X-RateLimit-Reset: 1762300030
 | 2026-11-18 | M5：补充 `/api/usage/timeseries` 与 `/api/usage/logs` 的响应契约与排序规则；渠道列表 `health` 字段随健康快照落地；登记 M5 用量指标 |
 | 2026-11-22 | PR #7 评审修正：明确 `/api/usage/summary` 分组 `LIMIT 100` 截断口径（`total` 不受影响） |
 | 2026-11-25 | M6：渠道管理（含规则、`/api/models`）收紧为 admin 专属；新增 `POST /api/channels/fetch-models`、`POST /api/channels/test`（瞬态测活）、`GET /api/usage/totals`、`GET /api/model-stats`（12h 模型状态） |
+| 2026-11-25 | M6 PR-3：渠道 `auto_disable` 策略（连续失败 N 次自动停用、手动恢复）；用量全链路缓存 Token 计量；新增 `GET /api/usage/analysis`（admin 数据看板）与 `GET /api/usage/ranking`（双角色排行榜，用户榜可关）；渠道可选出站代理（http/https/socks5/socks5h，加密落库永不返回，探测端点支持 channel_id 回退） |

@@ -140,6 +140,13 @@ CREATE TABLE channels (
   priority      BIGINT NOT NULL DEFAULT 0,
   weight        INT NOT NULL DEFAULT 0,
   status        SMALLINT NOT NULL DEFAULT 1,
+  -- 0004：自动禁用策略（连续命中 N 次停用，手动恢复；计数在 relay 内存）
+  auto_disable_enabled         BOOLEAN NOT NULL DEFAULT false,
+  auto_disable_threshold       INT NOT NULL DEFAULT 5,
+  auto_disable_latency_seconds DOUBLE PRECISION NOT NULL DEFAULT 0,
+  auto_disable_status_codes    INT[] NOT NULL DEFAULT '{}',
+  auto_disable_keywords        TEXT[] NOT NULL DEFAULT '{}',
+  proxy_url_enc                BYTEA,                  -- 0004：出站代理 URL（AES-GCM 加密，NULL=直连）
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
 
@@ -245,6 +252,8 @@ CREATE TABLE usage_logs (
   is_stream         BOOLEAN NOT NULL DEFAULT false,
   prompt_tokens     INT NOT NULL DEFAULT 0,
   completion_tokens INT NOT NULL DEFAULT 0,
+  cache_read_tokens  INT NOT NULL DEFAULT 0,   -- 0004：缓存读（OpenAI cached_tokens / Anthropic cache_read / Gemini cachedContent）
+  cache_write_tokens INT NOT NULL DEFAULT 0,   -- 0004：缓存写（Anthropic cache_creation；隐式缓存协议为 0）
   status_code       INT NOT NULL,
   error_code        TEXT,
   end_reason        TEXT,
@@ -303,6 +312,8 @@ CREATE TABLE usage_hourly (
   requests          BIGINT NOT NULL DEFAULT 0,
   prompt_tokens     BIGINT NOT NULL DEFAULT 0,
   completion_tokens BIGINT NOT NULL DEFAULT 0,
+  cache_read_tokens  BIGINT NOT NULL DEFAULT 0,  -- 0004
+  cache_write_tokens BIGINT NOT NULL DEFAULT 0,  -- 0004
   errors            BIGINT NOT NULL DEFAULT 0,
   latency_sum_ms    BIGINT NOT NULL DEFAULT 0,
   latency_count     BIGINT NOT NULL DEFAULT 0,

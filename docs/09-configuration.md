@@ -134,6 +134,7 @@ CREATE TABLE settings (
 | `usage.batch_size` | int | `100` | ✅ | 用量批量写入的行数 |
 | `usage.flush_interval` | duration | `500ms` | ✅ | 用量刷新间隔 |
 | `usage.retain_days` | int | `90` | ✅ | 用量明细保留天数 |
+| `ranking.user_ranking_enabled` | int | `1` | ✅ | 用户排行榜对普通用户可见（0 关闭，管理员不受影响） |
 | `notify.error_rate_threshold` | float | `0.1` | ✅ | 错误率告警阈值 |
 | `notify.throttle_window` | duration | `5m` | ✅ | 告警去重窗口 |
 
@@ -206,6 +207,7 @@ func (m *Manager) Load(ctx context.Context) (*Settings, error) {
 | `non_stream_timeout` | `[10s, 3600s]` |
 | `stream_idle_timeout` | `[10s, 600s]` |
 | `usage.retain_days` | `[7, 365]` |
+| `ranking.user_ranking_enabled` | `{0, 1}` |
 | `usage.batch_size` | `[1, 1000]` |
 | `usage.flush_interval` | `[50ms, 10s]` |
 | `error_rate_threshold` | `(0, 1]` |
