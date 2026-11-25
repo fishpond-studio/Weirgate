@@ -43,13 +43,18 @@ func TestClientFor_ProxyUsedAndFailClosed(t *testing.T) {
 	assert.Same(t, client, r.clientFor(ch), "clients are cached per proxy URL")
 
 	resp, err := client.Get("http://upstream.example.com/v1/models")
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(t, err)
-	_ = resp.Body.Close()
 	assert.Equal(t, 1, proxied, "request must go through the proxy")
 
 	bad := &channel.Channel{ID: 2, ProxyURL: "ftp://127.0.0.1:21"}
 	badClient := r.clientFor(bad)
-	_, err = badClient.Get("http://upstream.example.com/")
+	badResp, err := badClient.Get("http://upstream.example.com/")
+	if badResp != nil {
+		_ = badResp.Body.Close()
+	}
 	assert.Error(t, err, "invalid proxy must fail closed, not fall back to direct")
 
 	direct := r.clientFor(&channel.Channel{ID: 3})
@@ -79,6 +84,9 @@ func TestClientFor_SOCKS5DialsProxy(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://upstream.example.com/", nil)
-	_, err = client.Do(req)
+	socksResp, err := client.Do(req)
+	if socksResp != nil {
+		_ = socksResp.Body.Close()
+	}
 	assert.Error(t, err, "SOCKS handshake with a closing peer must fail")
 }
