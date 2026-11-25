@@ -75,7 +75,7 @@ func (h *HealthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// StaticHandler serves the embedded Vue build, falling back to index.html
+// StaticHandler serves the embedded React build, falling back to index.html
 // for client-side routes.
 func StaticHandler(dist fs.FS) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

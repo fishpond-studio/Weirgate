@@ -1,7 +1,7 @@
-// Package webdist embeds the built Vue frontend.
+// Package webdist embeds the built React frontend.
 //
-// The build copies web/dist into assets/. The placeholder index.html keeps the
-// package compilable before the frontend exists.
+// make web copies web/dist into assets/. The committed .gitkeep keeps the
+// package compilable before the frontend is built.
 package webdist
 
 import (
