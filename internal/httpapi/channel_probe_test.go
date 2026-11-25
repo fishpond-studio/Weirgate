@@ -194,6 +194,35 @@ func TestFetchModels_ResolvesStoredProxyAndKey(t *testing.T) {
 	assert.Equal(t, "via-proxy", gjson.Get(resp.Body.String(), "data.items.0").String())
 }
 
+func TestChannelConnectivityTest_ResolvesStoredProxy(t *testing.T) {
+	t.Parallel()
+	h, store, _, sessions := newChannelHandlerFixture(t)
+	h.Decrypter = roundTripCipher{}
+	tester := &stubTester{result: relay.ChannelTestResult{OK: true}}
+	h.Tester = tester
+
+	keyEnc, err := roundTripCipher{}.Encrypt("sk-stored-12345678")
+	require.NoError(t, err)
+	proxyEnc, err := roundTripCipher{}.Encrypt("http://proxy.example.com:8080")
+	require.NoError(t, err)
+	rec, err := store.CreateChannel(context.Background(), channel.CreateParams{
+		OwnerID: 1, Name: "stored-proxy", Type: "openai", BaseURL: "http://up.example.com/v1",
+		KeyEncrypted: keyEnc, Models: []string{"m"},
+		Status: channel.StatusEnabled, ProxyURLEnc: proxyEnc,
+	})
+	require.NoError(t, err)
+	router, sid, csrf := adminRouter(t, h, sessions)
+
+	resp := probeRequest(t, router, sid, csrf, "/api/channels/"+strconv.FormatInt(rec.ID, 10)+"/test",
+		`{"model":"m","prompt":"ping"}`)
+
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+	require.NotNil(t, tester.lastChannel)
+	assert.Equal(t, "sk-stored-12345678", tester.lastChannel.APIKey)
+	assert.Equal(t, "http://proxy.example.com:8080", tester.lastChannel.ProxyURL,
+		"connectivity tests must route through the saved proxy")
+}
+
 type roundTripCipher struct{}
 
 func (roundTripCipher) Encrypt(plain string) ([]byte, error) { return []byte("enc:" + plain), nil }

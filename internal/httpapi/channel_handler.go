@@ -483,6 +483,14 @@ func (h *ChannelHandler) testConnectivity(w http.ResponseWriter, r *http.Request
 	}
 	ch := rec.AsChannel()
 	ch.APIKey = apiKey
+	if len(rec.ProxyURLEnc) > 0 {
+		proxyURL, err := h.Decrypter.Decrypt(rec.ProxyURLEnc)
+		if err != nil {
+			writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to decrypt channel proxy")
+			return
+		}
+		ch.ProxyURL = proxyURL
+	}
 
 	res := h.Tester.TestChannel(r.Context(), ch, req.Model, req.Prompt)
 	writeAdminOK(w, res)
