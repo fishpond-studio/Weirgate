@@ -14,6 +14,9 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	// Embed the IANA timezone database so time_window rules work on hosts
+	// without system zoneinfo (e.g. Windows).
+	_ "time/tzdata"
 
 	"github.com/fishpond-studio/Weirgate/internal/auth"
 	"github.com/fishpond-studio/Weirgate/internal/channel"
