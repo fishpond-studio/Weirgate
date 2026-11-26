@@ -1,0 +1,26 @@
+# Keep the build context small and secrets out of the image.
+.git
+.github
+.claude
+.vscode
+.DS_Store
+Makefile
+README.md
+docs/
+deploy/
+bin/
+data/
+
+# Env files (may contain real secrets)
+.env
+.env.*
+
+# Frontend build artifacts — rebuilt inside the image
+web/node_modules
+web/dist
+*.tsbuildinfo
+
+# Locally built panel assets; the image copies web-builder output instead.
+# .gitkeep stays so the embed directive always finds the assets dir.
+internal/webdist/assets/*
+!internal/webdist/assets/.gitkeep

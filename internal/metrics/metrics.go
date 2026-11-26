@@ -33,6 +33,7 @@ type Registry struct {
 	UsageFallback           prometheus.Counter
 	UsageAggregate          *prometheus.CounterVec
 	UsageSnapshotAge        prometheus.Gauge
+	DataDirWritable         prometheus.Gauge
 	NotifyTotal             *prometheus.CounterVec
 }
 
@@ -142,6 +143,11 @@ func New() *Registry {
 		Help: "Age of the usage_percent rule snapshot.",
 	})
 
+	r.DataDirWritable = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "weirgate_data_dir_writable",
+		Help: "Whether the usage fallback data dir is writable (1) or unusable (0), set by the startup probe.",
+	})
+
 	r.NotifyTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "weirgate_notify_total",
 		Help: "Notification deliveries by notifier and status.",
@@ -153,6 +159,7 @@ func New() *Registry {
 		r.ChannelCacheAge, r.ChannelRebuilds, r.SelectTotal, r.SelectNoChannel,
 		r.RuleFilter, r.RuleCooldownOpen, r.RuleConcurrencyInflight,
 		r.UsageRecords, r.UsageDropped, r.UsageFlush, r.UsageBatchSize, r.UsageFallback, r.UsageAggregate, r.UsageSnapshotAge,
+		r.DataDirWritable,
 		r.NotifyTotal,
 	)
 	return r
@@ -181,6 +188,16 @@ func (r *Registry) UsageAggregated(status string) {
 // SetUsageSnapshotAge updates the usage_percent snapshot age gauge.
 func (r *Registry) SetUsageSnapshotAge(seconds float64) {
 	r.UsageSnapshotAge.Set(seconds)
+}
+
+// SetDataDirWritable reports whether the usage fallback data dir passed the
+// startup writability probe; 0 must page — batches are lost on DB failure.
+func (r *Registry) SetDataDirWritable(writable bool) {
+	if writable {
+		r.DataDirWritable.Set(1)
+		return
+	}
+	r.DataDirWritable.Set(0)
 }
 
 // Handler returns the /metrics handler for this registry.

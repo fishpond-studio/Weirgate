@@ -135,6 +135,9 @@ func run() error {
 	})
 
 	dataDir := resolveDataDir(env.DataDir, logger)
+	// Expose the probe result so monitoring can alert on a lost fallback
+	// (§6.2): the error log alone is invisible without log infrastructure.
+	reg.SetDataDirWritable(dataDir != "")
 
 	aggregator := usage.NewAggregator(store, logger, reg, nil)
 	recorder := usage.NewRecorder(store, usage.RecorderOptions{
@@ -279,20 +282,52 @@ func run() error {
 	return nil
 }
 
-// resolveDataDir prefers the configured directory; when it cannot be created
-// (e.g. non-root local runs) it falls back to ./data so usage fallback still
-// works instead of silently losing batches.
+// resolveDataDir returns the directory usage batches fall back to, or "" when no
+// usable location exists.
+//
+// The two failure modes are treated differently on purpose. A dir that cannot be
+// created (the default /var/lib/weirgate on a non-root workstation) falls back to
+// ./data, which is still durable for the process. A dir that exists but is not
+// writable is a mis-owned mount: in a container ./data resolves inside the
+// image's writable layer (distroless sets WORKDIR /home/nonroot), so batches
+// would look saved and then vanish on the next recreate. That is worse than no
+// fallback, so it is reported as an error and the fallback is disabled.
 func resolveDataDir(dir string, logger *slog.Logger) string {
-	if err := os.MkdirAll(dir, 0o755); err == nil {
-		return dir
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		fallback := "data"
+		if ferr := os.MkdirAll(fallback, 0o755); ferr != nil {
+			logger.Error("no usable data dir, usage fallback disabled",
+				"configured", dir, "err", err, "fallback_err", ferr)
+			return ""
+		}
+		if !dirWritable(fallback) {
+			logger.Error("no usable data dir, usage fallback disabled",
+				"configured", dir, "err", err, "fallback", fallback)
+			return ""
+		}
+		logger.Warn("data dir not creatable, using ./data", "configured", dir, "err", err)
+		return fallback
 	}
-	fallback := "data"
-	if err := os.MkdirAll(fallback, 0o755); err != nil {
-		logger.Error("no usable data dir, usage fallback disabled", "configured", dir, "err", err)
+	if !dirWritable(dir) {
+		logger.Error("data dir not writable, usage fallback disabled",
+			"configured", dir,
+			"hint", "chown the mount to the runtime uid (65532 for distroless nonroot); "+
+				"see docs/11-deployment.md §2.2")
 		return ""
 	}
-	logger.Warn("data dir not writable, using ./data", "configured", dir)
-	return fallback
+	return dir
+}
+
+// dirWritable reports whether the current user can create files in dir,
+// catching ownership problems MkdirAll ignores on existing directories.
+func dirWritable(dir string) bool {
+	f, err := os.CreateTemp(dir, ".weirgate-writable-*")
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	_ = os.Remove(f.Name())
+	return true
 }
 
 // staticHandler serves the embedded frontend build when present.

@@ -8,7 +8,9 @@ M1 起，本地跑网关需要 PostgreSQL 16+ 和 Redis 7+。
 docker compose -f deploy/docker-compose.dev.yml up -d
 ```
 
-（compose 文件随 M7 的部署章节一起完善；M1 阶段可先手动起容器。）
+[deploy/docker-compose.dev.yml](../deploy/docker-compose.dev.yml) 只起 PostgreSQL + Redis（网关本身仍用 `make run` 跑在宿主机）：端口只绑 `127.0.0.1`，凭据与 `.env.local.example` 一致，无需额外配置。整套部署用的 compose（gateway + PG + Redis）见 [11-deployment.md](11-deployment.md)。
+
+也可以手动起容器：
 
 ```bash
 docker run -d --name weirgate-pg -p 5432:5432 \
