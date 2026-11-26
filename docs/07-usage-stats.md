@@ -405,9 +405,11 @@ func (m *PartitionManager) Run(ctx context.Context) {
 | `weirgate_usage_fallback_file_total` | Counter | 落盘兜底次数 |
 | `weirgate_usage_aggregate_total` | Counter | 预聚合任务次数（按成功/失败分） |
 | `weirgate_usage_snapshot_age_seconds` | Gauge | `usage_percent` 快照年龄 |
+| `weirgate_data_dir_writable` | Gauge | 数据目录是否可写（1/0，启动写探测置位） |
 
 **告警阈值**：
 
+- `data_dir_writable == 0` → 数据目录不可用，落盘兜底已失效（Critical；此时 `fallback_file_total` 不会动，必须靠这条发现）
 - `usage_dropped_total > 0` 持续 5 分钟 → channel 容量不足或 DB 太慢
 - `usage_batch_flush_total{status="error"} > 0` → DB 写入有问题
 - `usage_fallback_file_total > 0` → 已进入降级模式
@@ -460,3 +462,4 @@ func (m *PartitionManager) Run(ctx context.Context) {
 | 2026-11-23 | PR #7 二轮评审修正：写入幂等化（迁移 0003 唯一索引 + `ON CONFLICT DO NOTHING`，恢复计数以 `RowsAffected` 为准）；DEFAULT 分区按行过期；聚合失败保留 fallback 文件；停机等活跃 handler 排空后再停 recorder |
 | 2026-11-24 | PR #7 三轮评审修正：迁移 0003 建索引前先清理存量重复（保留最小 id）；批内去重改按冲突键 `(request_id, created_at)`（微秒精度） |
 | 2026-11-24 | PR #7 四轮评审修正：用户级 timeseries 独占检查把 NULL 渠道按 `coalesce(channel_id,0)` 归组（与小时聚合同口径），杜绝他人无渠道流量泄漏；聚合增加失败水位线 + 启动缺口探测（`UsageHourlyGapStart`），修复超两小时故障 / 跨重启留下的小时桶永久空洞 |
+| 2026-11-27 | PR #13 复审修正：新增 `weirgate_data_dir_writable` gauge（启动写探测置位）与对应 Critical 告警阈值——数据目录不可用时 `fallback_file_total` 恒为 0，原有告警覆盖不到该场景 |
