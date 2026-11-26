@@ -6,3 +6,4 @@ web/node_modules/
 *.tsbuildinfo
 internal/webdist/assets/*
 !internal/webdist/assets/.gitkeep
+deploy/.env

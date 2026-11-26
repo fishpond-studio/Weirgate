@@ -1,0 +1,92 @@
+# Weirgate production stack: gateway + PostgreSQL + Redis on a single host.
+#
+# Usage:
+#   cp .env.example .env   # fill in real values (keep it out of git)
+#   docker compose build   # or: docker compose up -d --build
+#   docker compose up -d
+#
+# The gateway binds to 127.0.0.1 only — put nginx/Caddy in front for TLS.
+# See docs/11-deployment.md for the full deployment guide.
+
+name: weirgate
+
+services:
+  weirgate:
+    build:
+      context: ..
+      args:
+        VERSION: ${VERSION:-dev}
+    image: weirgate:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      WEIRGATE_HTTP_ADDR: ":8080"
+      WEIRGATE_PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?set PUBLIC_BASE_URL in deploy/.env}
+      WEIRGATE_TRUST_PROXY: ${TRUST_PROXY:-true}
+      WEIRGATE_DB_DSN: postgres://weirgate:${PG_PASSWORD:?set PG_PASSWORD in deploy/.env}@postgres:5432/weirgate?sslmode=disable
+      WEIRGATE_REDIS_ADDR: redis:6379
+      WEIRGATE_REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      WEIRGATE_REDIS_DB: ${REDIS_DB:-0}
+      WEIRGATE_ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set ENCRYPTION_KEY in deploy/.env (openssl rand -hex 32)}
+      WEIRGATE_SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET in deploy/.env (openssl rand -hex 32)}
+      WEIRGATE_OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:?set OIDC_ISSUER_URL in deploy/.env}
+      WEIRGATE_OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:?set OIDC_CLIENT_ID in deploy/.env}
+      WEIRGATE_OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:?set OIDC_CLIENT_SECRET in deploy/.env}
+      WEIRGATE_OIDC_REDIRECT_URL: ${PUBLIC_BASE_URL}/api/auth/callback
+      WEIRGATE_OIDC_SCOPES: ${OIDC_SCOPES:-openid profile email}
+      WEIRGATE_BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:?set BOOTSTRAP_ADMIN_EMAIL in deploy/.env}
+      WEIRGATE_LOG_LEVEL: ${LOG_LEVEL:-info}
+      WEIRGATE_LOG_FORMAT: ${LOG_FORMAT:-json}
+      WEIRGATE_DATA_DIR: /var/lib/weirgate
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Named volume (not a bind mount): seeded from the image with nonroot
+    # ownership, so the distroless user can write usage fallback files.
+    volumes:
+      - weirgatedata:/var/lib/weirgate
+    healthcheck:
+      # distroless has no curl; the binary probes its own /health endpoint.
+      test: ["CMD", "/weirgate", "-health-check"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    # Covers graceful shutdown: srv.Shutdown 25s + two 5s drain graces.
+    stop_grace_period: 40s
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: weirgate
+      POSTGRES_USER: weirgate
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?set PG_PASSWORD in deploy/.env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U weirgate -d weirgate"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Empty REDIS_PASSWORD means no auth — acceptable only inside the compose network.
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-}", "--appendonly", "yes"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"${REDIS_PASSWORD:-}\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pgdata:
+  redisdata:
+  weirgatedata:
