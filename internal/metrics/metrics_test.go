@@ -29,8 +29,29 @@ func TestHandler_ExposesRegisteredCollectors(t *testing.T) {
 		"weirgate_auth_token_total",
 		"weirgate_channel_cache_age_seconds",
 		"weirgate_usage_records_total",
+		"weirgate_data_dir_writable",
 	} {
 		assert.Contains(t, body, name)
+	}
+}
+
+func TestSetDataDirWritable(t *testing.T) {
+	for _, tt := range []struct {
+		writable bool
+		expect   string
+	}{
+		{true, "weirgate_data_dir_writable 1"},
+		{false, "weirgate_data_dir_writable 0"},
+	} {
+		t.Run(tt.expect, func(t *testing.T) {
+			r := New()
+			r.SetDataDirWritable(tt.writable)
+
+			rec := httptest.NewRecorder()
+			r.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+
+			assert.Contains(t, rec.Body.String(), tt.expect)
+		})
 	}
 }
 

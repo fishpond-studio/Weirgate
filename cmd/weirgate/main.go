@@ -135,6 +135,9 @@ func run() error {
 	})
 
 	dataDir := resolveDataDir(env.DataDir, logger)
+	// Expose the probe result so monitoring can alert on a lost fallback
+	// (§6.2): the error log alone is invisible without log infrastructure.
+	reg.SetDataDirWritable(dataDir != "")
 
 	aggregator := usage.NewAggregator(store, logger, reg, nil)
 	recorder := usage.NewRecorder(store, usage.RecorderOptions{
