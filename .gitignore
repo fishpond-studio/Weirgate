@@ -7,3 +7,5 @@ web/node_modules/
 internal/webdist/assets/*
 !internal/webdist/assets/.gitkeep
 deploy/.env
+deploy/data/
+deploy/data-dev/

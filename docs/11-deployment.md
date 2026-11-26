@@ -149,6 +149,7 @@ ENTRYPOINT ["/weirgate"]
 ```bash
 cd deploy
 cp .env.example .env      # 填写 PUBLIC_BASE_URL、PG_PASSWORD、密钥与 OIDC 配置
+mkdir -p data/weirgate && sudo chown 65532:65532 data/weirgate   # 一次性初始化
 docker compose build      # 构建镜像（VERSION 构建参数可注入版本号）
 docker compose up -d
 curl http://127.0.0.1:8080/health
@@ -160,7 +161,9 @@ curl http://127.0.0.1:8080/health
 - `stop_grace_period: 40s` 配合优雅关闭（覆盖 Shutdown 25s + 两段排空宽限各 5s）
 - `sslmode=disable` 仅因为同一 docker 网络内
 - 没有独立前端容器：前端已经嵌入 Go 二进制
-- 数据目录用**命名卷** `weirgatedata:/var/lib/weirgate` 而不是 bind mount：命名卷首次挂载会从镜像继承 nonroot(65532) 属主，bind mount 则是宿主机 root 属主、容器内写不进去，用量落盘兜底会失效
+- 存储**直接映射宿主机目录**（不使用 docker volumes）：`deploy/data/{weirgate,postgres,redis}`，开发栈用 `deploy/data-dev/`，两者均已被 gitignore；备份 = 备份宿主机目录，重置 = 删目录
+- 属主处理：PG/Redis 官方镜像 entrypoint 首启会自动 chown 自己的数据目录；gateway 是 distroless nonroot(65532) 且无 shell，**不能**自行 chown，首次启动前必须执行 `mkdir -p data/weirgate && sudo chown 65532:65532 data/weirgate`，否则用量落盘兜底写不进去（网关仍会运行，但降级为无兜底并打 error 日志）
+- SELinux 启用的主机（RHEL/Fedora 系）给挂载路径加 `:z` 后缀
 - 必填变量用 `${VAR:?}` 语法，缺失时 compose 直接报错，避免带着空密钥启动
 - 健康检查：gateway 用 `/weirgate -health-check`（distroless 无 curl）；Redis 的 healthcheck 带密码探测，`REDIS_PASSWORD` 为空时等价于无认证 ping
 - `depends_on` 等 postgres/redis 都 healthy 才启动 gateway，首次部署时迁移自动执行
@@ -530,4 +533,4 @@ pg_restore -h host -U weirgate -d weirgate_restored -Fc /backup/weirgate-2026110
 | 2026-11-23 | PR #7 二轮评审修正：优雅关闭先等活跃 handler 排空（有界宽限 5s）再停用量 Recorder，避免尾部请求用量丢失 |
 | 2026-11-24 | PR #7 三轮评审修正：活跃请求改用显式计数器 `activeTracker`；排空宽限到期后 `srv.Close` 强制断连并二次排空；`stop_grace_period` 提到 40s、`TimeoutStopSec` 提到 45 |
 | 2026-11-25 | M6 选型：前端由 Vue3 改为 React 19 + shadcn/ui；嵌入路径修正为 `internal/webdist/assets/`（与代码一致）；未构建前端时返回占位页而非 404 |
-| 2026-11-27 | M7 部署：落地根目录 `Dockerfile`/`.dockerignore`、`deploy/docker-compose.yml`、`deploy/docker-compose.dev.yml`、`deploy/.env.example`；文档片段与实现同步（迁移已 go:embed 无需 COPY、Go 钉 1.26.11、BUILDPLATFORM 交叉编译、数据目录改命名卷并预建 nonroot 属主） |
+| 2026-11-27 | M7 部署：落地根目录 `Dockerfile`/`.dockerignore`、`deploy/docker-compose.yml`、`deploy/docker-compose.dev.yml`、`deploy/.env.example`；文档片段与实现同步（迁移已 go:embed 无需 COPY、Go 钉 1.26.11、BUILDPLATFORM 交叉编译、存储直接映射宿主机目录 `deploy/data/`，gateway 数据目录需一次性 `chown 65532`） |

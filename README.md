@@ -199,9 +199,12 @@ docker compose -f deploy/docker-compose.dev.yml up -d
 # 整套部署：gateway + PostgreSQL + Redis（单机生产形态）
 cd deploy
 cp .env.example .env        # 填写 PUBLIC_BASE_URL、数据库密码、密钥与 OIDC 配置
+mkdir -p data/weirgate && sudo chown 65532:65532 data/weirgate   # 一次性初始化（网关以 nonroot 运行）
 docker compose up -d --build
 curl http://127.0.0.1:8080/health
 ```
+
+数据直接落在宿主机 `deploy/data/`（开发栈为 `deploy/data-dev/`），不使用 docker volumes。
 
 镜像为多阶段构建：React 面板 → 嵌入 Go 二进制（迁移同样内嵌）→ distroless nonroot 运行时；端口只绑 `127.0.0.1`，由 nginx/Caddy 做 TLS 终止。构建、备份、升级细节见 [docs/11-deployment.md](docs/11-deployment.md)。
 

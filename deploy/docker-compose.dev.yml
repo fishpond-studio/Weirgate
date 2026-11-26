@@ -8,8 +8,10 @@
 #   WEIRGATE_DB_DSN=postgres://weirgate:weirgate@localhost:5432/weirgate?sslmode=disable
 #   WEIRGATE_REDIS_ADDR=localhost:6379
 #
-# Ports bind to 127.0.0.1 only. The project name is separate from the
-# production stack so both can coexist without sharing volumes.
+# Ports bind to 127.0.0.1 only. Data lives in host directories under
+# deploy/data-dev/ (gitignored; delete the directory for a full reset).
+# The project name is separate from the production stack so both can
+# coexist without sharing host data directories.
 
 name: weirgate-dev
 
@@ -23,7 +25,7 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      - ./data-dev/postgres:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U weirgate -d weirgate"]
       interval: 10s
@@ -36,13 +38,9 @@ services:
     ports:
       - "127.0.0.1:6379:6379"
     volumes:
-      - redisdata:/data
+      - ./data-dev/redis:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
-
-volumes:
-  pgdata:
-  redisdata:
