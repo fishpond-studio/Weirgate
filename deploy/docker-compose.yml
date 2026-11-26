@@ -83,6 +83,9 @@ services:
     volumes:
       - ./data/redis:/data
     healthcheck:
+      # With an empty REDIS_PASSWORD, redis-cli logs an AUTH complaint on stderr
+      # but still runs PING and prints PONG on stdout, so the probe passes both
+      # with and without a password.
       test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"${REDIS_PASSWORD:-}\" ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
