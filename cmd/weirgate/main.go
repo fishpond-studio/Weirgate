@@ -280,10 +280,13 @@ func run() error {
 }
 
 // resolveDataDir prefers the configured directory; when it cannot be created
-// (e.g. non-root local runs) it falls back to ./data so usage fallback still
-// works instead of silently losing batches.
+// or written to (e.g. non-root local runs, or a bind mount owned by another
+// user) it falls back to ./data so usage fallback still works instead of
+// silently losing batches. MkdirAll reports success for an existing directory
+// regardless of permissions, so writability is probed explicitly: a mis-owned
+// mount must surface at startup, not at the first fallback write.
 func resolveDataDir(dir string, logger *slog.Logger) string {
-	if err := os.MkdirAll(dir, 0o755); err == nil {
+	if err := os.MkdirAll(dir, 0o755); err == nil && dirWritable(dir) {
 		return dir
 	}
 	fallback := "data"
@@ -291,8 +294,24 @@ func resolveDataDir(dir string, logger *slog.Logger) string {
 		logger.Error("no usable data dir, usage fallback disabled", "configured", dir, "err", err)
 		return ""
 	}
+	if !dirWritable(fallback) {
+		logger.Error("no usable data dir, usage fallback disabled", "configured", dir, "fallback", fallback)
+		return ""
+	}
 	logger.Warn("data dir not writable, using ./data", "configured", dir)
 	return fallback
+}
+
+// dirWritable reports whether the current user can create files in dir,
+// catching ownership problems MkdirAll ignores on existing directories.
+func dirWritable(dir string) bool {
+	f, err := os.CreateTemp(dir, ".weirgate-writable-*")
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	_ = os.Remove(f.Name())
+	return true
 }
 
 // staticHandler serves the embedded frontend build when present.
