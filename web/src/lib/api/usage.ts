@@ -2,6 +2,8 @@ import { apiFetch, queryString } from "./client"
 import type {
   Page,
   PersonalTotals,
+  UsageAnalysis,
+  UsageRanking,
   UsageGroupBy,
   UsageInterval,
   UsageLog,
@@ -46,4 +48,14 @@ export function usageLogs(params: UsageLogParams): Promise<Page<UsageLog>> {
 
 export function usageTotals(): Promise<PersonalTotals> {
   return apiFetch<PersonalTotals>("/api/usage/totals")
+}
+
+export function usageAnalysis(params: { start: string; end: string }): Promise<UsageAnalysis> {
+  return apiFetch<UsageAnalysis>(`/api/usage/analysis${queryString({ ...params })}`)
+}
+
+export function usageRanking(
+  params: { start: string; end: string; kind?: "model" | "user" },
+): Promise<UsageRanking> {
+  return apiFetch<UsageRanking>(`/api/usage/ranking${queryString({ ...params })}`)
 }

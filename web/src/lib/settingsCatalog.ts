@@ -216,6 +216,20 @@ export const SETTING_GROUPS: SettingGroup[] = [
       },
     ],
   },
+  {
+    title: "排行榜",
+    items: [
+      {
+        key: "ranking.user_ranking_enabled",
+        label: "用户排行榜可见",
+        kind: "int",
+        min: 0,
+        max: 1,
+        hint: "1 开启 · 0 关闭（仅影响普通用户，管理员始终可见）",
+        default: "1",
+      },
+    ],
+  },
 ]
 
 const UNIT_MS: Record<string, number> = {

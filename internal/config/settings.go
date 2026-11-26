@@ -53,6 +53,10 @@ type Settings struct {
 		FlushInterval Duration `json:"flush_interval"`
 		RetainDays    int      `json:"retain_days"`
 	} `json:"usage"`
+
+	Ranking struct {
+		UserRankingEnabled int `json:"user_ranking_enabled"`
+	} `json:"ranking"`
 }
 
 // Duration is a time.Duration that marshals as a Go duration string ("30s").
@@ -102,6 +106,7 @@ func DefaultSettings() Settings {
 	s.Usage.BatchSize = 100
 	s.Usage.FlushInterval = Duration(500 * time.Millisecond)
 	s.Usage.RetainDays = 90
+	s.Ranking.UserRankingEnabled = 1
 	return s
 }
 
@@ -165,6 +170,9 @@ func (s *Settings) Validate() error {
 	}
 	if s.Usage.RetainDays < 7 || s.Usage.RetainDays > 365 {
 		return errors.New("usage.retain_days must be between 7 and 365")
+	}
+	if s.Ranking.UserRankingEnabled != 0 && s.Ranking.UserRankingEnabled != 1 {
+		return errors.New("ranking.user_ranking_enabled must be 0 or 1")
 	}
 	return nil
 }
@@ -270,6 +278,7 @@ func settingTargets(s *Settings) map[string]any {
 		"usage.batch_size":                  &s.Usage.BatchSize,
 		"usage.flush_interval":              &s.Usage.FlushInterval,
 		"usage.retain_days":                 &s.Usage.RetainDays,
+		"ranking.user_ranking_enabled":      &s.Ranking.UserRankingEnabled,
 	}
 }
 

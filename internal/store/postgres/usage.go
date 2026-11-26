@@ -17,17 +17,20 @@ const usageErrorPredicate = `(end_reason IS DISTINCT FROM 'client_gone' AND (sta
 
 const usageInsertColumns = `(request_id, user_id, token_id, channel_id, entry_protocol, kind,
   model, upstream_model, is_stream, prompt_tokens, completion_tokens,
+  cache_read_tokens, cache_write_tokens,
   status_code, error_code, end_reason, latency_ms, first_token_ms,
   retry_count, upstream_error, created_at)`
+
+const usageInsertFieldCount = 21
 
 // usageInsertArgs flattens records into one argument list, mapping optional
 // fields to NULL so averages are not skewed by zero placeholders.
 func usageInsertArgs(records []usage.Record, startParam int) ([]any, string) {
-	args := make([]any, 0, len(records)*19)
+	args := make([]any, 0, len(records)*usageInsertFieldCount)
 	var rows []string
 	for i, rec := range records {
-		base := startParam + i*19
-		placeholders := make([]string, 19)
+		base := startParam + i*usageInsertFieldCount
+		placeholders := make([]string, usageInsertFieldCount)
 		for j := range placeholders {
 			placeholders[j] = fmt.Sprintf("$%d", base+j)
 		}
@@ -41,6 +44,7 @@ func usageInsertArgs(records []usage.Record, startParam int) ([]any, string) {
 			rec.RequestID, rec.UserID, nullInt64(rec.TokenID), nullInt64(rec.ChannelID),
 			rec.EntryProtocol, rec.Kind, rec.Model, nullString(rec.UpstreamModel),
 			rec.IsStream, rec.PromptTokens, rec.CompletionTokens,
+			rec.CacheReadTokens, rec.CacheWriteTokens,
 			rec.StatusCode, nullString(rec.ErrorCode), nullString(rec.EndReason),
 			rec.LatencyMs, firstToken, rec.RetryCount, nullString(rec.UpstreamError),
 			rec.CreatedAt.UTC(),
@@ -120,7 +124,8 @@ func (s *Store) AggregateUsageHourly(ctx context.Context, from, to time.Time) er
 	q := `
 INSERT INTO usage_hourly (
   bucket, model, channel_id, entry_protocol, kind,
-  requests, prompt_tokens, completion_tokens, errors, latency_sum_ms, latency_count
+  requests, prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens,
+  errors, latency_sum_ms, latency_count
 )
 SELECT
   date_trunc('hour', created_at, 'UTC') AS bucket,
@@ -128,6 +133,8 @@ SELECT
   count(*),
   coalesce(sum(prompt_tokens), 0),
   coalesce(sum(completion_tokens), 0),
+  coalesce(sum(cache_read_tokens), 0),
+  coalesce(sum(cache_write_tokens), 0),
   count(*) FILTER (WHERE ` + usageErrorPredicate + `),
   coalesce(sum(latency_ms), 0),
   count(latency_ms)
@@ -138,6 +145,8 @@ ON CONFLICT (bucket, model, channel_id, entry_protocol, kind) DO UPDATE SET
   requests          = EXCLUDED.requests,
   prompt_tokens     = EXCLUDED.prompt_tokens,
   completion_tokens = EXCLUDED.completion_tokens,
+  cache_read_tokens = EXCLUDED.cache_read_tokens,
+  cache_write_tokens = EXCLUDED.cache_write_tokens,
   errors            = EXCLUDED.errors,
   latency_sum_ms    = EXCLUDED.latency_sum_ms,
   latency_count     = EXCLUDED.latency_count`
@@ -241,6 +250,7 @@ func scanUsageLog(scan func(dest ...any) error) (usage.Log, error) {
 		&row.ID, &row.RequestID, &row.UserID, &tokenID, &channelID,
 		&row.EntryProtocol, &row.Kind, &row.Model, &upstreamModel,
 		&row.IsStream, &row.PromptTokens, &row.CompletionTokens,
+		&row.CacheReadTokens, &row.CacheWriteTokens,
 		&row.StatusCode, &errorCode, &endReason, &latencyMs, &firstTokenMs,
 		&row.RetryCount, &upstreamError, &row.CreatedAt,
 	)

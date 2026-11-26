@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/fishpond-studio/Weirgate/internal/auth"
+	"github.com/fishpond-studio/Weirgate/internal/config"
 	"github.com/fishpond-studio/Weirgate/internal/usage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,6 +27,9 @@ type captureUsageStore struct {
 	totals       *usage.PersonalTotals
 	totalsUserID int64
 	modelStats   []usage.ModelStat
+	analysis     *usage.AnalysisResult
+	ranking      []usage.RankingRow
+	rankingKind  string
 }
 
 func (c *captureUsageStore) UsageSummary(_ context.Context, q usage.SummaryQuery) (*usage.SummaryResult, error) {
@@ -59,6 +63,18 @@ func (c *captureUsageStore) UsagePersonalTotals(_ context.Context, userID int64,
 
 func (c *captureUsageStore) ModelStats(_ context.Context, _ time.Time) ([]usage.ModelStat, error) {
 	return c.modelStats, nil
+}
+
+func (c *captureUsageStore) UsageAnalysis(_ context.Context, _, _ time.Time) (*usage.AnalysisResult, error) {
+	if c.analysis != nil {
+		return c.analysis, nil
+	}
+	return &usage.AnalysisResult{}, nil
+}
+
+func (c *captureUsageStore) UsageRanking(_ context.Context, _, _ time.Time, kind string) ([]usage.RankingRow, error) {
+	c.rankingKind = kind
+	return c.ranking, nil
 }
 
 func usageRequest(t *testing.T, h *UsageHandler, user *auth.User, target string) *httptest.ResponseRecorder {
@@ -249,4 +265,71 @@ func TestModelStats_MergesCatalogAndComputesRates(t *testing.T) {
 	assert.True(t, items[1].Get("success_rate").Value() == nil)
 	assert.True(t, items[1].Get("avg_latency_ms").Value() == nil)
 	assert.True(t, items[1].Get("throughput_tps").Value() == nil)
+}
+
+func TestUsageAnalysis_AdminOnlyAndDerivedMetrics(t *testing.T) {
+	t.Parallel()
+	store := &captureUsageStore{analysis: &usage.AnalysisResult{
+		Total: usage.AnalysisRow{Requests: 120, PromptTokens: 600, CompletionTokens: 300,
+			CacheReadTokens: 40, CacheWriteTokens: 10, Errors: 6, LatencySumMs: 60000, LatencyCount: 120},
+		Items: []usage.AnalysisRow{{Key: "gpt-4o", Requests: 120, PromptTokens: 600, CompletionTokens: 300,
+			LatencySumMs: 60000, LatencyCount: 120}},
+	}}
+	h := &UsageHandler{Usage: store}
+	admin := &auth.User{ID: 1, Role: auth.RoleAdmin}
+	user := &auth.User{ID: 2, Role: auth.RoleUser}
+	target := "/api/usage/analysis?start=2026-11-01T00:00:00Z&end=2026-11-01T02:00:00Z"
+
+	rec := usageRequest(t, h, user, target)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+
+	rec = usageRequest(t, h, admin, target)
+	require.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	total := gjson.Get(body, "data.total")
+	assert.InDelta(t, 1.0, total.Get("rpm").Float(), 1e-9, "120 requests / 120 minutes")
+	assert.InDelta(t, 7.5, total.Get("tpm").Float(), 1e-9, "900 tokens / 120 minutes")
+	assert.InDelta(t, 0.95, total.Get("success_rate").Float(), 1e-9)
+	assert.InDelta(t, 500.0, total.Get("avg_latency_ms").Float(), 1e-9)
+	assert.InDelta(t, 5.0, total.Get("throughput_tps").Float(), 1e-9, "300 tokens / 60s")
+	assert.Equal(t, int64(40), total.Get("cache_read_tokens").Int())
+	assert.Equal(t, int64(10), total.Get("cache_write_tokens").Int())
+	assert.Equal(t, "gpt-4o", gjson.Get(body, "data.items.0.key").String())
+}
+
+func TestUsageRanking_KindValidationAndUserGate(t *testing.T) {
+	t.Parallel()
+	store := &captureUsageStore{ranking: []usage.RankingRow{
+		{Key: "2", Name: "Bob", Requests: 5, PromptTokens: 100, CompletionTokens: 50},
+	}}
+	off := &config.Settings{}
+	off.Ranking.UserRankingEnabled = 0
+	on := &config.Settings{}
+	on.Ranking.UserRankingEnabled = 1
+
+	h := &UsageHandler{Usage: store, Settings: func() *config.Settings { return off }}
+	user := &auth.User{ID: 2, Role: auth.RoleUser}
+	admin := &auth.User{ID: 1, Role: auth.RoleAdmin}
+	target := "/api/usage/ranking?start=2026-11-01T00:00:00Z&end=2026-11-02T00:00:00Z&kind=user"
+
+	rec := usageRequest(t, h, user, target)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Equal(t, "ranking_disabled", gjson.Get(rec.Body.String(), "error.code").String())
+
+	rec = usageRequest(t, h, admin, target)
+	require.Equal(t, http.StatusOK, rec.Code, "admins bypass the gate")
+	assert.Equal(t, "Bob", gjson.Get(rec.Body.String(), "data.items.0.name").String())
+	assert.Equal(t, int64(150), gjson.Get(rec.Body.String(), "data.items.0.total_tokens").Int())
+	assert.Equal(t, int64(1), gjson.Get(rec.Body.String(), "data.items.0.rank").Int())
+
+	h.Settings = func() *config.Settings { return on }
+	rec = usageRequest(t, h, user, target)
+	assert.Equal(t, http.StatusOK, rec.Code)
+
+	rec = usageRequest(t, h, user, "/api/usage/ranking?start=2026-11-01T00:00:00Z&end=2026-11-02T00:00:00Z&kind=bogus")
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+
+	rec = usageRequest(t, h, user, "/api/usage/ranking?start=2026-11-01T00:00:00Z&end=2026-11-02T00:00:00Z")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "model", store.rankingKind, "kind defaults to model")
 }

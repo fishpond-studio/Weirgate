@@ -174,11 +174,13 @@ func run() error {
 	go func() { defer close(recorderDone); recorder.Run(recorderCtx) }()
 
 	rly := relay.New(relay.Config{
-		Cache:    channelCache.Get,
-		Settings: settings.Get,
-		Rules:    relay.NewRuleEngineAdapter(ruleEngine),
-		Recorder: usage.RelayRecorder{Recorder: recorder},
-		Logger:   logger,
+		Cache:       channelCache.Get,
+		Settings:    settings.Get,
+		Rules:       relay.NewRuleEngineAdapter(ruleEngine),
+		Recorder:    usage.RelayRecorder{Recorder: recorder},
+		Logger:      logger,
+		Disabler:    store,
+		NotifyCache: channelCache.NotifyChange,
 	})
 
 	handler := httpapi.NewRouter(httpapi.RouterConfig{
@@ -209,7 +211,7 @@ func run() error {
 			Channels: store,
 			Cache:    channelCache,
 		},
-		Usage:             &httpapi.UsageHandler{Usage: store, Models: store},
+		Usage:             &httpapi.UsageHandler{Usage: store, Models: store, Settings: settings.Get},
 		Token:             &httpapi.TokenHandler{Tokens: store},
 		User:              &httpapi.UserHandler{Users: store},
 		Setting:           &httpapi.SettingsHandler{Settings: store, Config: settings},

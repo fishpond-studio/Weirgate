@@ -116,7 +116,7 @@ func (r *Relay) executeChatAttempt(
 		timedOut.Store(true)
 		cancelUpstream()
 	})
-	resp, err := r.httpClient.Do(upReq)
+	resp, err := r.clientFor(ch).Do(upReq)
 	fbTimer.Stop()
 	if err != nil {
 		gwErr := classifyTransportError(err, clientCtx.Err() != nil, timedOut.Load())
@@ -358,7 +358,7 @@ func (r *Relay) executeEmbeddingAttempt(
 		timedOut.Store(true)
 		cancelUpstream()
 	})
-	resp, err := r.httpClient.Do(upReq)
+	resp, err := r.clientFor(ch).Do(upReq)
 	fbTimer.Stop()
 	if err != nil {
 		gwErr := classifyTransportError(err, clientCtx.Err() != nil, timedOut.Load())

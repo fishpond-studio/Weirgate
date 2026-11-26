@@ -78,6 +78,9 @@ type Channel struct {
 	Priority     int64
 	Weight       int
 	Status       int
+	AutoDisable  AutoDisable
+	ProxyURLEnc  []byte // stored ciphertext
+	ProxyURL     string // decrypted; empty means direct
 	Rules        []Rule
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
