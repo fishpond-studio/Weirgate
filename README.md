@@ -190,6 +190,21 @@ curl http://localhost:8080/health
 
 > 本地 `-race` 需要 CGO 与 C 编译器（Windows 上装 MinGW-w64）。没有时跑 `make test`，CI 在 Linux 上始终跑 `-race`。
 
+## Docker 部署
+
+```bash
+# 本地开发：只起 PostgreSQL + Redis（凭据与 .env.local.example 一致），网关仍跑在宿主机
+docker compose -f deploy/docker-compose.dev.yml up -d
+
+# 整套部署：gateway + PostgreSQL + Redis（单机生产形态）
+cd deploy
+cp .env.example .env        # 填写 PUBLIC_BASE_URL、数据库密码、密钥与 OIDC 配置
+docker compose up -d --build
+curl http://127.0.0.1:8080/health
+```
+
+镜像为多阶段构建：React 面板 → 嵌入 Go 二进制（迁移同样内嵌）→ distroless nonroot 运行时；端口只绑 `127.0.0.1`，由 nginx/Caddy 做 TLS 终止。构建、备份、升级细节见 [docs/11-deployment.md](docs/11-deployment.md)。
+
 ## 文档维护约定
 
 - 任何影响外部行为的变更（API 字段、表结构、配置项）**先改文档再改代码**
