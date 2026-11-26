@@ -123,7 +123,7 @@ ENTRYPOINT ["/weirgate"]
 - **迁移不需要 COPY**：SQL 迁移经 `migrations/embed.go` 的 `go:embed` 打进二进制，启动时自动执行
 - **Go 版本钉 1.26.11**：与 CI 一致（含 govulncheck 要求的 stdlib 补丁）；官方 golang 镜像 `GOTOOLCHAIN=local`，低于 `go.mod` 的 1.26.10 会直接构建失败
 - **`--platform=$BUILDPLATFORM` + `TARGETOS/TARGETARCH`**：构建阶段始终跑在宿主机原生架构上，Go 交叉编译到目标架构。在 arm64 Mac 上 `docker buildx build --platform linux/amd64` 不必让 npm/tsc/go 全程跑 QEMU 模拟
-- **数据目录属主**：distroless nonroot 是 uid 65532，镜像内预建并 chown 了 `/var/lib/weirgate`——这只在**无挂载**运行时提供可写默认路径；compose 用 bind mount 映射宿主机目录时，镜像内路径被遮蔽，属主以宿主机目录为准（一次性初始化见 §2.2）。网关启动时会对数据目录做**写探测**（建临时文件再删），不可写立即打 error 日志并把 `weirgate_data_dir_writable` 置 0（§6.2 Critical 告警），不会静默降级
+- **数据目录属主**：distroless nonroot 是 uid 65532，镜像内预建并 chown 了 `/var/lib/weirgate`——这只在**无挂载**运行时提供可写默认路径；compose 用 bind mount 映射宿主机目录时，镜像内路径被遮蔽，属主以宿主机目录为准（一次性初始化见 §2.2）。网关启动时会对数据目录做**写探测**（建临时文件再删）：目录存在但不可写＝挂载属主错，直接打 error 并**禁用**兜底、把 `weirgate_data_dir_writable` 置 0（§6.2 Critical 告警），绝不静默改用容器可写层里的 `./data`（那份数据重建即丢，见 §2.2）
 - 版本号通过构建参数注入：`docker build --build-arg VERSION=$(git describe --tags --always) .`
 
 ## 2. 部署形态
@@ -164,7 +164,8 @@ curl http://127.0.0.1:8080/health
 - 存储**直接映射宿主机目录**（不使用 docker volumes）：`deploy/data/{weirgate,postgres,redis}`，开发栈用 `deploy/data-dev/`，两者均已被 gitignore；重置 = 删目录
 - ⚠️ `deploy/data/` 位于 git 工作树内：**勿在部署目录执行 `git clean -xdf`**，它会连生产 PGDATA 与 `deploy/.env` 一起删掉（不可恢复）；必须清理时带排除参数 `git clean -xdf -e deploy/data -e deploy/.env`
 - PostgreSQL 备份用 `pg_dump`（§8.1）：运行中直接拷贝数据目录**不是崩溃一致**的，不能当备份手段
-- 属主处理：PG/Redis 官方镜像 entrypoint 首启会自动 chown 自己的数据目录；gateway 是 distroless nonroot(65532) 且无 shell，**不能**自行 chown，首次启动前必须执行 `mkdir -p data/weirgate && sudo chown 65532:65532 data/weirgate`。漏做时启动写探测会显式报 `no usable data dir, usage fallback disabled`（error 级）并把 `weirgate_data_dir_writable` 置 0，网关仍运行但失去用量落盘兜底——§6.2 的 Critical 告警立即可见，当天即发现
+- 属主处理：PG/Redis 官方镜像 entrypoint 首启会自动 chown 自己的数据目录；gateway 是 distroless nonroot(65532) 且无 shell，**不能**自行 chown，首次启动前必须执行 `mkdir -p data/weirgate && sudo chown 65532:65532 data/weirgate`。漏做时启动写探测会显式报 `data dir not writable, usage fallback disabled`（error 级，附 chown 提示）并把 `weirgate_data_dir_writable` 置 0，网关仍运行但**禁用**用量落盘兜底——§6.2 的 Critical 告警立即可见，当天即发现
+  - 这里刻意**不回退**到 `./data`：distroless 的 `WORKDIR` 是 `/home/nonroot`，容器内 `./data` 落在镜像可写层，兜底文件看似写成功、下次 `docker compose down`/重建即全部丢失，比直接禁用更隐蔽。只有「配置目录压根建不出来」（如非 root 本机跑默认的 `/var/lib/weirgate`）才回退 `./data`，此时打 warn `data dir not creatable, using ./data`
 - SELinux 启用的主机（RHEL/Fedora 系）给挂载路径加 `:z` 后缀
 - 必填变量用 `${VAR:?}` 语法，缺失时 compose 直接报错，避免带着空密钥启动
 - 健康检查：gateway 用 `/weirgate -health-check`（distroless 无 curl）；Redis 的 healthcheck 带密码探测，`REDIS_PASSWORD` 为空时等价于无认证 ping
@@ -541,3 +542,4 @@ pg_restore -h host -U weirgate -d weirgate_restored -Fc /backup/weirgate-2026110
 | 2026-11-27 | M7 部署：落地根目录 `Dockerfile`/`.dockerignore`、`deploy/docker-compose.yml`、`deploy/docker-compose.dev.yml`、`deploy/.env.example`；文档片段与实现同步（迁移已 go:embed 无需 COPY、Go 钉 1.26.11、BUILDPLATFORM 交叉编译、存储直接映射宿主机目录 `deploy/data/`，gateway 数据目录需一次性 `chown 65532`） |
 | 2026-11-27 | PR #13 评审修正：数据目录启动写探测（漏 chown 由静默丢兜底改为启动即 error）；`WEIRGATE_REDIS_DB` 实装（此前为死配置）；`deploy/.env.example` 移除合法全零密钥、改空值快速失败；澄清镜像内 chown 仅在无挂载时生效 |
 | 2026-11-27 | PR #13 复审修正：新增 `weirgate_data_dir_writable` gauge（启动写探测置位，error 日志不再依赖人工翻日志）；§6.2 补「数据目录不可用」（Critical）与「用量批次落库失败」（Warning）两条告警；§2.2 补 `git clean -xdf` 会删生产数据的警告、修正备份口径为 `pg_dump`（运行中拷贝数据目录非崩溃一致） |
+| 2026-11-27 | PR #13 容器实测修正：区分数据目录两种失败模式——「存在但不可写」（挂载属主错）改为 error + **禁用**兜底，不再回退 `./data`（distroless `WORKDIR=/home/nonroot`，回退会落到镜像可写层、重建即丢，且 `data_dir_writable` 会误报 1）；「压根建不出来」（非 root 本机）仍回退 `./data` 并打 warn。同步修正 §1.4/§2.2 的日志文本（原写的 `no usable data dir` 在 compose 形态下永不出现） |
