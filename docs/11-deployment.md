@@ -123,7 +123,7 @@ ENTRYPOINT ["/weirgate"]
 - **迁移不需要 COPY**：SQL 迁移经 `migrations/embed.go` 的 `go:embed` 打进二进制，启动时自动执行
 - **Go 版本钉 1.26.11**：与 CI 一致（含 govulncheck 要求的 stdlib 补丁）；官方 golang 镜像 `GOTOOLCHAIN=local`，低于 `go.mod` 的 1.26.10 会直接构建失败
 - **`--platform=$BUILDPLATFORM` + `TARGETOS/TARGETARCH`**：构建阶段始终跑在宿主机原生架构上，Go 交叉编译到目标架构。在 arm64 Mac 上 `docker buildx build --platform linux/amd64` 不必让 npm/tsc/go 全程跑 QEMU 模拟
-- **数据目录属主**：distroless nonroot 是 uid 65532，`/var/lib/weirgate` 必须在镜像里建好并 chown，否则用量落盘兜底会静默降级
+- **数据目录属主**：distroless nonroot 是 uid 65532，镜像内预建并 chown 了 `/var/lib/weirgate`——这只在**无挂载**运行时提供可写默认路径；compose 用 bind mount 映射宿主机目录时，镜像内路径被遮蔽，属主以宿主机目录为准（一次性初始化见 §2.2）。网关启动时会对数据目录做**写探测**（建临时文件再删），不可写立即打 error 日志，不会静默降级
 - 版本号通过构建参数注入：`docker build --build-arg VERSION=$(git describe --tags --always) .`
 
 ## 2. 部署形态
@@ -162,7 +162,7 @@ curl http://127.0.0.1:8080/health
 - `sslmode=disable` 仅因为同一 docker 网络内
 - 没有独立前端容器：前端已经嵌入 Go 二进制
 - 存储**直接映射宿主机目录**（不使用 docker volumes）：`deploy/data/{weirgate,postgres,redis}`，开发栈用 `deploy/data-dev/`，两者均已被 gitignore；备份 = 备份宿主机目录，重置 = 删目录
-- 属主处理：PG/Redis 官方镜像 entrypoint 首启会自动 chown 自己的数据目录；gateway 是 distroless nonroot(65532) 且无 shell，**不能**自行 chown，首次启动前必须执行 `mkdir -p data/weirgate && sudo chown 65532:65532 data/weirgate`，否则用量落盘兜底写不进去（网关仍会运行，但降级为无兜底并打 error 日志）
+- 属主处理：PG/Redis 官方镜像 entrypoint 首启会自动 chown 自己的数据目录；gateway 是 distroless nonroot(65532) 且无 shell，**不能**自行 chown，首次启动前必须执行 `mkdir -p data/weirgate && sudo chown 65532:65532 data/weirgate`。漏做时启动写探测会显式报 `no usable data dir, usage fallback disabled`（error 级），网关仍运行但失去用量落盘兜底——按 §6.2 接告警后当天即可发现
 - SELinux 启用的主机（RHEL/Fedora 系）给挂载路径加 `:z` 后缀
 - 必填变量用 `${VAR:?}` 语法，缺失时 compose 直接报错，避免带着空密钥启动
 - 健康检查：gateway 用 `/weirgate -health-check`（distroless 无 curl）；Redis 的 healthcheck 带密码探测，`REDIS_PASSWORD` 为空时等价于无认证 ping
@@ -534,3 +534,4 @@ pg_restore -h host -U weirgate -d weirgate_restored -Fc /backup/weirgate-2026110
 | 2026-11-24 | PR #7 三轮评审修正：活跃请求改用显式计数器 `activeTracker`；排空宽限到期后 `srv.Close` 强制断连并二次排空；`stop_grace_period` 提到 40s、`TimeoutStopSec` 提到 45 |
 | 2026-11-25 | M6 选型：前端由 Vue3 改为 React 19 + shadcn/ui；嵌入路径修正为 `internal/webdist/assets/`（与代码一致）；未构建前端时返回占位页而非 404 |
 | 2026-11-27 | M7 部署：落地根目录 `Dockerfile`/`.dockerignore`、`deploy/docker-compose.yml`、`deploy/docker-compose.dev.yml`、`deploy/.env.example`；文档片段与实现同步（迁移已 go:embed 无需 COPY、Go 钉 1.26.11、BUILDPLATFORM 交叉编译、存储直接映射宿主机目录 `deploy/data/`，gateway 数据目录需一次性 `chown 65532`） |
+| 2026-11-27 | PR #13 评审修正：数据目录启动写探测（漏 chown 由静默丢兜底改为启动即 error）；`WEIRGATE_REDIS_DB` 实装（此前为死配置）；`deploy/.env.example` 移除合法全零密钥、改空值快速失败；澄清镜像内 chown 仅在无挂载时生效 |
