@@ -41,6 +41,29 @@ func TestLoadEnv_Defaults(t *testing.T) {
 	assert.Len(t, e.EncryptionKey, 32)
 	assert.Len(t, e.SessionSecret, 32)
 	assert.Equal(t, "admin@example.com", e.BootstrapAdminEmail)
+	assert.Equal(t, 0, e.RedisDB)
+}
+
+func TestLoadEnv_RedisDB(t *testing.T) {
+	m := baseEnv()
+	m["WEIRGATE_REDIS_DB"] = "3"
+
+	e, err := loadEnv(envGetter(m))
+	require.NoError(t, err)
+	assert.Equal(t, 3, e.RedisDB)
+}
+
+func TestLoadEnv_RedisDBInvalid(t *testing.T) {
+	for _, v := range []string{"abc", "-1", "2.5"} {
+		t.Run(v, func(t *testing.T) {
+			m := baseEnv()
+			m["WEIRGATE_REDIS_DB"] = v
+
+			_, err := loadEnv(envGetter(m))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "WEIRGATE_REDIS_DB")
+		})
+	}
 }
 
 func TestLoadEnv_TrimsTrailingSlash(t *testing.T) {

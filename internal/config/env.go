@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -86,6 +87,15 @@ func loadEnv(get func(string) string) (*Env, error) {
 	}
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("missing required env vars: %s", strings.Join(missing, ", "))
+	}
+
+	// Documented in 09-configuration; the value feeds redisstore.Open.
+	if raw := strings.TrimSpace(get("WEIRGATE_REDIS_DB")); raw != "" {
+		db, err := strconv.Atoi(raw)
+		if err != nil || db < 0 {
+			return nil, fmt.Errorf("WEIRGATE_REDIS_DB must be a non-negative integer, got %q", raw)
+		}
+		e.RedisDB = db
 	}
 
 	var err error
