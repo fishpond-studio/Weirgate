@@ -39,9 +39,11 @@ func TestResolveDataDir_CreatesMissing(t *testing.T) {
 	assert.True(t, st.IsDir())
 }
 
-// A directory that exists but is not writable (the shape of a Docker-created
-// bind mount owned by root while the gateway runs as nonroot) must not be
-// accepted: MkdirAll succeeds on it, only the probe catches it.
+// A directory that exists but is not writable is a mis-owned mount (the shape of
+// a Docker-created bind mount owned by root while the gateway runs as nonroot).
+// MkdirAll succeeds on it, so only the probe catches it. It must disable the
+// fallback rather than relocate to ./data: in a container that path lives in the
+// image's writable layer and the batches would be lost on the next recreate.
 func TestResolveDataDir_ExistingNotWritable(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX permission bits only")
@@ -50,28 +52,58 @@ func TestResolveDataDir_ExistingNotWritable(t *testing.T) {
 		t.Skip("root bypasses directory permissions")
 	}
 
-	t.Run("falls back to ./data", func(t *testing.T) {
-		cwd := t.TempDir()
-		t.Chdir(cwd)
-		locked := makeUnwritable(t, filepath.Join(cwd, "mount"))
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	locked := makeUnwritable(t, filepath.Join(cwd, "mount"))
 
-		got := resolveDataDir(locked, discardLogger())
-		assert.Equal(t, "data", got)
+	got := resolveDataDir(locked, discardLogger())
+	assert.Empty(t, got, "a mis-owned mount must disable the fallback, not relocate it")
 
-		st, err := os.Stat(filepath.Join(cwd, "data"))
-		require.NoError(t, err)
-		assert.True(t, st.IsDir())
-	})
+	// Relocating into the (ephemeral, in-container) fallback is exactly what
+	// must not happen, so ./data has to stay absent.
+	_, err := os.Stat(filepath.Join(cwd, "data"))
+	assert.True(t, os.IsNotExist(err), "./data must not be created for an unwritable configured dir")
+}
 
-	t.Run("no usable dir", func(t *testing.T) {
-		base := t.TempDir()
-		locked := makeUnwritable(t, filepath.Join(base, "mount"))
-		cwd := makeUnwritable(t, filepath.Join(base, "cwd"))
-		t.Chdir(cwd)
+// A configured dir that cannot be created at all (the default /var/lib/weirgate
+// on a non-root workstation) keeps the ./data fallback: nothing was mounted
+// there, so the fallback is as durable as the process working directory.
+func TestResolveDataDir_NotCreatableFallsBack(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits only")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
 
-		got := resolveDataDir(locked, discardLogger())
-		assert.Empty(t, got)
-	})
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	lockedParent := makeUnwritable(t, filepath.Join(cwd, "locked"))
+
+	got := resolveDataDir(filepath.Join(lockedParent, "weirgate"), discardLogger())
+	assert.Equal(t, "data", got)
+
+	st, err := os.Stat(filepath.Join(cwd, "data"))
+	require.NoError(t, err)
+	assert.True(t, st.IsDir())
+}
+
+// Neither the configured dir nor the fallback usable: report and disable.
+func TestResolveDataDir_NoUsableDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits only")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+
+	base := t.TempDir()
+	lockedParent := makeUnwritable(t, filepath.Join(base, "locked"))
+	cwd := makeUnwritable(t, filepath.Join(base, "cwd"))
+	t.Chdir(cwd)
+
+	got := resolveDataDir(filepath.Join(lockedParent, "weirgate"), discardLogger())
+	assert.Empty(t, got)
 }
 
 // makeUnwritable chmods dir to r-x and restores it for cleanup (t.TempDir

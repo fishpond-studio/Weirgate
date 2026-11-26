@@ -282,27 +282,40 @@ func run() error {
 	return nil
 }
 
-// resolveDataDir prefers the configured directory; when it cannot be created
-// or written to (e.g. non-root local runs, or a bind mount owned by another
-// user) it falls back to ./data so usage fallback still works instead of
-// silently losing batches. MkdirAll reports success for an existing directory
-// regardless of permissions, so writability is probed explicitly: a mis-owned
-// mount must surface at startup, not at the first fallback write.
+// resolveDataDir returns the directory usage batches fall back to, or "" when no
+// usable location exists.
+//
+// The two failure modes are treated differently on purpose. A dir that cannot be
+// created (the default /var/lib/weirgate on a non-root workstation) falls back to
+// ./data, which is still durable for the process. A dir that exists but is not
+// writable is a mis-owned mount: in a container ./data resolves inside the
+// image's writable layer (distroless sets WORKDIR /home/nonroot), so batches
+// would look saved and then vanish on the next recreate. That is worse than no
+// fallback, so it is reported as an error and the fallback is disabled.
 func resolveDataDir(dir string, logger *slog.Logger) string {
-	if err := os.MkdirAll(dir, 0o755); err == nil && dirWritable(dir) {
-		return dir
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		fallback := "data"
+		if ferr := os.MkdirAll(fallback, 0o755); ferr != nil {
+			logger.Error("no usable data dir, usage fallback disabled",
+				"configured", dir, "err", err, "fallback_err", ferr)
+			return ""
+		}
+		if !dirWritable(fallback) {
+			logger.Error("no usable data dir, usage fallback disabled",
+				"configured", dir, "err", err, "fallback", fallback)
+			return ""
+		}
+		logger.Warn("data dir not creatable, using ./data", "configured", dir, "err", err)
+		return fallback
 	}
-	fallback := "data"
-	if err := os.MkdirAll(fallback, 0o755); err != nil {
-		logger.Error("no usable data dir, usage fallback disabled", "configured", dir, "err", err)
+	if !dirWritable(dir) {
+		logger.Error("data dir not writable, usage fallback disabled",
+			"configured", dir,
+			"hint", "chown the mount to the runtime uid (65532 for distroless nonroot); "+
+				"see docs/11-deployment.md §2.2")
 		return ""
 	}
-	if !dirWritable(fallback) {
-		logger.Error("no usable data dir, usage fallback disabled", "configured", dir, "fallback", fallback)
-		return ""
-	}
-	logger.Warn("data dir not writable, using ./data", "configured", dir)
-	return fallback
+	return dir
 }
 
 // dirWritable reports whether the current user can create files in dir,
