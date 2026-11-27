@@ -225,7 +225,8 @@ func (c *OIDCClient) discover(ctx context.Context) (*discoveryDoc, error) {
 		return doc, nil
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Issuer+"/.well-known/openid-configuration", nil)
+	wellKnown := strings.TrimSuffix(c.Issuer, "/") + "/.well-known/openid-configuration"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wellKnown, nil)
 	if err != nil {
 		return nil, err
 	}

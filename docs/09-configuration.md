@@ -17,7 +17,7 @@
 | `WEIRGATE_REDIS_DB` | ❌ | `0` | Redis 库号 |
 | `WEIRGATE_ENCRYPTION_KEY` | ✅ | — | 渠道 API Key 加密密钥（32 字节 hex，64 个字符） |
 | `WEIRGATE_SESSION_SECRET` | ✅ | — | 会话 ID 的 HMAC 密钥（32 字节 hex） |
-| `WEIRGATE_OIDC_ISSUER_URL` | ✅ | — | IdP issuer，如 `https://auth.example.com` |
+| `WEIRGATE_OIDC_ISSUER_URL` | ✅ | — | IdP issuer，必须与发现文档里的 `issuer` 逐字符一致（含尾部斜杠），如 `https://auth.example.com` 或 `https://auth.example.com/application/o/gateway/` |
 | `WEIRGATE_OIDC_CLIENT_ID` | ✅ | — | OIDC 客户端 ID |
 | `WEIRGATE_OIDC_CLIENT_SECRET` | ✅ | — | OIDC 客户端密钥 |
 | `WEIRGATE_OIDC_REDIRECT_URL` | ✅ | — | 回调地址，如 `https://gateway.example.com/api/auth/callback` |
@@ -89,7 +89,7 @@ func LoadEnv() (*Env, error) {
 
 ### 1.1 OIDC 启动行为
 
-启动时拉取 `{issuer}/.well-known/openid-configuration` 并缓存 JWKS。
+启动时拉取 `{issuer}/.well-known/openid-configuration` 并缓存 JWKS。issuer 本身原样保留（只在拼接 well-known URL 时去掉尾部斜杠），因为 ID Token 校验要求它与发现文档里的 `issuer` 完全相等。
 
 **OIDC 不可用不阻塞启动**：
 

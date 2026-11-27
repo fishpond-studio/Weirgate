@@ -69,12 +69,28 @@ func TestLoadEnv_RedisDBInvalid(t *testing.T) {
 func TestLoadEnv_TrimsTrailingSlash(t *testing.T) {
 	m := baseEnv()
 	m["WEIRGATE_PUBLIC_BASE_URL"] = "https://gateway.example.com/"
-	m["WEIRGATE_OIDC_ISSUER_URL"] = "https://auth.example.com/"
 
 	e, err := loadEnv(envGetter(m))
 	require.NoError(t, err)
 	assert.Equal(t, "https://gateway.example.com", e.PublicBaseURL)
-	assert.Equal(t, "https://auth.example.com", e.OIDCIssuerURL)
+}
+
+// The issuer is compared byte for byte against the discovery document by
+// go-oidc, so a path-based issuer must survive loading unchanged.
+func TestLoadEnv_KeepsIssuerVerbatim(t *testing.T) {
+	for _, issuer := range []string{
+		"https://auth.example.com",
+		"https://auth.example.com/application/o/gateway/",
+	} {
+		t.Run(issuer, func(t *testing.T) {
+			m := baseEnv()
+			m["WEIRGATE_OIDC_ISSUER_URL"] = "  " + issuer + "  "
+
+			e, err := loadEnv(envGetter(m))
+			require.NoError(t, err)
+			assert.Equal(t, issuer, e.OIDCIssuerURL)
+		})
+	}
 }
 
 func TestLoadEnv_MissingRequired(t *testing.T) {

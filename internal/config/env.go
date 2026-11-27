@@ -32,6 +32,9 @@ type Env struct {
 	EncryptionKey []byte
 	SessionSecret []byte
 
+	// OIDCIssuerURL is kept verbatim: go-oidc compares it byte for byte with
+	// the issuer in the discovery document, so a trailing slash on a
+	// path-based issuer must survive loading.
 	OIDCIssuerURL    string
 	OIDCClientID     string
 	OIDCClientSecret string
@@ -60,7 +63,7 @@ func loadEnv(get func(string) string) (*Env, error) {
 		DBDSN:               get("WEIRGATE_DB_DSN"),
 		RedisAddr:           get("WEIRGATE_REDIS_ADDR"),
 		RedisPass:           get("WEIRGATE_REDIS_PASSWORD"),
-		OIDCIssuerURL:       strings.TrimSuffix(strings.TrimSpace(get("WEIRGATE_OIDC_ISSUER_URL")), "/"),
+		OIDCIssuerURL:       strings.TrimSpace(get("WEIRGATE_OIDC_ISSUER_URL")),
 		OIDCClientID:        get("WEIRGATE_OIDC_CLIENT_ID"),
 		OIDCClientSecret:    get("WEIRGATE_OIDC_CLIENT_SECRET"),
 		OIDCRedirectURL:     get("WEIRGATE_OIDC_REDIRECT_URL"),
