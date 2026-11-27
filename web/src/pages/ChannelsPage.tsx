@@ -93,14 +93,18 @@ export function ChannelsPage() {
   })
 
   const refreshQuotas = useMutation({
-    mutationFn: (ids: number[]) => refreshChannelQuotas(ids),
-    onSuccess: (result, ids) => {
+    mutationFn: ({ ids }: { ids: number[]; silent?: boolean }) => refreshChannelQuotas(ids),
+    onSuccess: (result, variables) => {
       void queryClient.invalidateQueries({ queryKey: ["channels"] })
+      if (variables.silent) return
       const failures = Object.values(result.items).filter((item) => item.state === "error").length
-      if (failures > 0) toast.error(`${ids.length} 个渠道已处理，${failures} 个查询失败`)
-      else toast.success(`已刷新 ${ids.length} 个渠道的额度`)
+      if (failures > 0) toast.error(`${variables.ids.length} 个渠道已处理，${failures} 个查询失败`)
+      else toast.success(`已刷新 ${variables.ids.length} 个渠道的额度`)
     },
-    onError: (err) => toast.error(errorMessage(err)),
+    onError: (err, variables) => {
+      if (variables.silent) return
+      toast.error(errorMessage(err))
+    },
   })
 
   const total = channels.data?.total ?? 0
@@ -120,10 +124,7 @@ export function ChannelsPage() {
         })
         .map((channel) => channel.id)
       if (ids.length > 0) {
-        refreshQuotas.mutate(ids, {
-          onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["channels"] }),
-          onError: () => undefined,
-        })
+        refreshQuotas.mutate({ ids, silent: true })
       }
     }
     refreshDue()
@@ -144,7 +145,7 @@ export function ChannelsPage() {
               variant="outline"
               disabled={refreshQuotas.isPending || !channels.data?.items.length}
               onClick={() =>
-                refreshQuotas.mutate(channels.data?.items.map((channel) => channel.id) ?? [])
+                refreshQuotas.mutate({ ids: channels.data?.items.map((channel) => channel.id) ?? [] })
               }
             >
               <RefreshCw className={refreshQuotas.isPending ? "animate-spin" : undefined} />

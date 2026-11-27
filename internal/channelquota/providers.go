@@ -202,7 +202,10 @@ func parseEndpoint(kind endpointKind, body []byte, strict bool) ([]Item, bool, e
 		Success *bool `json:"success"`
 	}
 	if json.Unmarshal(body, &envelope) == nil && envelope.Success != nil && !*envelope.Success {
-		return nil, false, &requestError{code: "upstream_error", message: "上游额度接口拒绝查询"}
+		if strict {
+			return nil, false, &requestError{code: "upstream_error", message: "上游额度接口拒绝查询"}
+		}
+		return nil, false, nil //nolint:nilerr // Speculative endpoints ignore business errors and continue probing.
 	}
 	var items []Item
 	var recognized bool

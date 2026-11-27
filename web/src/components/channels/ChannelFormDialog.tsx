@@ -444,6 +444,14 @@ export function ChannelFormDialog({
       return problems
     }
     const problems: string[] = []
+    const timeout = Number(quotaTimeout)
+    if (!Number.isInteger(timeout) || timeout < 1 || timeout > 30) {
+      problems.push("超时时间须为 1–30 秒的整数")
+    }
+    const interval = Number(quotaRefreshInterval)
+    if (!Number.isInteger(interval) || interval < 0 || interval > 1440) {
+      problems.push("自动刷新间隔须为 0–1440 分钟的整数")
+    }
     try {
       const parsed = new URL(quotaURL.trim())
       if (!["http:", "https:"].includes(parsed.protocol)) problems.push("自定义额度地址须使用 http 或 https")

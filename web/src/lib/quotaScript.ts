@@ -39,10 +39,14 @@ function zhipuQuotaScript(url: string, planName: string) {
       else other.push(result);
     }
     other.sort(function (a, b) { return (a.reset_at || 0) - (b.reset_at || 0); });
-    for (var j = 0; j < other.length; j++) {
-      if (!fiveHour) fiveHour = other[j];
-      else if (!weekly) weekly = other[j];
+    var noReset = other.filter(function (r) { return !r.reset_at; });
+    var withReset = other.filter(function (r) { return !!r.reset_at; });
+    if (!fiveHour && noReset.length > 0) fiveHour = noReset.shift();
+    for (var j = 0; j < withReset.length; j++) {
+      if (!fiveHour) fiveHour = withReset[j];
+      else if (!weekly) weekly = withReset[j];
     }
+    if (!weekly && noReset.length > 0) weekly = noReset.shift();
     var items = [];
     if (fiveHour) {
       fiveHour.label = "5 小时窗口"; fiveHour.window = "hour";

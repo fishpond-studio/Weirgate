@@ -122,7 +122,11 @@ func (s *Store) UpdateChannel(ctx context.Context, id int64, p channel.UpdatePar
 		current.QuotaConfig = p.QuotaConfig.Normalize()
 	}
 	if p.QuotaKeyEnc != nil {
-		current.QuotaKeyEnc = p.QuotaKeyEnc
+		if len(p.QuotaKeyEnc) == 0 {
+			current.QuotaKeyEnc = nil
+		} else {
+			current.QuotaKeyEnc = p.QuotaKeyEnc
+		}
 	}
 
 	mapping, err := marshalMapping(current.ModelMapping)

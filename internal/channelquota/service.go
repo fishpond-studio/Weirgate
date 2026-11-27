@@ -69,6 +69,7 @@ type cacheEntry struct {
 type refreshCall struct {
 	done   chan struct{}
 	cancel context.CancelFunc
+	force  bool
 }
 
 type Service struct {
@@ -164,14 +165,19 @@ func (s *Service) refresh(ctx context.Context, ch *channel.Channel, force bool) 
 		s.mu.Unlock()
 		select {
 		case <-call.done:
-			return s.Snapshot(ch.ID)
+			snap := s.Snapshot(ch.ID)
+			if force && !call.force && snap.State == StateOK {
+				// Joined a non-force refresh; retry with force to bypass cache.
+				return s.refresh(ctx, ch, force)
+			}
+			return snap
 		case <-ctx.Done():
 			return Failure("timeout", "查询上游额度超时")
 		}
 	}
 	version := s.versions[ch.ID]
 	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-	call := &refreshCall{done: make(chan struct{}), cancel: cancel}
+	call := &refreshCall{done: make(chan struct{}), cancel: cancel, force: force}
 	s.calls[ch.ID] = call
 	s.mu.Unlock()
 
