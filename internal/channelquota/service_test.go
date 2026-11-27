@@ -353,11 +353,11 @@ func TestRefreshContextIsolatedFromLeaderCancellation(t *testing.T) {
 	case snapshot := <-leaderDone:
 		assert.Equal(t, "timeout", snapshot.Error.Code)
 	case <-time.After(time.Second):
-		t.Fatal("cancelled leader did not return")
+		t.Fatal("canceled leader did not return")
 	}
 	select {
 	case <-followerDone:
-		t.Fatal("leader cancellation cancelled the shared refresh")
+		t.Fatal("leader cancellation canceled the shared refresh")
 	case <-time.After(20 * time.Millisecond):
 	}
 	closeOnce.Do(func() { close(release) })

@@ -223,7 +223,7 @@ func parseEndpoint(kind endpointKind, body []byte, strict bool) ([]Item, bool, e
 		return nil, false, &requestError{code: "invalid_response", message: "上游额度响应格式无效"}
 	}
 	if err != nil {
-		return nil, false, nil
+		return nil, false, nil //nolint:nilerr // Speculative endpoints ignore malformed responses and continue probing.
 	}
 	return items, recognized, nil
 }
