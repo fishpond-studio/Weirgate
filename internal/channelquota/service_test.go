@@ -564,6 +564,77 @@ func TestCustomQuotaJSONPointerAndDivisor(t *testing.T) {
 	assert.Equal(t, 5.0, *items[1].Used)
 }
 
+func TestForceRefreshDoesNotJoinFailedOrdinaryRefresh(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	service, ch, _ := quotaFixture(t, channel.ProtocolOpenAI, func(w http.ResponseWriter, r *http.Request) {
+		call := calls.Add(1)
+		if call == 1 {
+			close(started)
+			<-release
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"balance":10}`))
+	})
+	ch.QuotaConfig = channel.QuotaConfig{
+		Enabled: true, URL: ch.BaseURL + "/quota", Method: channel.QuotaMethodGet,
+		Items: []channel.QuotaConfigItem{{Key: "balance", Label: "余额", Unit: "USD", RemainingPath: "/balance"}},
+	}
+
+	ordinaryDone := make(chan Snapshot, 1)
+	go func() { ordinaryDone <- service.Refresh(context.Background(), ch) }()
+	<-started
+	forceDone := make(chan Snapshot, 1)
+	go func() { forceDone <- service.ForceRefresh(context.Background(), ch) }()
+	close(release)
+
+	assert.Equal(t, StateError, (<-ordinaryDone).State)
+	forced := <-forceDone
+	require.Equal(t, StateOK, forced.State, forced.Error)
+	assert.Equal(t, int32(2), calls.Load())
+}
+
+func TestUnsupportedRefreshPreservesLastSuccess(t *testing.T) {
+	var calls atomic.Int32
+	service, ch, _ := quotaFixture(t, channel.ProtocolOpenAI, func(w http.ResponseWriter, r *http.Request) {
+		call := calls.Add(1)
+		if call == 1 {
+			_, _ = w.Write([]byte(`{"remaining":1}`))
+			return
+		}
+		if call == 2 {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	ch.QuotaConfig = channel.QuotaConfig{
+		Enabled: true, Mode: channel.QuotaModeScript,
+		Script: `({request:{url:"{{baseUrl}}/quota"},extractor:function(response){if (response.status === 200 && Object.keys(response.body).length === 0) return {isValid:false}; if (response.status >= 500) throw new Error("upstream"); return {isValid:true,remaining:response.body.remaining};}})`,
+	}
+
+	first := service.ForceRefresh(context.Background(), ch)
+	require.Equal(t, StateOK, first.State, first.Error)
+	unsupported := service.ForceRefresh(context.Background(), ch)
+	assert.Equal(t, StateUnsupported, unsupported.State)
+	failed := service.ForceRefresh(context.Background(), ch)
+	assert.Equal(t, StateError, failed.State)
+	require.Len(t, failed.Items, 1)
+	assert.Equal(t, first.CheckedAt, failed.LastSuccessAt)
+	assert.Equal(t, 1.0, *failed.Items[0].Remaining)
+}
+
+func TestCustomQuotaRejectsBooleanNumericValue(t *testing.T) {
+	_, err := parseCustomItems(
+		map[string]any{"remaining": true},
+		[]channel.QuotaConfigItem{{Key: "balance", Label: "余额", Unit: "USD", RemainingPath: "/remaining"}},
+		time.Now(),
+	)
+	require.Error(t, err)
+}
+
 func TestCustomQuotaRejectsNonFiniteConvertedValue(t *testing.T) {
 	_, err := parseCustomItems(
 		map[string]any{"balance": json.Number("1e308")},

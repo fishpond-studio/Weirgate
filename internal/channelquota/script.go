@@ -50,15 +50,17 @@ func (p *prober) script() Snapshot {
 
 	vm := goja.New()
 	vm.SetMaxCallStackSize(scriptMaxCallStackSize)
-	timer := time.AfterFunc(scriptExecutionLimit, func() { vm.Interrupt("script execution timeout") })
-	defer timer.Stop()
 
 	program, err := goja.Compile("quota-script.js", substituteQuotaVariables(config.Script, p.channel), false)
 	if err != nil {
 		return Failure("invalid_config", "额度查询脚本语法无效")
 	}
-	value, err := vm.RunProgram(program)
-	if err != nil {
+	var value goja.Value
+	if err := runScriptWithTimeout(vm, func() error {
+		var err error
+		value, err = vm.RunProgram(program)
+		return err
+	}); err != nil {
 		return scriptFailure(err)
 	}
 	obj, ok := value.(*goja.Object)
@@ -67,14 +69,18 @@ func (p *prober) script() Snapshot {
 	}
 	var extractor goja.Callable
 	var hasExtractor bool
-	if err := scriptTry(vm, func() { extractor, hasExtractor = goja.AssertFunction(obj.Get("extractor")) }); err != nil {
+	if err := runScriptWithTimeout(vm, func() error {
+		return scriptTry(vm, func() { extractor, hasExtractor = goja.AssertFunction(obj.Get("extractor")) })
+	}); err != nil {
 		return scriptFailure(err)
 	}
 	if !hasExtractor {
 		return Failure("invalid_config", "额度查询脚本缺少 extractor 函数")
 	}
 	var requestValue any
-	if err := scriptTry(vm, func() { requestValue = obj.Get("request").Export() }); err != nil {
+	if err := runScriptWithTimeout(vm, func() error {
+		return scriptTry(vm, func() { requestValue = obj.Get("request").Export() })
+	}); err != nil {
 		return scriptFailure(err)
 	}
 	request, err := parseScriptRequest(requestValue)
@@ -103,12 +109,18 @@ func (p *prober) script() Snapshot {
 	if err != nil {
 		return Failure("invalid_response", "上游额度响应不是有效 JSON")
 	}
-	extracted, err := extractor(goja.Undefined(), response)
-	if err != nil {
+	var extracted goja.Value
+	if err := runScriptWithTimeout(vm, func() error {
+		var err error
+		extracted, err = extractor(goja.Undefined(), response)
+		return err
+	}); err != nil {
 		return scriptFailure(err)
 	}
 	var resultValue any
-	if err := scriptTry(vm, func() { resultValue = extracted.Export() }); err != nil {
+	if err := runScriptWithTimeout(vm, func() error {
+		return scriptTry(vm, func() { resultValue = extracted.Export() })
+	}); err != nil {
 		return scriptFailure(err)
 	}
 	results, unsupported, err := parseScriptResults(resultValue)
@@ -147,6 +159,14 @@ func scriptFailure(err error) Snapshot {
 		return Failure("script_timeout", "额度查询脚本执行超时")
 	}
 	return Failure("script_error", "额度查询脚本执行失败")
+}
+
+func runScriptWithTimeout(vm *goja.Runtime, fn func() error) error {
+	timer := time.AfterFunc(scriptExecutionLimit, func() {
+		vm.Interrupt("script execution timeout")
+	})
+	defer timer.Stop()
+	return fn()
 }
 
 // Goja re-panics uncatchable timeout and stack-overflow errors instead of returning them from Try.

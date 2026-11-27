@@ -167,12 +167,11 @@ func (s *Service) refresh(ctx context.Context, ch *channel.Channel, force bool) 
 		s.mu.Unlock()
 		select {
 		case <-call.done:
-			snap := s.Snapshot(ch.ID)
-			if force && !call.force && snap.State == StateOK {
-				// Joined a non-force refresh; retry with force to bypass cache.
-				return s.refresh(ctx, ch, force)
+			if force && !call.force {
+				// A force refresh must not inherit an ordinary refresh result.
+				return s.refresh(ctx, ch, true)
 			}
-			return snap
+			return s.Snapshot(ch.ID)
 		case <-ctx.Done():
 			return Failure("timeout", "查询上游额度超时")
 		}
@@ -196,8 +195,6 @@ func (s *Service) refresh(ctx context.Context, ch *channel.Channel, force bool) 
 				entry.lastGoodAt = s.now()
 				entry.expiresAt = entry.lastGoodAt.Add(successTTL)
 			case StateUnsupported:
-				entry.lastGood = Snapshot{}
-				entry.lastGoodAt = time.Time{}
 				entry.expiresAt = s.now().Add(unsupportedTTL)
 			default:
 				if !entry.lastGoodAt.IsZero() {

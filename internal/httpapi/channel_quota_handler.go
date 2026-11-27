@@ -257,6 +257,10 @@ func (h *ChannelHandler) testQuota(w http.ResponseWriter, r *http.Request) {
 		}
 		ch = &channel.Channel{Type: channel.ProtocolOpenAI, BaseURL: req.BaseURL, QuotaConfig: config}
 	}
+	if req.ChannelID == 0 && quotaNeedsChannelKey(config) && req.APIKey == "" {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "api_key is required for channel_key authentication")
+		return
+	}
 	if req.APIKey != "" {
 		ch.APIKey = req.APIKey
 	}

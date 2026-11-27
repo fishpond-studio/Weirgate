@@ -329,6 +329,20 @@ func TestChannelQuotaScriptTest_RejectsInvalidDraft(t *testing.T) {
 	}
 }
 
+func TestChannelQuotaScriptTest_DraftRequiresChannelKey(t *testing.T) {
+	h, _, _, sessions := newChannelHandlerFixture(t)
+	h.Quota = &fakeQuotaService{snapshots: map[int64]channelquota.Snapshot{}}
+	router, sid, csrf := adminRouter(t, h, sessions)
+	body := `{"base_url":"https://draft.example.com/v1","quota_config":{"enabled":true,"mode":"script","auth_source":"channel_key","script":"({request:{url:\"{{baseUrl}}/quota\",headers:{Authorization:\"Bearer {{apiKey}}\"}},extractor:function(){return {isValid:true,remaining:1};}})"}}`
+	req := httptest.NewRequest(http.MethodPost, "/api/channels/quota/test", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, withSession(req, sid, csrf))
+
+	assert.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	assert.Equal(t, "api_key is required for channel_key authentication", gjson.Get(response.Body.String(), "error.message").String())
+}
+
 func TestChannelQuotaBulkRefresh_ValidatesIDs(t *testing.T) {
 	h, _, _, sessions := newChannelHandlerFixture(t)
 	h.Quota = &fakeQuotaService{snapshots: map[int64]channelquota.Snapshot{}}
