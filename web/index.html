@@ -4,6 +4,23 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Weirgate 管理面板</title>
+    <script>
+      ;(() => {
+        try {
+          const stored = localStorage.getItem("weirgate-theme")
+          const mode = stored === "light" || stored === "dark" || stored === "system" ? stored : "system"
+          const dark =
+            mode === "dark" ||
+            (mode === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches)
+          document.documentElement.classList.toggle("dark", dark)
+          document.documentElement.style.colorScheme = dark ? "dark" : "light"
+        } catch {
+          const dark = window.matchMedia("(prefers-color-scheme: dark)").matches
+          document.documentElement.classList.toggle("dark", dark)
+          document.documentElement.style.colorScheme = dark ? "dark" : "light"
+        }
+      })()
+    </script>
   </head>
   <body>
     <div id="root"></div>

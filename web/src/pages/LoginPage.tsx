@@ -2,6 +2,7 @@ import { useSearchParams } from "react-router-dom"
 import { LogIn } from "lucide-react"
 import { loginUrl } from "@/lib/api/auth"
 import { Button } from "@/components/ui/Button"
+import { ThemeToggle } from "@/components/layout/ThemeToggle"
 import {
   Card,
   CardContent,
@@ -20,7 +21,10 @@ export function LoginPage() {
   const redirect = safeRedirect(params.get("redirect"))
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-muted/40 p-6">
+    <div className="relative flex min-h-screen items-center justify-center bg-muted/40 p-6">
+      <div className="absolute right-4 top-4">
+        <ThemeToggle />
+      </div>
       <Card className="w-full max-w-sm">
         <CardHeader className="text-center">
           <CardTitle className="text-xl">Weirgate 管理面板</CardTitle>
