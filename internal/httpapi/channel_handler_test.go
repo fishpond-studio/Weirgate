@@ -36,6 +36,7 @@ func (f *fakeChannels) CreateChannel(_ context.Context, p channel.CreateParams) 
 		ID: f.nextID, OwnerID: p.OwnerID, OwnerName: "owner", Name: p.Name, Type: p.Type,
 		BaseURL: p.BaseURL, KeyEncrypted: p.KeyEncrypted, Models: p.Models, ModelMapping: p.ModelMapping,
 		Priority: p.Priority, Weight: p.Weight, Status: p.Status, AutoDisable: p.AutoDisable, ProxyURLEnc: p.ProxyURLEnc,
+		QuotaConfig: p.QuotaConfig, QuotaKeyEnc: p.QuotaKeyEnc,
 		CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}
 	f.nextID++
@@ -65,6 +66,16 @@ func (f *fakeChannels) UpdateChannel(_ context.Context, id int64, p channel.Upda
 	}
 	if p.ProxyURLEnc != nil {
 		rec.ProxyURLEnc = p.ProxyURLEnc
+	}
+	if p.QuotaConfig != nil {
+		rec.QuotaConfig = *p.QuotaConfig
+	}
+	if p.QuotaKeyEnc != nil {
+		if len(p.QuotaKeyEnc) == 0 {
+			rec.QuotaKeyEnc = nil
+		} else {
+			rec.QuotaKeyEnc = p.QuotaKeyEnc
+		}
 	}
 	return rec, nil
 }
@@ -335,6 +346,75 @@ func TestChannelCreate_NameTaken(t *testing.T) {
 	router.ServeHTTP(rec, req)
 
 	assert.Equal(t, http.StatusConflict, rec.Code)
+}
+
+func TestChannelCustomQuota_CreateAndUpdateCredential(t *testing.T) {
+	h, store, _, sessions := newChannelHandlerFixture(t)
+	router, sid, csrf := adminRouter(t, h, sessions)
+
+	body := `{
+		"name":"custom-quota",
+		"type":"openai",
+		"base_url":"https://api.openai.com/v1",
+		"api_key":"sk-12345678",
+		"models":["gpt-4o"],
+		"quota_config":{
+			"enabled":true,
+			"url":"https://quota.example.com/balance",
+			"method":"POST",
+			"auth_source":"custom_key",
+			"auth_header":"X-API-Key",
+			"body":"{\"period\":\"month\"}",
+			"items":[{"key":"balance","label":"余额","unit":"CNY","remaining_path":"/data/balance","divisor":100}]
+		},
+		"quota_key":"custom-secret-key"
+	}`
+	response := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewBufferString(body))
+	request.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(response, withSession(request, sid, csrf))
+
+	require.Equal(t, http.StatusCreated, response.Code, response.Body.String())
+	assert.Equal(t, channel.QuotaAuthCustomKey, store.records[1].QuotaConfig.AuthSource)
+	assert.Equal(t, channel.QuotaMethodPost, store.records[1].QuotaConfig.Method)
+	assert.Equal(t, []byte("enc:custom-secret-key"), store.records[1].QuotaKeyEnc)
+	assert.True(t, gjson.Get(response.Body.String(), "data.quota_key_configured").Bool())
+	assert.NotContains(t, response.Body.String(), "custom-secret-key")
+	assert.NotContains(t, response.Body.String(), "quota_key\"")
+
+	update := `{"quota_config":{"enabled":true,"url":"https://quota.example.com/balance","method":"GET","auth_source":"custom_key","items":[{"key":"balance","label":"余额","unit":"CNY","remaining_path":"/data/balance"}]}}`
+	response = httptest.NewRecorder()
+	request = httptest.NewRequest(http.MethodPut, "/api/channels/1", bytes.NewBufferString(update))
+	request.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(response, withSession(request, sid, csrf))
+
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.Equal(t, []byte("enc:custom-secret-key"), store.records[1].QuotaKeyEnc, "blank key must preserve the existing credential")
+
+	update = `{"quota_config":{"enabled":true,"url":"https://quota.example.com/balance","method":"GET","auth_source":"none","items":[{"key":"balance","label":"余额","unit":"CNY","remaining_path":"/data/balance"}]}}`
+	response = httptest.NewRecorder()
+	request = httptest.NewRequest(http.MethodPut, "/api/channels/1", bytes.NewBufferString(update))
+	request.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(response, withSession(request, sid, csrf))
+
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.Empty(t, store.records[1].QuotaKeyEnc, "switching authentication must clear the old quota credential")
+	assert.False(t, gjson.Get(response.Body.String(), "data.quota_key_configured").Bool())
+}
+
+func TestChannelCustomQuota_RejectsMissingKeyAndInvalidConfig(t *testing.T) {
+	h, _, _, sessions := newChannelHandlerFixture(t)
+	router, sid, csrf := adminRouter(t, h, sessions)
+	for _, body := range []string{
+		`{"name":"missing-key","type":"openai","base_url":"https://up.example.com/v1","api_key":"sk-12345678","models":["m"],"quota_config":{"enabled":true,"url":"https://quota.example.com","auth_source":"custom_key","items":[{"key":"balance","label":"余额","unit":"CNY","remaining_path":"/data/balance"}]}}`,
+		`{"name":"bad-pointer","type":"openai","base_url":"https://up.example.com/v1","api_key":"sk-12345678","models":["m"],"quota_config":{"enabled":true,"url":"https://quota.example.com","items":[{"key":"balance","label":"余额","unit":"CNY","remaining_path":"data/balance"}]}}`,
+	} {
+		response := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewBufferString(body))
+		request.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(response, withSession(request, sid, csrf))
+		assert.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	}
 }
 
 func TestModelsEndpoint(t *testing.T) {

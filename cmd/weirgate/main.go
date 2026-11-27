@@ -20,6 +20,7 @@ import (
 
 	"github.com/fishpond-studio/Weirgate/internal/auth"
 	"github.com/fishpond-studio/Weirgate/internal/channel"
+	"github.com/fishpond-studio/Weirgate/internal/channelquota"
 	"github.com/fishpond-studio/Weirgate/internal/config"
 	"github.com/fishpond-studio/Weirgate/internal/cryptox"
 	"github.com/fishpond-studio/Weirgate/internal/httpapi"
@@ -186,6 +187,7 @@ func run() error {
 		NotifyCache: channelCache.NotifyChange,
 	})
 
+	quotaService := channelquota.NewService()
 	handler := httpapi.NewRouter(httpapi.RouterConfig{
 		Health: &httpapi.HealthHandler{
 			DB:        store,
@@ -208,6 +210,7 @@ func run() error {
 			Cache:     channelCache,
 			Models:    store,
 			Health:    health,
+			Quota:     quotaService,
 		},
 		Rule: &httpapi.RuleHandler{
 			Rules:    store,

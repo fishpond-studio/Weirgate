@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,17 +17,30 @@ import (
 // --- helpers ---------------------------------------------------------------
 
 type memSessions struct {
+	mu    sync.RWMutex
 	items map[string]*auth.Session
 }
 
 func (m *memSessions) Get(_ context.Context, key string) (*auth.Session, error) {
-	return m.items[key], nil
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	session := m.items[key]
+	if session == nil {
+		return nil, nil
+	}
+	copy := *session
+	return &copy, nil
 }
 func (m *memSessions) Put(_ context.Context, key string, s *auth.Session, _ time.Duration) error {
-	m.items[key] = s
+	copy := *s
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.items[key] = &copy
 	return nil
 }
 func (m *memSessions) Delete(_ context.Context, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	delete(m.items, key)
 	return nil
 }

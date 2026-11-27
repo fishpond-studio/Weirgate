@@ -93,6 +93,14 @@ func GenerateToken() string {
 
 三者都只走环境变量，不存 DB。
 
+### 1.4 自定义额度凭据
+
+`channels.quota_key_enc BYTEA` 使用与渠道 API Key 相同的 AES-256-GCM 密钥加密，独立额度 Key 不进入 `quota_config` JSONB。渠道列表仅返回 `quota_key_configured: bool`；创建、更新、列表和额度快照响应均不回显明文。更新时留空保留旧凭据，切换为无鉴权/渠道 Key 或关闭自定义查询时清除密文。
+
+查询时只解密实际需要的凭据：内置查询或 `channel_key` 解密渠道 API Key，`custom_key` 解密独立额度 Key，`none` 且无代理时不要求解密服务。解密后的字节切片立即清空；代理 URL 同样只在本次查询期间解密。
+
+脚本模式仅向 Admin 开放，使用 Goja 隔离运行时，不暴露 `fetch`、`require`、文件系统、进程或网络 API；HTTP 请求仍由 Go 按 GET/POST、Header 黑名单、响应大小与重定向规则执行。`{{apiKey}}` / `{{quotaKey}}` 替换前做 JavaScript 字符串转义，鉴权来源必须与变量匹配；脚本错误与上游错误均不返回脚本内容、URL、请求头或凭据。脚本与提取器共享 5 秒中断预算，函数调用栈上限 256 层，HTTP 超时可配置且总体不超过 15 秒；Goja→Go 边界的 getter/导出异常（包括不可捕获的中断与栈溢出）会被转换为受控失败，不会导致后台刷新 goroutine panic。Goja 没有提供进程内堆内存硬上限，因此脚本模式仅面向可信 Admin；部署侧应通过容器/服务内存限制隔离单个脚本可能造成的内存峰值。官方套餐模板默认把渠道 Key 发往对应官方额度域名，不使用 OAuth/Cookie；模板仍是 Admin 可编辑脚本，不构成域名白名单。该隔离用于限制管理员误配置，不替代部署侧出站网络管控。
+
 ## 2. 身份认证
 
 ### 2.1 OIDC 授权码流程
@@ -406,6 +414,9 @@ var validGroupBy = map[string]string{
 | CORS | **不开启**。前端与 API 同源，由网关静态托管 |
 | CSRF | SameSite=Lax + Origin 校验 + 双提交 Token |
 | 开放重定向 | `redirect` 只允许站内相对路径 |
+| 上游额度探测 | 仅 admin；内置查询复用渠道密钥，自定义查询可复用渠道 Key 或独立加密 Key；复用代理；禁跟随重定向；10s 超时、响应体 ≤1 MiB；错误不回显上游响应体 |
+| 自定义额度 URL | 仅 Admin 显式配置；允许内网/私有上游；URL 禁止 userinfo/fragment，凭据不得放 query；部署侧限制管理权限与网关出站网络 |
+| 自定义请求头 | 最多 20 项，禁止覆盖鉴权、Cookie、Host、长度与连接管理头；名称/值长度与换行校验 |
 
 **为什么不做 CORS**：管理面板和 API 同源部署；开放 CORS 会增加被第三方页面利用的风险。
 
@@ -430,6 +441,9 @@ govulncheck ./...
 - [ ] `WEIRGATE_ENCRYPTION_KEY` / `WEIRGATE_SESSION_SECRET` 是随机生成的 32 字节，不是硬编码
 - [ ] OIDC `client_secret` 只走环境变量，不在仓库/镜像/日志里
 - [ ] 渠道 API Key 在 DB 里是加密的（`SELECT api_key_enc FROM channels LIMIT 1`）
+- [ ] 自定义额度 Key 在 DB 里是加密的（`SELECT quota_key_enc FROM channels WHERE quota_key_enc IS NOT NULL LIMIT 1`），响应中只有 `quota_key_configured`
+- [ ] 自定义额度 URL/Header/Body 未写入审计，错误响应未回显上游响应体
+- [ ] 额度脚本仅由可信 Admin 配置，进程已设置容器/服务内存限制
 - [ ] 用户 Token 在 DB 里是哈希（`SELECT key_hash FROM tokens LIMIT 1` 不是 `sk-` 开头）
 - [ ] 日志里搜不到 `sk-`、`Bearer`、`weirgate_session`
 - [ ] 会话 Cookie 是 `HttpOnly; Secure; SameSite=Lax`
@@ -473,3 +487,4 @@ govulncheck ./...
 |---|---|
 | 2026-11-05 | 初稿（工程版：静态 ADMIN_TOKEN、无 OIDC） |
 | 2026-11-05 | 收敛：OIDC/PKCE/state/nonce、Redis 会话、CSRF、角色权限、审计脱敏、开放重定向防护 |
+| 2026-11-28 | 额度脚本补充 Goja 调用栈上限与 getter/导出异常收敛，避免脚本配置导致进程崩溃 |

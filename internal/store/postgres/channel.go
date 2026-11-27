@@ -23,6 +23,10 @@ func (s *Store) CreateChannel(ctx context.Context, p channel.CreateParams) (*cha
 	if err != nil {
 		return nil, err
 	}
+	quotaConfig, err := json.Marshal(p.QuotaConfig.Normalize())
+	if err != nil {
+		return nil, fmt.Errorf("encode quota_config: %w", err)
+	}
 
 	var rec channel.Record
 	var modelsJSON []byte
@@ -31,12 +35,13 @@ func (s *Store) CreateChannel(ctx context.Context, p channel.CreateParams) (*cha
 	err = tx.QueryRowContext(ctx, `
 INSERT INTO channels (owner_id, name, type, base_url, api_key_enc, models, model_mapping, priority, weight, status,
                       auto_disable_enabled, auto_disable_threshold, auto_disable_latency_seconds,
-                      auto_disable_status_codes, auto_disable_keywords, proxy_url_enc)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                      auto_disable_status_codes, auto_disable_keywords, proxy_url_enc, quota_config, quota_key_enc)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
 RETURNING id, owner_id, name, type, base_url, api_key_enc, array_to_json(models)::text, model_mapping,
           priority, weight, status, created_at, updated_at`,
 		p.OwnerID, p.Name, p.Type, p.BaseURL, p.KeyEncrypted, p.Models, mapping, p.Priority, p.Weight, p.Status,
 		ad.Enabled, ad.Threshold, ad.LatencySeconds, ad.StatusCodes, ad.Keywords, p.ProxyURLEnc,
+		quotaConfig, p.QuotaKeyEnc,
 	).Scan(&rec.ID, &rec.OwnerID, &rec.Name, &rec.Type, &rec.BaseURL, &rec.KeyEncrypted, &modelsJSON,
 		&storedMapping, &rec.Priority, &rec.Weight, &rec.Status, &rec.CreatedAt, &rec.UpdatedAt)
 	if err != nil {
@@ -49,6 +54,8 @@ RETURNING id, owner_id, name, type, base_url, api_key_enc, array_to_json(models)
 	rec.KeyEncrypted = p.KeyEncrypted
 	rec.AutoDisable = ad
 	rec.ProxyURLEnc = p.ProxyURLEnc
+	rec.QuotaConfig = p.QuotaConfig.Normalize()
+	rec.QuotaKeyEnc = p.QuotaKeyEnc
 
 	if err := insertAbilities(ctx, tx, rec.ID, p.Models, p.Priority, p.Weight, p.Status); err != nil {
 		return nil, err
@@ -111,10 +118,24 @@ func (s *Store) UpdateChannel(ctx context.Context, id int64, p channel.UpdatePar
 	if p.ProxyURLEnc != nil {
 		current.ProxyURLEnc = p.ProxyURLEnc
 	}
+	if p.QuotaConfig != nil {
+		current.QuotaConfig = p.QuotaConfig.Normalize()
+	}
+	if p.QuotaKeyEnc != nil {
+		if len(p.QuotaKeyEnc) == 0 {
+			current.QuotaKeyEnc = nil
+		} else {
+			current.QuotaKeyEnc = p.QuotaKeyEnc
+		}
+	}
 
 	mapping, err := marshalMapping(current.ModelMapping)
 	if err != nil {
 		return nil, err
+	}
+	quotaConfig, err := json.Marshal(current.QuotaConfig)
+	if err != nil {
+		return nil, fmt.Errorf("encode quota_config: %w", err)
 	}
 
 	_, err = tx.ExecContext(ctx, `
@@ -122,12 +143,14 @@ UPDATE channels SET
   name = $2, base_url = $3, api_key_enc = $4, models = $5, model_mapping = $6,
   priority = $7, weight = $8, status = $9,
   auto_disable_enabled = $10, auto_disable_threshold = $11, auto_disable_latency_seconds = $12,
-  auto_disable_status_codes = $13, auto_disable_keywords = $14, proxy_url_enc = $15, updated_at = now()
+  auto_disable_status_codes = $13, auto_disable_keywords = $14, proxy_url_enc = $15,
+  quota_config = $16, quota_key_enc = $17, updated_at = now()
 WHERE id = $1`,
 		id, current.Name, current.BaseURL, current.KeyEncrypted, current.Models, mapping,
 		current.Priority, current.Weight, current.Status,
 		current.AutoDisable.Enabled, current.AutoDisable.Threshold, current.AutoDisable.LatencySeconds,
-		current.AutoDisable.StatusCodes, current.AutoDisable.Keywords, current.ProxyURLEnc)
+		current.AutoDisable.StatusCodes, current.AutoDisable.Keywords, current.ProxyURLEnc,
+		quotaConfig, current.QuotaKeyEnc)
 	if err != nil {
 		return nil, translateChannelErr(err)
 	}
@@ -263,7 +286,7 @@ SELECT c.id, c.owner_id, COALESCE(u.name, ''), c.name, c.type, c.base_url, c.api
        array_to_json(c.models)::text, c.model_mapping, c.priority, c.weight, c.status, c.created_at, c.updated_at,
        c.auto_disable_enabled, c.auto_disable_threshold, c.auto_disable_latency_seconds,
        array_to_json(c.auto_disable_status_codes)::text, array_to_json(c.auto_disable_keywords)::text,
-       c.proxy_url_enc
+       c.proxy_url_enc, c.quota_config, c.quota_key_enc
 FROM channels c
 LEFT JOIN users u ON u.id = c.owner_id`
 
@@ -312,13 +335,13 @@ func scanChannelRow(row scanner) (*channel.Record, error) {
 	var rec channel.Record
 	var modelsJSON []byte
 	var mapping []byte
-	var codesJSON, keywordsJSON []byte
+	var codesJSON, keywordsJSON, quotaConfig []byte
 
 	err := row.Scan(&rec.ID, &rec.OwnerID, &rec.OwnerName, &rec.Name, &rec.Type, &rec.BaseURL,
 		&rec.KeyEncrypted, &modelsJSON, &mapping, &rec.Priority, &rec.Weight, &rec.Status,
 		&rec.CreatedAt, &rec.UpdatedAt,
 		&rec.AutoDisable.Enabled, &rec.AutoDisable.Threshold, &rec.AutoDisable.LatencySeconds,
-		&codesJSON, &keywordsJSON, &rec.ProxyURLEnc)
+		&codesJSON, &keywordsJSON, &rec.ProxyURLEnc, &quotaConfig, &rec.QuotaKeyEnc)
 	if err != nil {
 		return nil, fmt.Errorf("scan channel: %w", err)
 	}
@@ -339,6 +362,10 @@ func scanChannelRow(row scanner) (*channel.Record, error) {
 		return nil, fmt.Errorf("decode auto_disable_keywords: %w", err)
 	}
 	rec.AutoDisable = normalizeAutoDisable(rec.AutoDisable)
+	if err := json.Unmarshal(quotaConfig, &rec.QuotaConfig); err != nil {
+		return nil, fmt.Errorf("decode quota_config: %w", err)
+	}
+	rec.QuotaConfig = rec.QuotaConfig.Normalize()
 	return &rec, nil
 }
 
@@ -446,6 +473,7 @@ func auditChannelView(rec channel.Record) map[string]any {
 		"weight":        rec.Weight,
 		"status":        rec.Status,
 		"auto_disable":  rec.AutoDisable,
+		"quota_query":   rec.QuotaConfig.Enabled,
 	}
 }
 

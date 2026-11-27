@@ -33,6 +33,83 @@ export interface Channel {
   model_mapping?: Record<string, string>
   auto_disable: AutoDisableConfig
   proxy_configured: boolean
+  quota_config: QuotaConfig
+  quota_key_configured: boolean
+  quota: QuotaSnapshot
+}
+
+export type QuotaAuthSource = "none" | "channel_key" | "custom_key"
+export type QuotaMode = "declarative" | "script"
+
+export interface QuotaConfigItem {
+  key: string
+  label: string
+  scope?: string
+  unit: string
+  window?: "minute" | "day" | "month"
+  limit_path?: string
+  used_path?: string
+  remaining_path?: string
+  unlimited_path?: string
+  reset_path?: string
+  divisor: number
+}
+
+export interface QuotaConfig {
+  enabled: boolean
+  mode: QuotaMode | ""
+  url: string
+  method: "GET" | "POST" | ""
+  auth_source: QuotaAuthSource | ""
+  auth_header: string
+  auth_prefix: string
+  headers?: Record<string, string> | null
+  body?: string
+  items?: QuotaConfigItem[] | null
+  script: string
+  timeout_seconds: number
+  refresh_interval_minutes: number
+}
+
+export type QuotaState = "ok" | "unsupported" | "error" | "unknown"
+export type QuotaSource =
+  | "openrouter_credits"
+  | "deepseek_balance"
+  | "moonshot_balance"
+  | "newapi_balance"
+  | "sub2api_balance"
+  | "response_headers"
+  | "custom"
+
+export interface QuotaItem {
+  key: string
+  label: string
+  plan_name?: string
+  scope?: string
+  limit?: number
+  used?: number
+  remaining?: number
+  unit: string
+  window?: string
+  reset_at?: string
+  unlimited?: boolean
+  extra?: string
+}
+
+export interface QuotaError {
+  code: string
+  message: string
+  retry_after_seconds?: number
+}
+
+export interface QuotaSnapshot {
+  state: QuotaState
+  source?: QuotaSource
+  checked_at?: string
+  last_success_at?: string
+  stale: boolean
+  items: QuotaItem[]
+  error?: QuotaError
 }
 
 export interface AutoDisableConfig {
@@ -55,6 +132,8 @@ export interface ChannelCreate {
   status?: number
   auto_disable?: AutoDisableConfig
   proxy_url?: string
+  quota_config?: QuotaConfig
+  quota_key?: string
 }
 
 export interface ChannelUpdate {
@@ -68,6 +147,8 @@ export interface ChannelUpdate {
   status?: number
   auto_disable?: AutoDisableConfig
   proxy_url?: string
+  quota_config?: QuotaConfig
+  quota_key?: string
 }
 
 export interface ChannelTestResult {

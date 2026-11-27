@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/fishpond-studio/Weirgate/internal/auth"
+	"github.com/fishpond-studio/Weirgate/internal/channel"
 	"github.com/fishpond-studio/Weirgate/internal/cryptox"
 	"github.com/fishpond-studio/Weirgate/migrations"
 	"github.com/stretchr/testify/assert"
@@ -44,7 +45,7 @@ func TestMigrate_IsIdempotent(t *testing.T) {
 	var count int
 	require.NoError(t, db.QueryRowContext(ctx,
 		`SELECT count(*) FROM schema_migrations`).Scan(&count))
-	assert.Equal(t, 4, count, "only the four up migrations should be recorded")
+	assert.Equal(t, 5, count, "only the five up migrations should be recorded")
 }
 
 func TestUpsertOIDCUser(t *testing.T) {
@@ -103,6 +104,61 @@ func TestTokenLifecycle(t *testing.T) {
 	assert.Equal(t, hash, stored)
 	assert.NotContains(t, stored, plain)
 }
+
+func TestChannelQuotaConfigPersistence(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	u, _, err := store.UpsertOIDCUser(ctx, auth.OIDCIdentity{
+		Issuer: "https://idp.test", Subject: "quota-owner", Name: "Quota Owner",
+	})
+	require.NoError(t, err)
+
+	config := channel.QuotaConfig{
+		Enabled: true, Mode: channel.QuotaModeDeclarative, URL: "https://quota.example.com/balance", Method: channel.QuotaMethodPost,
+		TimeoutSeconds: 10, RefreshIntervalMinutes: 5,
+		AuthSource: channel.QuotaAuthCustomKey, AuthHeader: "X-API-Key", AuthPrefix: "Token ",
+		Headers: map[string]string{"X-Tenant": "acme"}, Body: `{"period":"month"}`,
+		Items: []channel.QuotaConfigItem{{
+			Key: "balance", Label: "余额", Scope: "账户", Unit: "CNY", Window: "month",
+			LimitPath: "/data/limit", UsedPath: "/data/used", RemainingPath: "/data/remaining",
+			UnlimitedPath: "/data/unlimited", ResetPath: "/data/reset_at", Divisor: 100,
+		}},
+	}
+	created, err := store.CreateChannel(ctx, channel.CreateParams{
+		OwnerID: u.ID, Name: "custom-quota", Type: "openai", BaseURL: "https://upstream.example.com/v1",
+		KeyEncrypted: []byte{0}, Models: []string{"m"}, Status: channel.StatusEnabled,
+		QuotaConfig: config, QuotaKeyEnc: []byte("encrypted-quota-key"),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, config, created.QuotaConfig)
+	assert.Equal(t, []byte("encrypted-quota-key"), created.QuotaKeyEnc)
+
+	updated, err := store.UpdateChannel(ctx, created.ID, channel.UpdateParams{
+		Name: stringPtr("renamed-quota"),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, config, updated.QuotaConfig)
+	assert.Equal(t, []byte("encrypted-quota-key"), updated.QuotaKeyEnc)
+
+	disabled := channel.QuotaConfig{}
+	updated, err = store.UpdateChannel(ctx, created.ID, channel.UpdateParams{
+		QuotaConfig: &disabled, QuotaKeyEnc: []byte{},
+	})
+	require.NoError(t, err)
+	assert.False(t, updated.QuotaConfig.Enabled)
+	assert.Empty(t, updated.QuotaKeyEnc)
+
+	plain, err := store.CreateChannel(ctx, channel.CreateParams{
+		OwnerID: u.ID, Name: "default-quota", Type: "openai", BaseURL: "https://upstream.example.com/v1",
+		KeyEncrypted: []byte{0}, Models: []string{"m"}, Status: channel.StatusEnabled,
+	})
+	require.NoError(t, err)
+	assert.False(t, plain.QuotaConfig.Enabled)
+	assert.Empty(t, plain.QuotaKeyEnc)
+}
+
+func stringPtr(value string) *string { return &value }
 
 func TestFindTokenByHash_DisabledUserRejected(t *testing.T) {
 	db := newTestSchema(t)

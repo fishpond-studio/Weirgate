@@ -422,6 +422,32 @@ GET /api/channels?type=openai&model=gpt-4o&status=1&mine=1&page=1&page_size=50
         "weight": 100,
         "status": 1,
         "health": "ok",
+        "quota_config": {
+          "enabled": false,
+          "url": "",
+          "method": "",
+          "auth_source": "",
+          "auth_header": "",
+          "auth_prefix": "",
+          "headers": null,
+          "body": "",
+          "items": null
+        },
+        "quota_key_configured": false,
+        "quota": {
+          "state": "ok",
+          "source": "newapi_balance",
+          "checked_at": "2026-11-27T08:00:00Z",
+          "stale": false,
+          "items": [
+            {
+              "key": "key_balance",
+              "label": "密钥额度",
+              "remaining": 5,
+              "unit": "usd"
+            }
+          ]
+        },
         "created_at": "2026-11-01T00:00:00Z",
         "updated_at": "2026-11-01T00:00:00Z",
         "can_edit": true
@@ -438,8 +464,8 @@ GET /api/channels?type=openai&model=gpt-4o&status=1&mine=1&page=1&page_size=50
 
 | 字段 | admin |
 |---|---|
-| `name` / `type` / `models` / `priority` / `weight` / `status` / `health` / `base_url` / `model_mapping` | ✅ |
-| `api_key` | ❌（永远不返回） |
+| `name` / `type` / `models` / `priority` / `weight` / `status` / `health` / `base_url` / `model_mapping` / `quota_config` / `quota_key_configured` / `quota` | ✅ |
+| `api_key` / `quota_key` | ❌（永远不返回；`quota_key_configured` 仅表示是否已保存独立额度凭据） |
 
 `can_edit` 表示当前用户是否有权修改（admin 恒为 `true`）。
 
@@ -476,6 +502,8 @@ admin 添加渠道，渠道进入共享池。
 | `status` | 可选，默认 1 |
 | `auto_disable` | 可选；对象 `{enabled, threshold, latency_seconds, status_codes, keywords}`，见下 |
 | `proxy_url` | 可选；出站代理 URL，scheme 限 `http/https/socks5/socks5h`，≤2048 字符；凭据加密落库，**永不返回**（视图仅 `proxy_configured: bool`）。更新时缺省/null 保持、`""` 清除 |
+| `quota_config` | 可选；自定义上游额度查询配置，见下。`enabled=false` 时关闭自定义查询并恢复内置识别 |
+| `quota_key` | 可选；`quota_config.auth_source=custom_key` 时必填，8–4096 字符且不含换行；AES-256-GCM 加密落库，**永不返回**。更新时留空保持旧凭据；切换为其它鉴权或关闭自定义查询时自动清除 |
 
 **自动禁用（`auto_disable`）**：`enabled` 开关；`threshold` 连续命中次数 `[1, 1000]`（默认 5）；`latency_seconds` 耗时阈值 `[0, 3600]`（0 表示不检查）；`status_codes` HTTP 状态码列表（≤50 项，100–599）；`keywords` 上游错误关键字列表（≤50 项，1–128 字符，不区分大小写）。任一条件命中即计一次失败，**连续** `threshold` 次后渠道自动停用（`status=2`），写 `channel.auto_disable` 审计（actor 为系统/NULL）；成功或未命中则清零计数。客户端取消（`end_reason=client_gone`，含传输层 499）**不计为命中，也不清零已有计数**，与 cooldown/用量错误口径一致——即使 `status_codes` 列入 499 或取消请求超过耗时阈值。计数在 relay 进程内存中，重启清零；**恢复为手动**（重新启用渠道）。
 
@@ -524,6 +552,148 @@ admin。测试已保存渠道的连通性。
 admin。代理上游模型目录，供渠道表单勾选模型。请求体 `{type, base_url, api_key, proxy_url?, channel_id?}`（`api_key` 可为空，兼容无鉴权上游；传 `channel_id` 时空 `proxy_url`/`api_key` 回退到已存渠道的解密值，编辑态无需回显密钥）；网关按协议拼接 `GET {base_url}/models` 并设置对应鉴权头，10 秒超时，响应体上限 1 MiB。**不跟随重定向**（含代理 client）：net/http 会把鉴权头复制到重定向请求，跟随 302 等于把上游密钥交给跳转目标，故重定向一律按上游错误处理。
 
 **响应**：`{"success":true,"data":{"items":["gpt-4o",...]}}`（去重、字典序；Gemini 的 `models/` 前缀已剥离）。上游不可达或非 200 返回 502 `upstream_error`。
+
+#### GET /api/channels/:id/quota
+
+admin。返回该渠道最近一次额度快照，**不触发上游请求**。未查询过时返回 `state=unknown`。快照只在进程内缓存，重启后需重新刷新；查询失败不会影响渠道列表、健康状态或 AI 转发。
+
+#### POST /api/channels/:id/quota
+
+admin。强制刷新单个渠道的额度快照，响应为 `{"success":true,"data":<quota>}`。额度属于辅助信息，即使上游不支持或查询失败也返回 HTTP 200，通过 `state` / `error` 表达；仅渠道不存在返回 404，服务未配置返回 503。
+
+#### POST /api/channels/quota/refresh
+
+admin。批量刷新当前页渠道，请求体 `{"ids":[1,2,3]}`；`ids` 必填、去重后 1–50 个。响应为 `{"success":true,"data":{"items":{"1":<quota>,"2":<quota>}}}`。服务端并发最多 4 个，同一渠道并发刷新合并为一次；单个失败不影响其他渠道，批量总超时 15 秒。
+
+#### POST /api/channels/quota/test
+
+admin。脚本配置保存前的草稿测试，请求体 `{channel_id?, base_url, api_key?, proxy_url?, quota_key?, quota_config}`；仅支持 `quota_config.mode=script`。编辑已保存渠道时可传 `channel_id`，显式提供的凭据覆盖已存值，留空则回退到已存值。响应 shape 与单渠道刷新一致；无效草稿返回 HTTP 400，脚本运行结果（含失败）返回 HTTP 200。**不写数据库、不更新缓存、不使已有快照失效**，并复用批量刷新的并发限制与 CSRF 校验。
+
+**额度快照契约**
+
+| 字段 | 说明 |
+|---|---|
+| `state` | `ok` / `unsupported` / `error` / `unknown` |
+| `source` | `openrouter_credits` / `deepseek_balance` / `moonshot_balance` / `newapi_balance` / `sub2api_balance` / `response_headers` / `custom`；未知或无来源时省略 |
+| `checked_at` | 最近一次实际查询时间；未查询时省略 |
+| `last_success_at` | 最近一次成功查询时间；查询失败并保留上次成功数据时存在 |
+| `stale` | 最近一次成功快照超过 5 分钟；失败时若保留旧数据也可能为 `true` |
+| `items` | 额度项；`ok` 时非空，未知/不支持时为空；查询失败时可保留上次成功项 |
+| `error` | `{code,message,retry_after_seconds?}`；仅 `state=error` 时存在，不包含上游响应体、URL 或密钥 |
+
+额度项字段：`key`（稳定标识）、`label`（展示名）、`scope`（可选，币种等范围）、`limit` / `used` / `remaining`（可选数值）、`unit`（`usd` / `cny` / 上游币种 / `requests` / `tokens`）、`window`（可选时间窗口）、`reset_at`（可选 RFC3339）、`unlimited`（可选布尔）、`plan_name` / `extra`（脚本可返回的套餐名与补充说明）。数值字段不知道时省略，**不得用 0 代替未知**。
+
+**自定义额度查询（`quota_config`）**
+
+支持 `declarative`（表单 + JSON Pointer）与 `script`（JavaScript）两种模式，公共字段如下；未设置 `mode` 的旧配置按 `declarative` 处理。
+
+```json
+{
+  "mode": "declarative",
+  "enabled": true,
+  "timeout_seconds": 10,
+  "refresh_interval_minutes": 5
+}
+```
+
+| 字段 | 规则 |
+|---|---|
+| `mode` | `declarative`（默认）/ `script` |
+| `timeout_seconds` | HTTP 请求超时，1–30 秒，默认 10 |
+| `refresh_interval_minutes` | 面板打开时按到期时间自动刷新的间隔，0–1440 分钟；0 表示仅手动，默认 0 |
+
+`declarative` 配置示例：
+
+```json
+{
+  "quota_config": {
+    "enabled": true,
+    "mode": "declarative",
+    "timeout_seconds": 10,
+    "refresh_interval_minutes": 5,
+    "url": "https://quota.example.com/api/balance?tenant=acme",
+    "method": "POST",
+    "auth_source": "custom_key",
+    "auth_header": "X-API-Key",
+    "auth_prefix": "Token ",
+    "headers": {"X-Tenant": "acme"},
+    "body": "{\"period\":\"month\"}",
+    "items": [
+      {
+        "key": "account_balance",
+        "label": "账户余额",
+        "scope": "账户",
+        "unit": "cny",
+        "window": "month",
+        "remaining_path": "/data/balance",
+        "unlimited_path": "/data/unlimited",
+        "reset_path": "/data/reset_at",
+        "divisor": 100
+      }
+    ]
+  },
+  "quota_key": "custom-quota-credential"
+}
+```
+
+| 字段 | 规则 |
+|---|---|
+| `enabled` | 开启后优先于内置 provider，对 OpenAI 官方、Claude 等协议也生效；默认关闭 |
+| `url` | 必填，1–2048 字符；仅 `http`/`https`，允许 query，禁止 userinfo 与 fragment；不得在 URL 中放密钥 |
+| `method` | `GET` / `POST`，默认 `GET` |
+| `auth_source` | `none`（默认）/ `channel_key`（复用渠道 API Key）/ `custom_key`（独立加密 Key） |
+| `auth_header` | 鉴权头名称，默认 `Authorization`；仅 `channel_key` / `custom_key` 使用，必须是合法 HTTP Header 名 |
+| `auth_prefix` | 鉴权值前缀，默认空；如 `Bearer ` / `Token `，≤128 字符且不含换行 |
+| `headers` | 可选静态请求头，最多 20 项；名称合法、值 ≤1024 字符且无换行；禁止 `Authorization`、`Proxy-Authorization`、`Cookie`、`Host`、`Content-Length`、`Transfer-Encoding`、`Connection` |
+| `body` | 可选 JSON 字符串，≤16 KiB；仅 `POST` 可用；非空时设置 `Content-Type: application/json` |
+| `items` | 必填，1–20 项；`key` 在渠道内唯一，`label` 1–80 字符，`unit` 1–32 字符，`window` 可为空或 `minute` / `day` / `month` |
+| `limit_path` / `used_path` / `remaining_path` | 可选 JSON Pointer；至少配置一个额度值路径或 `unlimited_path` |
+| `unlimited_path` | 可选 JSON Pointer，目标必须是布尔值；`true` 表示不限量 |
+| `reset_path` | 可选 JSON Pointer，目标为 RFC3339 字符串或 Unix 秒（字符串/数字），转换为 UTC RFC3339 |
+| `divisor` | 数值换算除数，默认 1；必须有限、`>0` 且 `≤1e12`，例如上游返回分时填 `100` |
+
+`script` 模式保存 `script`（1–32768 字符），不使用 `url` / `method` / `headers` / `body` / `items` 字段：
+
+```js
+({
+  request: {
+    url: "{{baseUrl}}/quota",
+    method: "POST",
+    headers: { Authorization: "Bearer {{apiKey}}" },
+    body: { period: "month" }
+  },
+  extractor: function (response) {
+    const data = response.body.data ?? response.body
+    return {
+      isValid: true,
+      planName: data.plan_name,
+      remaining: data.remaining,
+      unit: "USD",
+      window: "month",
+      reset_at: data.reset_at,
+      extra: data.extra
+    }
+  }
+})
+```
+
+脚本在 Goja 隔离环境运行，不提供 `fetch`、`require`、文件、进程或网络 API；HTTP 仅由 Go 执行。支持变量 `{{baseUrl}}`、`{{apiKey}}`（要求 `auth_source=channel_key`）、`{{quotaKey}}`（要求 `auth_source=custom_key`），凭据按 JavaScript 字符串转义后替换，应放在字符串字面量中使用。`request` 支持 GET/POST、最多 20 个头和 ≤16 KiB 的 JSON Body；禁止 `Cookie`、`Host`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Authorization`。`extractor(response)` 可读取 `status`、`ok`、`headers`、`text`、`body`，返回单个额度对象或 1–20 个额度对象组成的数组；每项包含 `isValid` 及额度字段，`window` 支持 `minute` / `hour` / `day` / `week` / `month` / `year`。任一返回项 `isValid=false` 时整个快照为不支持；空数组、超过 20 项或非法字段返回 `invalid_response`。脚本执行累计上限 5 秒，超时返回 `script_timeout`；函数调用栈上限 256 层，Goja→Go 边界的 getter/导出异常（包括不可捕获的中断与栈溢出）统一转为受控失败，错误信息保持脱敏。Goja 不提供堆内存硬上限，脚本配置权限须限制给可信 Admin，并由部署侧内存限制兜底。
+
+内置官方编程套餐模板覆盖 Kimi For Coding、智谱 GLM（国内/国际）、MiniMax、OpenCode Go、Ollama Cloud、小米 MiMo Token Plan。模板复用渠道 API Key，不使用 OAuth 或浏览器 Cookie；智谱使用原始 Key 请求头，其余使用 Bearer。模板默认请求对应官方额度域名，可同时返回多个时间窗口；不包含 OpenAI/Claude 官方套餐预设。官方端点与响应字段参考 [cc-switch](https://github.com/farion1231/cc-switch)（MIT）。
+
+JSON Pointer 遵循 RFC 6901 的 `/` 分段、`~0`（`~`）与 `~1`（`/`）转义，支持对象与数组下标。数值可来自 JSON 数字或可解析的字符串；保留零值，未知字段不得用 0 代替。配置的任一取值路径缺失、类型错误或 JSON 无效时，整个快照返回 `error=invalid_response`，不回显上游内容。
+
+自定义查询复用渠道出站代理和同一套安全边界：HTTP 超时由 `timeout_seconds` 配置（默认 10 秒）、总体超时 15 秒、响应体 ≤1 MiB、拒绝重定向、错误脱敏。URL 由 Admin 显式配置，允许访问内网/私有上游，因此部署侧需限制管理权限与网关出站网络；不把“允许内网”当作对不可信用户的 SSRF 防护。审计仅记录 `quota_query.enabled`，不记录 URL、请求头、请求体或任何凭据。
+
+**自动识别顺序与边界**
+
+1. `quota_config.enabled=true` 时优先执行自定义查询，`source=custom`；关闭后恢复以下内置识别。
+2. 未开启自定义查询时，OpenAI 官方与 Claude 渠道不查询额度，直接返回 `unsupported`；不影响这两种协议的正常转发。
+3. 已知供应商按主机匹配：OpenRouter 查询 `/api/v1/credits`，DeepSeek 查询 `/user/balance`，Moonshot 查询 `/v1/users/me/balance`。
+4. 其他 OpenAI 兼容渠道依次探测 `/api/usage/token`（new-api）、`/v1/usage`（sub2api）及上述供应商接口；new-api 的 `total_available` 按 `500000` 折算为美元，`unlimited_quota=true` 时展示不限量密钥额度，并保留可用的账户额度。
+5. 回退方式：同源 `GET /models`，解析 `x-ratelimit-limit-*`、`x-ratelimit-remaining-*` 与 `x-ratelimit-reset-*` 响应头；Gemini 仅在上游实际返回可识别额度头时可用，否则为 `unsupported`。
+6. 所有查询复用渠道已保存的 API Key 与出站代理；10 秒连接/请求超时、总查询上限 15 秒、响应体上限 1 MiB；**不跟随重定向**，避免把鉴权头转发给其他主机。
+7. 成功快照缓存 5 分钟，错误缓存 1 分钟，不支持缓存 1 小时；手动刷新绕过缓存。失败时保留上次成功数据并标记 `last_success_at` / `stale`。额度不参与调度、不自动禁用渠道，也不写 `usage_logs`。
 
 #### POST /api/channels/test
 
@@ -1051,4 +1221,8 @@ X-RateLimit-Reset: 1762300030
 | 2026-11-22 | PR #7 评审修正：明确 `/api/usage/summary` 分组 `LIMIT 100` 截断口径（`total` 不受影响） |
 | 2026-11-25 | M6：渠道管理（含规则、`/api/models`）收紧为 admin 专属；新增 `POST /api/channels/fetch-models`、`POST /api/channels/test`（瞬态测活）、`GET /api/usage/totals`、`GET /api/model-stats`（12h 模型状态） |
 | 2026-11-25 | M6 PR-3：渠道 `auto_disable` 策略（连续失败 N 次自动停用、手动恢复）；用量全链路缓存 Token 计量；新增 `GET /api/usage/analysis`（admin 数据看板）与 `GET /api/usage/ranking`（双角色排行榜，用户榜可关）；渠道可选出站代理（http/https/socks5/socks5h，加密落库永不返回，探测端点支持 channel_id 回退） |
+| 2026-11-27 | 渠道列表新增 `quota` 快照；新增 `GET /api/channels/:id/quota`、`POST /api/channels/:id/quota` 与 `POST /api/channels/quota/refresh`，支持 OpenRouter、DeepSeek、Moonshot、new-api、sub2api 和响应头回退 |
+| 2026-11-27 | 新增 `quota_config` / `quota_key` 自定义额度查询契约：GET/POST、静态头、JSON 请求体、三种鉴权、独立加密 Key、JSON Pointer 多额度项、除数与重置时间 |
+| 2026-11-27 | 扩展 `quota_config.mode=script`、超时/刷新间隔与 `POST /api/channels/quota/test` 草稿测试；快照额度项新增 `plan_name` / `extra` |
 | 2026-11-27 | M7 部署（PR #13）：登记 `weirgate_data_dir_writable` gauge（落盘兜底数据目录可用性，启动写探测置位） |
+| 2026-11-28 | 额度脚本明确 256 层调用栈上限与 getter/导出异常收敛语义 |

@@ -25,6 +25,8 @@ type Record struct {
 	Status       int
 	AutoDisable  AutoDisable
 	ProxyURLEnc  []byte // encrypted proxy URL; nil means direct
+	QuotaConfig  QuotaConfig
+	QuotaKeyEnc  []byte // encrypted custom quota credential; nil means unset
 	CreatedAt    time.Time
 	UpdatedAt    time.Time
 }
@@ -106,6 +108,8 @@ type CreateParams struct {
 	Status       int
 	AutoDisable  AutoDisable
 	ProxyURLEnc  []byte
+	QuotaConfig  QuotaConfig
+	QuotaKeyEnc  []byte
 	Audit        AuditEntry
 }
 
@@ -121,6 +125,8 @@ type UpdateParams struct {
 	Status       *int
 	AutoDisable  *AutoDisable
 	ProxyURLEnc  []byte // nil means keep the existing proxy
+	QuotaConfig  *QuotaConfig
+	QuotaKeyEnc  []byte // nil means keep the existing quota credential
 	Audit        AuditEntry
 }
 
@@ -177,6 +183,8 @@ func (r *Record) AsChannel() *Channel {
 		Status:       r.Status,
 		AutoDisable:  r.AutoDisable,
 		ProxyURLEnc:  r.ProxyURLEnc,
+		QuotaConfig:  r.QuotaConfig,
+		QuotaKeyEnc:  r.QuotaKeyEnc,
 		CreatedAt:    r.CreatedAt,
 		UpdatedAt:    r.UpdatedAt,
 	}
