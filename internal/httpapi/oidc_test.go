@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +33,24 @@ type mockIdP struct {
 	tokenFunc func(t *testing.T) string
 	// signWith overrides the signing key to simulate a foreign IdP.
 	signWith *rsa.PrivateKey
+	// issuerSuffix is appended to the issuer published by the discovery
+	// document, emulating IdPs that advertise a trailing slash.
+	issuerSuffix string
+	// paths records every request path as received, before any redirect.
+	pathsMu sync.Mutex
+	paths   []string
+}
+
+func (m *mockIdP) recordPath(p string) {
+	m.pathsMu.Lock()
+	defer m.pathsMu.Unlock()
+	m.paths = append(m.paths, p)
+}
+
+func (m *mockIdP) recordedPaths() []string {
+	m.pathsMu.Lock()
+	defer m.pathsMu.Unlock()
+	return slices.Clone(m.paths)
 }
 
 func newMockIdP(t *testing.T) *mockIdP {
@@ -45,7 +65,7 @@ func newMockIdP(t *testing.T) *mockIdP {
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		base := "http://" + r.Host
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"issuer":                                base,
+			"issuer":                                base + m.issuerSuffix,
 			"authorization_endpoint":                base + "/authorize",
 			"token_endpoint":                        base + "/token",
 			"jwks_uri":                              base + "/jwks",
@@ -79,7 +99,10 @@ func newMockIdP(t *testing.T) *mockIdP {
 		_ = json.NewEncoder(w).Encode(map[string]string{"id_token": m.tokenFunc(t)})
 	})
 
-	m.srv = httptest.NewServer(mux)
+	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		m.recordPath(r.URL.Path)
+		mux.ServeHTTP(w, r)
+	}))
 	t.Cleanup(m.srv.Close)
 	return m
 }
@@ -169,6 +192,50 @@ func TestOIDC_CompleteLoginVerifiesSignature(t *testing.T) {
 	assert.Equal(t, "alice@example.com", identity.Email)
 	assert.Equal(t, "Alice", identity.Name)
 	assert.True(t, identity.EmailVerified)
+}
+
+// IdPs may publish an issuer with a trailing slash. The configured value has to
+// reach the verifier unchanged or every callback fails issuer validation, and
+// discovery must not double the slash when composing the well-known URL.
+func TestOIDC_CompleteLoginWithTrailingSlashIssuer(t *testing.T) {
+	idp := newMockIdP(t)
+	idp.issuerSuffix = "/"
+	c := newOIDCFor(idp)
+	c.Issuer = idp.issuer() + "/"
+	ctx := context.Background()
+
+	raw, err := c.BeginLogin(ctx)
+	require.NoError(t, err)
+	u, _ := url.Parse(raw)
+	state := u.Query().Get("state")
+
+	stored, err := c.States.Take(ctx, state)
+	require.NoError(t, err)
+	require.NoError(t, c.States.Put(ctx, state, stored, time.Minute))
+
+	idp.tokenFunc = func(t *testing.T) string {
+		return idp.idToken(t, jwt.MapClaims{
+			"iss":            c.Issuer,
+			"sub":            "user-1",
+			"aud":            "weirgate",
+			"exp":            time.Now().Add(10 * time.Minute).Unix(),
+			"iat":            time.Now().Unix(),
+			"nonce":          stored.Nonce,
+			"email":          "alice@example.com",
+			"email_verified": true,
+		})
+	}
+
+	identity, err := c.CompleteLogin(ctx, "code-123", state)
+	require.NoError(t, err)
+	assert.Equal(t, "user-1", identity.Subject)
+	assert.Equal(t, c.Issuer, identity.Issuer)
+
+	paths := idp.recordedPaths()
+	assert.Contains(t, paths, "/.well-known/openid-configuration")
+	for _, p := range paths {
+		assert.NotContains(t, p, "//", "request path %q was built from a doubled slash", p)
+	}
 }
 
 func TestOIDC_CompleteLoginRejectsTokenFromForeignKey(t *testing.T) {
