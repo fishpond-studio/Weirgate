@@ -337,6 +337,21 @@ func TestQuotaScriptHTTPTimeoutUsesConfiguration(t *testing.T) {
 	assert.Less(t, time.Since(started), 2*time.Second)
 }
 
+func TestQuotaScriptHTTPCallIsNotLimitedByScriptTimer(t *testing.T) {
+	service, ch, _ := quotaFixture(t, channel.ProtocolOpenAI, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(5500 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"remaining":1}`))
+	})
+	ch.QuotaConfig = channel.QuotaConfig{
+		Enabled: true, Mode: channel.QuotaModeScript, TimeoutSeconds: 7,
+		Script: `({request:{url:"{{baseUrl}}/quota"},extractor:function(response){return {isValid:true,remaining:response.body.remaining};}})`,
+	}
+	started := time.Now()
+	snapshot := service.ForceRefresh(context.Background(), ch)
+	require.Equal(t, StateOK, snapshot.State, snapshot.Error)
+	assert.Greater(t, time.Since(started), 5*time.Second)
+}
+
 func TestQuotaScriptInvalidResult(t *testing.T) {
 	service, ch, _ := quotaFixture(t, channel.ProtocolOpenAI, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"balance":1}`))

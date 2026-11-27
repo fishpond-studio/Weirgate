@@ -113,9 +113,8 @@ func parseCustomItems(document any, configs []channel.QuotaConfigItem, now time.
 				if !ok {
 					return nil, errors.New("missing numeric value")
 				}
-				if unlimited, ok := value.(bool); ok && unlimited {
-					item.Unlimited = true
-					break
+				if _, ok := value.(bool); ok {
+					return nil, errors.New("invalid numeric value")
 				}
 				number, ok := quotaNumber(value)
 				if !ok || math.IsNaN(number) || math.IsInf(number, 0) {
