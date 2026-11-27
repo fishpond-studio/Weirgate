@@ -2,6 +2,8 @@ package channelquota
 
 import (
 	"context"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
@@ -183,7 +185,7 @@ func (s *Service) refresh(ctx context.Context, ch *channel.Channel, force bool) 
 
 	go func() {
 		defer cancel()
-		snapshot := s.fetch(callCtx, ch)
+		snapshot := s.safeFetch(callCtx, ch)
 
 		s.mu.Lock()
 		if s.versions[ch.ID] == version {
@@ -222,6 +224,18 @@ func (s *Service) refresh(ctx context.Context, ch *channel.Channel, force bool) 
 	case <-ctx.Done():
 		return Failure("timeout", "查询上游额度超时")
 	}
+}
+
+func (s *Service) safeFetch(ctx context.Context, ch *channel.Channel) (snapshot Snapshot) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			slog.Error("quota refresh panic", "channel_id", ch.ID, "panic_type", fmt.Sprintf("%T", recovered))
+			snapshot = Failure("internal_error", "额度查询失败")
+			snapshot.CheckedAt = s.now().UTC().Format(time.RFC3339)
+			snapshot.Items = []Item{}
+		}
+	}()
+	return s.fetch(ctx, ch)
 }
 
 func (s *Service) fetch(ctx context.Context, ch *channel.Channel) Snapshot {

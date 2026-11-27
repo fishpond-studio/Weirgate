@@ -121,7 +121,7 @@ export const QUOTA_SCRIPT_TEMPLATES: QuotaScriptTemplate[] = [
     authSource: "channel_key",
     script: `({
   request: {
-    url: "{{baseUrl}}".replace(/^(https?:\/\/[^/?#]+).*$/, "$1") + "/api/usage/token",
+    url: "{{baseUrl}}".replace(/^(https?:\/\/[^/?#]+).*$/i, "$1") + "/api/usage/token",
     method: "GET",
     headers: {
       Authorization: "Bearer {{apiKey}}"
@@ -148,7 +148,7 @@ export const QUOTA_SCRIPT_TEMPLATES: QuotaScriptTemplate[] = [
     authSource: "channel_key",
     script: `({
   request: {
-    url: "{{baseUrl}}".replace(/^(https?:\/\/[^/?#]+).*$/, "$1") + "/v1/usage",
+    url: "{{baseUrl}}".replace(/^(https?:\/\/[^/?#]+).*$/i, "$1") + "/v1/usage",
     method: "GET",
     headers: {
       Authorization: "Bearer {{apiKey}}"

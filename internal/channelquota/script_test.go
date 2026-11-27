@@ -180,6 +180,16 @@ func TestQuotaScriptThrowingGettersAreContained(t *testing.T) {
 			wantCode: "invalid_config",
 		},
 		{
+			name:     "request getter recursion",
+			script:   `({get request(){function recurse(){return recurse();} return recurse();},extractor:function(){return {isValid:true}}})`,
+			wantCode: "script_error",
+		},
+		{
+			name:     "request getter timeout",
+			script:   `({get request(){while (true) {}},extractor:function(){return {isValid:true}}})`,
+			wantCode: "script_timeout",
+		},
+		{
 			name:     "extractor getter",
 			script:   `({request:{url:"{{baseUrl}}/quota"},get extractor(){throw new Error("extractor getter")}})`,
 			wantCode: "script_error",
@@ -235,6 +245,7 @@ func TestCompatibleQuotaTemplatesUseUpstreamRoot(t *testing.T) {
 				assert.Equal(t, tt.path, r.URL.Path)
 				_, _ = w.Write([]byte(tt.body))
 			})
+			ch.BaseURL = strings.ToUpper(ch.BaseURL)
 			ch.QuotaConfig = channel.QuotaConfig{
 				Enabled: true, Mode: channel.QuotaModeScript, AuthSource: channel.QuotaAuthChannelKey, Script: script,
 			}

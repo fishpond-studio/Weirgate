@@ -67,14 +67,14 @@ func (p *prober) script() Snapshot {
 	}
 	var extractor goja.Callable
 	var hasExtractor bool
-	if err := vm.Try(func() { extractor, hasExtractor = goja.AssertFunction(obj.Get("extractor")) }); err != nil {
+	if err := scriptTry(vm, func() { extractor, hasExtractor = goja.AssertFunction(obj.Get("extractor")) }); err != nil {
 		return scriptFailure(err)
 	}
 	if !hasExtractor {
 		return Failure("invalid_config", "额度查询脚本缺少 extractor 函数")
 	}
 	var requestValue any
-	if err := vm.Try(func() { requestValue = obj.Get("request").Export() }); err != nil {
+	if err := scriptTry(vm, func() { requestValue = obj.Get("request").Export() }); err != nil {
 		return scriptFailure(err)
 	}
 	request, err := parseScriptRequest(requestValue)
@@ -108,7 +108,7 @@ func (p *prober) script() Snapshot {
 		return scriptFailure(err)
 	}
 	var resultValue any
-	if err := vm.Try(func() { resultValue = extracted.Export() }); err != nil {
+	if err := scriptTry(vm, func() { resultValue = extracted.Export() }); err != nil {
 		return scriptFailure(err)
 	}
 	results, unsupported, err := parseScriptResults(resultValue)
@@ -147,6 +147,23 @@ func scriptFailure(err error) Snapshot {
 		return Failure("script_timeout", "额度查询脚本执行超时")
 	}
 	return Failure("script_error", "额度查询脚本执行失败")
+}
+
+// Goja re-panics uncatchable timeout and stack-overflow errors instead of returning them from Try.
+func scriptTry(vm *goja.Runtime, fn func()) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			if recoveredErr, ok := recovered.(error); ok {
+				err = recoveredErr
+				return
+			}
+			err = errors.New("script execution failed")
+		}
+	}()
+	if exception := vm.Try(fn); exception != nil {
+		return exception
+	}
+	return nil
 }
 
 func substituteQuotaVariables(script string, ch *channel.Channel) string {
