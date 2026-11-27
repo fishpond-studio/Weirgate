@@ -535,7 +535,7 @@ for tier := 0; tier <= maxTier; tier++ {
 
 每个渠道可配置 `quota_config.enabled` 的自定义额度接口，优先于内置 provider，因此 OpenAI 官方、Claude 等协议也可展示自定义额度。支持 `declarative` 表单配置（GET/POST、静态头、JSON 请求体、无鉴权/渠道 Key/独立加密 Key、JSON Pointer 多额度项、除数和重置时间），以及 `script` 脚本配置（Goja 隔离执行、request + extractor、变量替换、模板与保存前测试）。脚本模板包含 Kimi、智谱、MiniMax、OpenCode Go、Ollama Cloud、MiMo 官方编程套餐，默认使用渠道 Key 请求官方额度域名；提取器可一次返回多个窗口。完整字段与校验见 [02-api-contract.md](02-api-contract.md#51-渠道管理admin)。关闭自定义查询后恢复内置识别，额度始终不参与调度、不自动禁用渠道，也不写 `usage_logs`。
 
-`timeout_seconds` 控制单次 HTTP 超时；`refresh_interval_minutes>0` 时，Admin 打开渠道管理页后按各渠道 `checked_at` 判断是否到期，每 30 秒检查一次并批量强制刷新；页面隐藏时暂停，0 表示仅手动。自动刷新不弹通知，仍受进程内缓存、singleflight、批量并发 4 与总体超时约束。脚本草稿测试不落库、不更新缓存。
+`timeout_seconds` 控制单次 HTTP 超时；`refresh_interval_minutes>0` 时，Admin 打开渠道管理页后按各渠道 `checked_at` 判断是否到期，每 30 秒检查一次并批量强制刷新；页面隐藏时暂停，0 表示仅手动。自动刷新不弹通知，静默失败也不会立即重试，仍按 30 秒轮询节流；仍受进程内缓存、singleflight、批量并发 4 与总体超时约束。脚本草稿测试不落库、不更新缓存。
 
 快照在进程内缓存：成功 5 分钟、错误 1 分钟、不支持 1 小时。额度查询失败只记录快照错误，**不影响路由、健康状态、自动禁用或 AI 请求**。接口与安全边界见 [02-api-contract.md](02-api-contract.md#51-渠道管理admin)。
 
@@ -588,3 +588,4 @@ for tier := 0; tier <= maxTier; tier++ {
 | 2026-11-27 | 新增上游额度快照：OpenRouter、DeepSeek、Moonshot、new-api、sub2api、响应头回退；进程内缓存，Admin 手动/批量刷新，不影响路由 |
 | 2026-11-27 | 新增渠道自定义额度查询：GET/POST、三种鉴权、独立加密 Key、JSON Pointer 多额度项；优先于内置 provider，关闭后恢复原识别 |
 | 2026-11-27 | 新增脚本额度模式、保存前草稿测试与面板按渠道间隔自动刷新；脚本 5 秒中断、HTTP 超时可配置 |
+| 2026-11-28 | 自动额度刷新的静默失败按 30 秒轮询节流，不再立即重试 |

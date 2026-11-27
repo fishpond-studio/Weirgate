@@ -677,7 +677,7 @@ admin。脚本配置保存前的草稿测试，请求体 `{channel_id?, base_url
 })
 ```
 
-脚本在 Goja 隔离环境运行，不提供 `fetch`、`require`、文件、进程或网络 API；HTTP 仅由 Go 执行。支持变量 `{{baseUrl}}`、`{{apiKey}}`（要求 `auth_source=channel_key`）、`{{quotaKey}}`（要求 `auth_source=custom_key`），凭据按 JavaScript 字符串转义后替换，应放在字符串字面量中使用。`request` 支持 GET/POST、最多 20 个头和 ≤16 KiB 的 JSON Body；禁止 `Cookie`、`Host`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Authorization`。`extractor(response)` 可读取 `status`、`ok`、`headers`、`text`、`body`，返回单个额度对象或 1–20 个额度对象组成的数组；每项包含 `isValid` 及额度字段，`window` 支持 `minute` / `hour` / `day` / `week` / `month` / `year`。任一返回项 `isValid=false` 时整个快照为不支持；空数组、超过 20 项或非法字段返回 `invalid_response`。脚本执行累计上限 5 秒，超时返回 `script_timeout`，错误统一脱敏。
+脚本在 Goja 隔离环境运行，不提供 `fetch`、`require`、文件、进程或网络 API；HTTP 仅由 Go 执行。支持变量 `{{baseUrl}}`、`{{apiKey}}`（要求 `auth_source=channel_key`）、`{{quotaKey}}`（要求 `auth_source=custom_key`），凭据按 JavaScript 字符串转义后替换，应放在字符串字面量中使用。`request` 支持 GET/POST、最多 20 个头和 ≤16 KiB 的 JSON Body；禁止 `Cookie`、`Host`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Proxy-Authorization`。`extractor(response)` 可读取 `status`、`ok`、`headers`、`text`、`body`，返回单个额度对象或 1–20 个额度对象组成的数组；每项包含 `isValid` 及额度字段，`window` 支持 `minute` / `hour` / `day` / `week` / `month` / `year`。任一返回项 `isValid=false` 时整个快照为不支持；空数组、超过 20 项或非法字段返回 `invalid_response`。脚本执行累计上限 5 秒，超时返回 `script_timeout`；函数调用栈上限 256 层，Goja→Go 边界的 getter/导出异常统一转为 `script_error`，错误信息保持脱敏。Goja 不提供堆内存硬上限，脚本配置权限须限制给可信 Admin，并由部署侧内存限制兜底。
 
 内置官方编程套餐模板覆盖 Kimi For Coding、智谱 GLM（国内/国际）、MiniMax、OpenCode Go、Ollama Cloud、小米 MiMo Token Plan。模板复用渠道 API Key，不使用 OAuth 或浏览器 Cookie；智谱使用原始 Key 请求头，其余使用 Bearer。模板默认请求对应官方额度域名，可同时返回多个时间窗口；不包含 OpenAI/Claude 官方套餐预设。官方端点与响应字段参考 [cc-switch](https://github.com/farion1231/cc-switch)（MIT）。
 
@@ -1225,3 +1225,4 @@ X-RateLimit-Reset: 1762300030
 | 2026-11-27 | 新增 `quota_config` / `quota_key` 自定义额度查询契约：GET/POST、静态头、JSON 请求体、三种鉴权、独立加密 Key、JSON Pointer 多额度项、除数与重置时间 |
 | 2026-11-27 | 扩展 `quota_config.mode=script`、超时/刷新间隔与 `POST /api/channels/quota/test` 草稿测试；快照额度项新增 `plan_name` / `extra` |
 | 2026-11-27 | M7 部署（PR #13）：登记 `weirgate_data_dir_writable` gauge（落盘兜底数据目录可用性，启动写探测置位） |
+| 2026-11-28 | 额度脚本明确 256 层调用栈上限与 getter/导出异常收敛语义 |

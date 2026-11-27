@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { MoreHorizontal, Plus, RefreshCw } from "lucide-react"
 import { toast } from "sonner"
@@ -92,6 +92,7 @@ export function ChannelsPage() {
     onError: (err) => toast.error(errorMessage(err)),
   })
 
+  const autoRefreshInFlight = useRef(false)
   const refreshQuotas = useMutation({
     mutationFn: ({ ids }: { ids: number[]; silent?: boolean }) => refreshChannelQuotas(ids),
     onSuccess: (result, variables) => {
@@ -105,15 +106,17 @@ export function ChannelsPage() {
       if (variables.silent) return
       toast.error(errorMessage(err))
     },
+    onSettled: (_data, _error, variables) => {
+      if (variables.silent) autoRefreshInFlight.current = false
+    },
   })
 
   const total = channels.data?.total ?? 0
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
 
   useEffect(() => {
-    if (refreshQuotas.isPending) return
     const refreshDue = () => {
-      if (document.hidden) return
+      if (document.hidden || autoRefreshInFlight.current) return
       const now = Date.now()
       const ids = (channels.data?.items ?? [])
         .filter((channel) => {
@@ -124,13 +127,14 @@ export function ChannelsPage() {
         })
         .map((channel) => channel.id)
       if (ids.length > 0) {
+        autoRefreshInFlight.current = true
         refreshQuotas.mutate({ ids, silent: true })
       }
     }
     refreshDue()
     const timer = window.setInterval(refreshDue, 30_000)
     return () => window.clearInterval(timer)
-  }, [channels.data?.items, queryClient, refreshQuotas.isPending, refreshQuotas.mutate])
+  }, [channels.data?.items, refreshQuotas.mutate])
 
   const resetPage = () => setPage(1)
 

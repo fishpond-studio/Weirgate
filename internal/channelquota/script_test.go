@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -158,6 +160,105 @@ func TestQuotaScriptRejectsUnsafeRequest(t *testing.T) {
 			assert.Zero(t, calls.Load())
 		})
 	}
+}
+
+func TestQuotaScriptThrowingGettersAreContained(t *testing.T) {
+	tests := []struct {
+		name      string
+		script    string
+		wantCode  string
+		wantCalls int32
+	}{
+		{
+			name:     "request getter",
+			script:   `({get request(){throw new Error("request getter")},extractor:function(){return {isValid:true}}})`,
+			wantCode: "script_error",
+		},
+		{
+			name:     "request proxy",
+			script:   `({request:new Proxy({}, {get:function(){throw new Error("request proxy")}}),extractor:function(){return {isValid:true}}})`,
+			wantCode: "invalid_config",
+		},
+		{
+			name:     "extractor getter",
+			script:   `({request:{url:"{{baseUrl}}/quota"},get extractor(){throw new Error("extractor getter")}})`,
+			wantCode: "script_error",
+		},
+		{
+			name:      "result getter",
+			script:    `({request:{url:"{{baseUrl}}/quota"},extractor:function(){return {get isValid(){throw new Error("result getter")}}}})`,
+			wantCode:  "script_error",
+			wantCalls: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			service, ch, calls := quotaFixture(t, channel.ProtocolOpenAI, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{}`))
+			})
+			ch.QuotaConfig = channel.QuotaConfig{Enabled: true, Mode: channel.QuotaModeScript, Script: tt.script}
+			snapshot := service.ForceRefresh(context.Background(), ch)
+			assert.Equal(t, tt.wantCode, snapshot.Error.Code)
+			assert.Equal(t, tt.wantCalls, calls.Load())
+		})
+	}
+}
+
+func TestQuotaScriptRejectsRecursiveOverflow(t *testing.T) {
+	service, ch, calls := quotaFixture(t, channel.ProtocolOpenAI, func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("recursive script must not reach upstream")
+	})
+	ch.QuotaConfig = channel.QuotaConfig{
+		Enabled: true, Mode: channel.QuotaModeScript,
+		Script: `(() => { function recurse(){ return recurse(); } return recurse(); })()`,
+	}
+	snapshot := service.ForceRefresh(context.Background(), ch)
+	assert.Equal(t, "script_error", snapshot.Error.Code)
+	assert.Zero(t, calls.Load())
+}
+
+func TestCompatibleQuotaTemplatesUseUpstreamRoot(t *testing.T) {
+	source, err := os.ReadFile("../../web/src/lib/quotaScript.ts")
+	require.NoError(t, err)
+	tests := []struct {
+		id   string
+		path string
+		body string
+	}{
+		{"newapi", "/api/usage/token", `{"success":true,"data":{"total_available":500000}}`},
+		{"sub2api", "/v1/usage", `{"remaining":1}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.id, func(t *testing.T) {
+			script := extractTemplateScript(t, string(source), tt.id)
+			service, ch, calls := quotaFixture(t, channel.ProtocolOpenAI, func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, tt.path, r.URL.Path)
+				_, _ = w.Write([]byte(tt.body))
+			})
+			ch.QuotaConfig = channel.QuotaConfig{
+				Enabled: true, Mode: channel.QuotaModeScript, AuthSource: channel.QuotaAuthChannelKey, Script: script,
+			}
+			snapshot := service.ForceRefresh(context.Background(), ch)
+			require.Equal(t, StateOK, snapshot.State, snapshot.Error)
+			assert.Equal(t, int32(1), calls.Load())
+		})
+	}
+}
+
+func extractTemplateScript(t *testing.T, source, id string) string {
+	t.Helper()
+	idMarker := `id: "` + id + `"`
+	start := strings.Index(source, idMarker)
+	require.GreaterOrEqual(t, start, 0, "template %s must exist", id)
+
+	scriptMarker := "script: `"
+	scriptStart := strings.Index(source[start:], scriptMarker)
+	require.GreaterOrEqual(t, scriptStart, 0, "template %s must contain a script", id)
+	scriptStart += start + len(scriptMarker)
+
+	scriptEnd := strings.Index(source[scriptStart:], "`")
+	require.GreaterOrEqual(t, scriptEnd, 0, "template %s script must terminate", id)
+	return source[scriptStart : scriptStart+scriptEnd]
 }
 
 func TestQuotaScriptErrorsAreSanitized(t *testing.T) {

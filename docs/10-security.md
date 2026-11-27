@@ -99,7 +99,7 @@ func GenerateToken() string {
 
 查询时只解密实际需要的凭据：内置查询或 `channel_key` 解密渠道 API Key，`custom_key` 解密独立额度 Key，`none` 且无代理时不要求解密服务。解密后的字节切片立即清空；代理 URL 同样只在本次查询期间解密。
 
-脚本模式仅向 Admin 开放，使用 Goja 隔离运行时，不暴露 `fetch`、`require`、文件系统、进程或网络 API；HTTP 请求仍由 Go 按 GET/POST、Header 黑名单、响应大小与重定向规则执行。`{{apiKey}}` / `{{quotaKey}}` 替换前做 JavaScript 字符串转义，鉴权来源必须与变量匹配；脚本错误与上游错误均不返回脚本内容、URL、请求头或凭据。脚本与提取器共享 5 秒中断预算，HTTP 超时可配置且总体不超过 15 秒。官方套餐模板默认把渠道 Key 发往对应官方额度域名，不使用 OAuth/Cookie；模板仍是 Admin 可编辑脚本，不构成域名白名单。该隔离用于限制管理员误配置，不替代部署侧出站网络管控。
+脚本模式仅向 Admin 开放，使用 Goja 隔离运行时，不暴露 `fetch`、`require`、文件系统、进程或网络 API；HTTP 请求仍由 Go 按 GET/POST、Header 黑名单、响应大小与重定向规则执行。`{{apiKey}}` / `{{quotaKey}}` 替换前做 JavaScript 字符串转义，鉴权来源必须与变量匹配；脚本错误与上游错误均不返回脚本内容、URL、请求头或凭据。脚本与提取器共享 5 秒中断预算，函数调用栈上限 256 层，HTTP 超时可配置且总体不超过 15 秒；Goja→Go 边界的 getter/导出异常会被转换为受控 `script_error`，不会导致后台刷新 goroutine panic。Goja 没有提供进程内堆内存硬上限，因此脚本模式仅面向可信 Admin；部署侧应通过容器/服务内存限制隔离单个脚本可能造成的内存峰值。官方套餐模板默认把渠道 Key 发往对应官方额度域名，不使用 OAuth/Cookie；模板仍是 Admin 可编辑脚本，不构成域名白名单。该隔离用于限制管理员误配置，不替代部署侧出站网络管控。
 
 ## 2. 身份认证
 
@@ -443,6 +443,7 @@ govulncheck ./...
 - [ ] 渠道 API Key 在 DB 里是加密的（`SELECT api_key_enc FROM channels LIMIT 1`）
 - [ ] 自定义额度 Key 在 DB 里是加密的（`SELECT quota_key_enc FROM channels WHERE quota_key_enc IS NOT NULL LIMIT 1`），响应中只有 `quota_key_configured`
 - [ ] 自定义额度 URL/Header/Body 未写入审计，错误响应未回显上游响应体
+- [ ] 额度脚本仅由可信 Admin 配置，进程已设置容器/服务内存限制
 - [ ] 用户 Token 在 DB 里是哈希（`SELECT key_hash FROM tokens LIMIT 1` 不是 `sk-` 开头）
 - [ ] 日志里搜不到 `sk-`、`Bearer`、`weirgate_session`
 - [ ] 会话 Cookie 是 `HttpOnly; Secure; SameSite=Lax`
@@ -486,3 +487,4 @@ govulncheck ./...
 |---|---|
 | 2026-11-05 | 初稿（工程版：静态 ADMIN_TOKEN、无 OIDC） |
 | 2026-11-05 | 收敛：OIDC/PKCE/state/nonce、Redis 会话、CSRF、角色权限、审计脱敏、开放重定向防护 |
+| 2026-11-28 | 额度脚本补充 Goja 调用栈上限与 getter/导出异常收敛，避免脚本配置导致进程崩溃 |

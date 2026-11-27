@@ -16,7 +16,10 @@ import (
 	"github.com/fishpond-studio/Weirgate/internal/channel"
 )
 
-const scriptExecutionLimit = 5 * time.Second
+const (
+	scriptExecutionLimit   = 5 * time.Second
+	scriptMaxCallStackSize = 256
+)
 
 type scriptRequest struct {
 	URL     string
@@ -46,6 +49,7 @@ func (p *prober) script() Snapshot {
 	}
 
 	vm := goja.New()
+	vm.SetMaxCallStackSize(scriptMaxCallStackSize)
 	timer := time.AfterFunc(scriptExecutionLimit, func() { vm.Interrupt("script execution timeout") })
 	defer timer.Stop()
 
@@ -61,11 +65,19 @@ func (p *prober) script() Snapshot {
 	if !ok || obj.ClassName() != "Object" {
 		return Failure("invalid_config", "额度查询脚本须返回包含 request 和 extractor 的对象")
 	}
-	extractor, ok := goja.AssertFunction(obj.Get("extractor"))
-	if !ok {
+	var extractor goja.Callable
+	var hasExtractor bool
+	if err := vm.Try(func() { extractor, hasExtractor = goja.AssertFunction(obj.Get("extractor")) }); err != nil {
+		return scriptFailure(err)
+	}
+	if !hasExtractor {
 		return Failure("invalid_config", "额度查询脚本缺少 extractor 函数")
 	}
-	request, err := parseScriptRequest(obj.Get("request").Export())
+	var requestValue any
+	if err := vm.Try(func() { requestValue = obj.Get("request").Export() }); err != nil {
+		return scriptFailure(err)
+	}
+	request, err := parseScriptRequest(requestValue)
 	if err != nil {
 		return Failure("invalid_config", "额度查询脚本的请求配置无效")
 	}
@@ -95,7 +107,11 @@ func (p *prober) script() Snapshot {
 	if err != nil {
 		return scriptFailure(err)
 	}
-	results, unsupported, err := parseScriptResults(extracted.Export())
+	var resultValue any
+	if err := vm.Try(func() { resultValue = extracted.Export() }); err != nil {
+		return scriptFailure(err)
+	}
+	results, unsupported, err := parseScriptResults(resultValue)
 	if err != nil {
 		return Failure("invalid_response", "额度查询脚本返回的结果无效")
 	}

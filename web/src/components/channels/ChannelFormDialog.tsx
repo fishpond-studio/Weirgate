@@ -322,7 +322,7 @@ export function ChannelFormDialog({
         base_url: baseURL.trim(),
         ...(apiKey !== "" ? { api_key: apiKey } : {}),
         ...(proxyEnabled && proxyText.trim() !== "" ? { proxy_url: proxyText.trim() } : {}),
-        ...(quotaKey !== "" ? { quota_key: quotaKey } : {}),
+        ...(quotaEnabled && quotaKey !== "" ? { quota_key: quotaKey } : {}),
         quota_config: buildQuotaConfig(),
       }),
     onSuccess: (snapshot) => {
@@ -531,7 +531,7 @@ export function ChannelFormDialog({
         status: enabled ? 1 : 2,
         auto_disable: parseAutoDisable(),
         quota_config: buildQuotaConfig(),
-        ...(quotaKey !== "" ? { quota_key: quotaKey } : {}),
+        ...(quotaEnabled && quotaKey !== "" ? { quota_key: quotaKey } : {}),
         ...(proxyRemove
           ? { proxy_url: "" }
           : proxyEnabled
