@@ -45,31 +45,67 @@ function applyTheme(theme: ResolvedTheme) {
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [mode, setModeState] = useState<ThemeMode>(readMode)
-  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
-    mode === "system" ? systemTheme() : mode,
+  const [systemThemeState, setSystemThemeState] = useState<ResolvedTheme>(systemTheme)
+  const resolvedTheme = useMemo<ResolvedTheme>(
+    () => (mode === "system" ? systemThemeState : mode),
+    [mode, systemThemeState],
   )
 
   useEffect(() => {
+    applyTheme(resolvedTheme)
+  }, [resolvedTheme])
+
+  useEffect(() => {
+    if (mode !== "system") return
+
     const media = window.matchMedia?.(DARK_QUERY)
+    if (!media) return
+
     const update = () => {
-      const next = mode === "system" ? (media?.matches ? "dark" : "light") : mode
-      applyTheme(next)
-      setResolvedTheme(next)
+      setSystemThemeState(media.matches ? "dark" : "light")
     }
 
     update()
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", update)
+      return () => media.removeEventListener("change", update)
+    }
+
+    media.addListener(update)
+    return () => media.removeListener(update)
+  }, [mode])
+
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (event.storageArea && event.storageArea !== window.localStorage) return
+      if (event.key !== STORAGE_KEY && event.key !== null) return
+
+      const next = event.key === null
+        ? "system"
+        : event.newValue === "light" || event.newValue === "dark" || event.newValue === "system"
+          ? event.newValue
+          : "system"
+      setModeState(next)
+      const resolved = next === "system" ? systemTheme() : next
+      setSystemThemeState(resolved)
+      applyTheme(resolved)
+    }
+
+    window.addEventListener("storage", onStorage)
+    return () => window.removeEventListener("storage", onStorage)
+  }, [])
+
+  const setMode = useCallback((next: ThemeMode) => {
+    setModeState(next)
+    const resolved = next === "system" ? systemTheme() : next
+    setSystemThemeState(resolved)
+    applyTheme(resolved)
     try {
-      window.localStorage.setItem(STORAGE_KEY, mode)
+      window.localStorage.setItem(STORAGE_KEY, next)
     } catch {
       // Theme still works for the current page when storage is unavailable.
     }
-
-    if (mode !== "system" || !media) return
-    media.addEventListener("change", update)
-    return () => media.removeEventListener("change", update)
-  }, [mode])
-
-  const setMode = useCallback((next: ThemeMode) => setModeState(next), [])
+  }, [])
   const value = useMemo(() => ({ mode, resolvedTheme, setMode }), [mode, resolvedTheme, setMode])
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>
