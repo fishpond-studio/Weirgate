@@ -1,12 +1,14 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { MoreHorizontal, Plus } from "lucide-react"
+import { MoreHorizontal, Plus, RefreshCw } from "lucide-react"
 import { toast } from "sonner"
 import { PageHeader } from "@/components/layout/PageHeader"
 import { ChannelFormDialog } from "@/components/channels/ChannelFormDialog"
+import { ChannelQuotaDialog } from "@/components/channels/ChannelQuotaDialog"
 import { ChannelRulesDialog } from "@/components/channels/ChannelRulesDialog"
 import { ChannelTestDialog } from "@/components/channels/ChannelTestDialog"
 import { HealthBadge } from "@/components/channels/HealthBadge"
+import { QuotaBadge } from "@/components/channels/QuotaBadge"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -45,7 +47,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/Table"
-import { deleteChannel, listChannels } from "@/lib/api/channels"
+import { deleteChannel, listChannels, refreshChannelQuotas } from "@/lib/api/channels"
 import type { Channel } from "@/lib/api/types"
 import { errorMessage, formatDateTime } from "@/lib/utils"
 
@@ -63,6 +65,7 @@ export function ChannelsPage() {
   const [formTarget, setFormTarget] = useState<{ channel?: Channel } | null>(null)
   const [rulesTarget, setRulesTarget] = useState<Channel | null>(null)
   const [testTarget, setTestTarget] = useState<Channel | null>(null)
+  const [quotaTarget, setQuotaTarget] = useState<Channel | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<Channel | null>(null)
 
   const params = {
@@ -89,8 +92,44 @@ export function ChannelsPage() {
     onError: (err) => toast.error(errorMessage(err)),
   })
 
+  const refreshQuotas = useMutation({
+    mutationFn: (ids: number[]) => refreshChannelQuotas(ids),
+    onSuccess: (result, ids) => {
+      void queryClient.invalidateQueries({ queryKey: ["channels"] })
+      const failures = Object.values(result.items).filter((item) => item.state === "error").length
+      if (failures > 0) toast.error(`${ids.length} 个渠道已处理，${failures} 个查询失败`)
+      else toast.success(`已刷新 ${ids.length} 个渠道的额度`)
+    },
+    onError: (err) => toast.error(errorMessage(err)),
+  })
+
   const total = channels.data?.total ?? 0
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
+
+  useEffect(() => {
+    if (refreshQuotas.isPending) return
+    const refreshDue = () => {
+      if (document.hidden) return
+      const now = Date.now()
+      const ids = (channels.data?.items ?? [])
+        .filter((channel) => {
+          const interval = channel.quota_config.refresh_interval_minutes
+          if (!channel.quota_config.enabled || interval <= 0) return false
+          const checkedAt = Date.parse(channel.quota.checked_at ?? "")
+          return !Number.isFinite(checkedAt) || now - checkedAt >= interval * 60_000
+        })
+        .map((channel) => channel.id)
+      if (ids.length > 0) {
+        refreshQuotas.mutate(ids, {
+          onSuccess: () => void queryClient.invalidateQueries({ queryKey: ["channels"] }),
+          onError: () => undefined,
+        })
+      }
+    }
+    refreshDue()
+    const timer = window.setInterval(refreshDue, 30_000)
+    return () => window.clearInterval(timer)
+  }, [channels.data?.items, queryClient, refreshQuotas.isPending, refreshQuotas.mutate])
 
   const resetPage = () => setPage(1)
 
@@ -98,11 +137,23 @@ export function ChannelsPage() {
     <div>
       <PageHeader
         title="渠道管理"
-        description="上游渠道、健康状态与调度规则"
+        description="上游渠道、额度、健康状态与调度规则"
         actions={
-          <Button onClick={() => setFormTarget({})}>
-            <Plus /> 新建渠道
-          </Button>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="outline"
+              disabled={refreshQuotas.isPending || !channels.data?.items.length}
+              onClick={() =>
+                refreshQuotas.mutate(channels.data?.items.map((channel) => channel.id) ?? [])
+              }
+            >
+              <RefreshCw className={refreshQuotas.isPending ? "animate-spin" : undefined} />
+              {refreshQuotas.isPending ? "刷新中…" : "刷新本页额度"}
+            </Button>
+            <Button onClick={() => setFormTarget({})}>
+              <Plus /> 新建渠道
+            </Button>
+          </div>
         }
       />
 
@@ -196,6 +247,7 @@ export function ChannelsPage() {
                     <TableHead>权重</TableHead>
                     <TableHead>状态</TableHead>
                     <TableHead>健康</TableHead>
+                    <TableHead>额度</TableHead>
                     <TableHead>所有者</TableHead>
                     <TableHead>更新时间</TableHead>
                     <TableHead className="w-12" />
@@ -223,6 +275,9 @@ export function ChannelsPage() {
                       <TableCell>
                         <HealthBadge health={ch.health} />
                       </TableCell>
+                      <TableCell>
+                        <QuotaBadge quota={ch.quota} onClick={() => setQuotaTarget(ch)} />
+                      </TableCell>
                       <TableCell>{ch.owner_name}</TableCell>
                       <TableCell className="text-xs text-muted-foreground">
                         {formatDateTime(ch.updated_at)}
@@ -244,6 +299,9 @@ export function ChannelsPage() {
                               </DropdownMenuItem>
                               <DropdownMenuItem onClick={() => setTestTarget(ch)}>
                                 连通性测试
+                              </DropdownMenuItem>
+                              <DropdownMenuItem onClick={() => setQuotaTarget(ch)}>
+                                额度详情
                               </DropdownMenuItem>
                               <DropdownMenuItem
                                 variant="destructive"
@@ -311,6 +369,15 @@ export function ChannelsPage() {
           open
           onOpenChange={(o) => {
             if (!o) setTestTarget(null)
+          }}
+        />
+      )}
+      {quotaTarget && (
+        <ChannelQuotaDialog
+          channel={quotaTarget}
+          open
+          onOpenChange={(open) => {
+            if (!open) setQuotaTarget(null)
           }}
         />
       )}

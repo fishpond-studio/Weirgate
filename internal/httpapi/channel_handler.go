@@ -14,6 +14,7 @@ import (
 
 	"github.com/fishpond-studio/Weirgate/internal/auth"
 	"github.com/fishpond-studio/Weirgate/internal/channel"
+	"github.com/fishpond-studio/Weirgate/internal/channelquota"
 	"github.com/fishpond-studio/Weirgate/internal/relay"
 )
 
@@ -35,6 +36,7 @@ type ChannelHandler struct {
 	Cache     CacheNotifier
 	Models    ModelLister
 	Health    HealthReporter
+	Quota     ChannelQuotaService
 }
 
 // Cipher encrypts channel API keys.
@@ -62,6 +64,13 @@ type HealthReporter interface {
 	Health(channelID int64) string
 }
 
+type ChannelQuotaService interface {
+	Snapshot(channelID int64) channelquota.Snapshot
+	ForceRefresh(context.Context, *channel.Channel) channelquota.Snapshot
+	Probe(context.Context, *channel.Channel) channelquota.Snapshot
+	Invalidate(channelID int64)
+}
+
 // RegisterRoutes mounts channel endpoints on mux. Channel configuration is
 // admin-only; normal users see abstracted metrics via /api/model-stats.
 func (h *ChannelHandler) RegisterRoutes(mux *http.ServeMux) {
@@ -71,6 +80,10 @@ func (h *ChannelHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/channels/{id}", requireAdmin(h.update))
 	mux.HandleFunc("DELETE /api/channels/{id}", requireAdmin(h.remove))
 	mux.HandleFunc("POST /api/channels/{id}/test", requireAdmin(h.testConnectivity))
+	mux.HandleFunc("GET /api/channels/{id}/quota", requireAdmin(h.getQuota))
+	mux.HandleFunc("POST /api/channels/{id}/quota", requireAdmin(h.refreshQuota))
+	mux.HandleFunc("POST /api/channels/quota/refresh", requireAdmin(h.refreshQuotas))
+	mux.HandleFunc("POST /api/channels/quota/test", requireAdmin(h.testQuota))
 	mux.HandleFunc("POST /api/channels/fetch-models", requireAdmin(h.fetchModels))
 	mux.HandleFunc("POST /api/channels/test", requireAdmin(h.testTransient))
 	mux.HandleFunc("GET /api/models", requireAdmin(h.models))
@@ -78,42 +91,55 @@ func (h *ChannelHandler) RegisterRoutes(mux *http.ServeMux) {
 
 // channelView is the wire shape; base_url and model_mapping are owner/admin only.
 type channelView struct {
-	ID              int64               `json:"id"`
-	OwnerID         int64               `json:"owner_id"`
-	OwnerName       string              `json:"owner_name"`
-	Name            string              `json:"name"`
-	Type            string              `json:"type"`
-	Models          []string            `json:"models"`
-	Priority        int64               `json:"priority"`
-	Weight          int                 `json:"weight"`
-	Status          int                 `json:"status"`
-	Health          string              `json:"health"`
-	CreatedAt       string              `json:"created_at"`
-	UpdatedAt       string              `json:"updated_at"`
-	CanEdit         bool                `json:"can_edit"`
-	BaseURL         string              `json:"base_url,omitempty"`
-	ModelMapping    map[string]string   `json:"model_mapping,omitempty"`
-	AutoDisable     channel.AutoDisable `json:"auto_disable"`
-	ProxyConfigured bool                `json:"proxy_configured"`
+	ID                 int64                 `json:"id"`
+	OwnerID            int64                 `json:"owner_id"`
+	OwnerName          string                `json:"owner_name"`
+	Name               string                `json:"name"`
+	Type               string                `json:"type"`
+	Models             []string              `json:"models"`
+	Priority           int64                 `json:"priority"`
+	Weight             int                   `json:"weight"`
+	Status             int                   `json:"status"`
+	Health             string                `json:"health"`
+	CreatedAt          string                `json:"created_at"`
+	UpdatedAt          string                `json:"updated_at"`
+	CanEdit            bool                  `json:"can_edit"`
+	BaseURL            string                `json:"base_url,omitempty"`
+	ModelMapping       map[string]string     `json:"model_mapping,omitempty"`
+	AutoDisable        channel.AutoDisable   `json:"auto_disable"`
+	ProxyConfigured    bool                  `json:"proxy_configured"`
+	QuotaConfig        channel.QuotaConfig   `json:"quota_config"`
+	QuotaKeyConfigured bool                  `json:"quota_key_configured"`
+	Quota              channelquota.Snapshot `json:"quota"`
 }
 
 func (h *ChannelHandler) newChannelView(rec *channel.Record, viewer *auth.User) channelView {
 	v := channelView{
-		ID:              rec.ID,
-		OwnerID:         rec.OwnerID,
-		OwnerName:       rec.OwnerName,
-		Name:            rec.Name,
-		Type:            rec.Type,
-		Models:          rec.Models,
-		Priority:        rec.Priority,
-		Weight:          rec.Weight,
-		Status:          rec.Status,
-		Health:          "unknown",
-		CreatedAt:       rec.CreatedAt.UTC().Format(time.RFC3339),
-		UpdatedAt:       rec.UpdatedAt.UTC().Format(time.RFC3339),
-		CanEdit:         canEditChannel(viewer, rec.OwnerID),
-		AutoDisable:     rec.AutoDisable,
-		ProxyConfigured: len(rec.ProxyURLEnc) > 0,
+		ID:                 rec.ID,
+		OwnerID:            rec.OwnerID,
+		OwnerName:          rec.OwnerName,
+		Name:               rec.Name,
+		Type:               rec.Type,
+		Models:             rec.Models,
+		Priority:           rec.Priority,
+		Weight:             rec.Weight,
+		Status:             rec.Status,
+		Health:             "unknown",
+		CreatedAt:          rec.CreatedAt.UTC().Format(time.RFC3339),
+		UpdatedAt:          rec.UpdatedAt.UTC().Format(time.RFC3339),
+		CanEdit:            canEditChannel(viewer, rec.OwnerID),
+		AutoDisable:        rec.AutoDisable,
+		ProxyConfigured:    len(rec.ProxyURLEnc) > 0,
+		QuotaConfig:        rec.QuotaConfig.Normalize(),
+		QuotaKeyConfigured: len(rec.QuotaKeyEnc) > 0,
+		Quota:              channelquota.Unknown(),
+	}
+	if h.Quota != nil {
+		if !channelquota.IsSupported(rec.AsChannel()) {
+			v.Quota = channelquota.Unsupported()
+		} else {
+			v.Quota = h.Quota.Snapshot(rec.ID)
+		}
 	}
 	if h.Health != nil {
 		v.Health = h.Health.Health(rec.ID)
@@ -189,6 +215,8 @@ type createChannelRequest struct {
 	Status       *int                 `json:"status"`
 	AutoDisable  *channel.AutoDisable `json:"auto_disable"`
 	ProxyURL     string               `json:"proxy_url"`
+	QuotaConfig  *channel.QuotaConfig `json:"quota_config"`
+	QuotaKey     string               `json:"quota_key"`
 }
 
 func (h *ChannelHandler) create(w http.ResponseWriter, r *http.Request) {
@@ -238,10 +266,22 @@ func (h *ChannelHandler) create(w http.ResponseWriter, r *http.Request) {
 		Priority:     priority,
 		Weight:       weight,
 		Status:       status,
+		QuotaConfig:  channel.QuotaConfig{},
 		Audit:        auditEntry(r, viewer, "channel.create"),
 	}
 	if req.AutoDisable != nil {
 		createParams.AutoDisable = *req.AutoDisable
+	}
+	if req.QuotaConfig != nil {
+		createParams.QuotaConfig = req.QuotaConfig.Normalize()
+	}
+	if createParams.QuotaConfig.Enabled && quotaNeedsQuotaKey(createParams.QuotaConfig) {
+		enc, err := h.Cipher.Encrypt(req.QuotaKey)
+		if err != nil {
+			writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to encrypt quota credential")
+			return
+		}
+		createParams.QuotaKeyEnc = enc
 	}
 	if req.ProxyURL != "" {
 		enc, err := h.Cipher.Encrypt(req.ProxyURL)
@@ -262,6 +302,9 @@ func (h *ChannelHandler) create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.Cache.NotifyChange()
+	if h.Quota != nil {
+		h.Quota.Invalidate(rec.ID)
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"success": true,
 		"data":    h.newChannelView(rec, viewer),
@@ -303,6 +346,8 @@ type updateChannelRequest struct {
 	Status       *int                 `json:"status"`
 	AutoDisable  *channel.AutoDisable `json:"auto_disable"`
 	ProxyURL     *string              `json:"proxy_url"`
+	QuotaConfig  *channel.QuotaConfig `json:"quota_config"`
+	QuotaKey     string               `json:"quota_key"`
 }
 
 func (h *ChannelHandler) update(w http.ResponseWriter, r *http.Request) {
@@ -377,6 +422,29 @@ func (h *ChannelHandler) update(w http.ResponseWriter, r *http.Request) {
 			params.ProxyURLEnc = enc
 		}
 	}
+	if req.QuotaConfig != nil {
+		config := req.QuotaConfig.Normalize()
+		params.QuotaConfig = &config
+		if config.Enabled && quotaNeedsQuotaKey(config) {
+			if req.QuotaKey != "" {
+				enc, err := h.Cipher.Encrypt(req.QuotaKey)
+				if err != nil {
+					writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to encrypt quota credential")
+					return
+				}
+				params.QuotaKeyEnc = enc
+			}
+		} else {
+			params.QuotaKeyEnc = []byte{}
+		}
+	} else if req.QuotaKey != "" {
+		enc, err := h.Cipher.Encrypt(req.QuotaKey)
+		if err != nil {
+			writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to encrypt quota credential")
+			return
+		}
+		params.QuotaKeyEnc = enc
+	}
 
 	rec, err := h.Channels.UpdateChannel(r.Context(), id, params)
 	switch {
@@ -392,6 +460,9 @@ func (h *ChannelHandler) update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.Cache.NotifyChange()
+	if h.Quota != nil {
+		h.Quota.Invalidate(rec.ID)
+	}
 	writeAdminOK(w, h.newChannelView(rec, viewer))
 }
 
@@ -432,6 +503,9 @@ func (h *ChannelHandler) remove(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.Cache.NotifyChange()
+	if h.Quota != nil {
+		h.Quota.Invalidate(rec.ID)
+	}
 	writeAdminOK(w, h.newChannelView(rec, viewer))
 }
 
@@ -542,6 +616,15 @@ func validateCreate(req createChannelRequest) error {
 	if err := validateProxyURL(req.ProxyURL); err != nil {
 		return err
 	}
+	if req.QuotaConfig != nil || req.QuotaKey != "" {
+		config := channel.QuotaConfig{}
+		if req.QuotaConfig != nil {
+			config = req.QuotaConfig.Normalize()
+		}
+		if err := validateQuotaConfig(config, false, req.QuotaKey); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -635,7 +718,54 @@ func validateUpdate(req updateChannelRequest, current *channel.Record) error {
 			return err
 		}
 	}
+	if req.QuotaConfig != nil || req.QuotaKey != "" {
+		config := current.QuotaConfig.Normalize()
+		if req.QuotaConfig != nil {
+			config = req.QuotaConfig.Normalize()
+		}
+		if err := validateQuotaConfig(config, len(current.QuotaKeyEnc) > 0, req.QuotaKey); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func validateQuotaConfig(config channel.QuotaConfig, hasStoredKey bool, suppliedKey string) error {
+	if err := config.Validate(); err != nil {
+		return err
+	}
+	if suppliedKey != "" {
+		if len(suppliedKey) < 8 || len(suppliedKey) > 4096 || strings.ContainsAny(suppliedKey, "\r\n") {
+			return errors.New("quota_key must be 8-4096 characters without newlines")
+		}
+		if !config.Enabled || config.AuthSource != channel.QuotaAuthCustomKey {
+			return errors.New("quota_key requires enabled custom_key authentication")
+		}
+	}
+	if quotaNeedsQuotaKey(config) && !hasStoredKey && suppliedKey == "" {
+		return errors.New("quota_key is required for custom_key authentication")
+	}
+	return nil
+}
+
+func quotaNeedsChannelKey(config channel.QuotaConfig) bool {
+	if !config.Enabled {
+		return true
+	}
+	if config.Mode == channel.QuotaModeScript {
+		return strings.Contains(config.Script, "{{apiKey}}")
+	}
+	return config.AuthSource == channel.QuotaAuthChannelKey
+}
+
+func quotaNeedsQuotaKey(config channel.QuotaConfig) bool {
+	if !config.Enabled {
+		return false
+	}
+	if config.Mode == channel.QuotaModeScript {
+		return strings.Contains(config.Script, "{{quotaKey}}")
+	}
+	return config.AuthSource == channel.QuotaAuthCustomKey
 }
 
 func validateBaseURL(raw string) error {

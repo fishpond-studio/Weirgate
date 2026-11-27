@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { RefreshCw } from "lucide-react"
+import { Braces, Plus, RefreshCw, Trash2, WandSparkles } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/Button"
 import {
@@ -16,22 +16,141 @@ import { Label } from "@/components/ui/Label"
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/Select"
 import { Switch } from "@/components/ui/Switch"
 import { Textarea } from "@/components/ui/Textarea"
+import { SnapshotDetails } from "@/components/channels/ChannelQuotaDialog"
 import {
   createChannel,
   fetchUpstreamModels,
+  testChannelQuota,
   testTransientChannel,
   updateChannel,
 } from "@/lib/api/channels"
-import type { Channel, ChannelTestResult, ChannelType } from "@/lib/api/types"
+import type {
+  Channel,
+  ChannelTestResult,
+  ChannelType,
+  QuotaAuthSource,
+  QuotaConfig,
+  QuotaConfigItem,
+  QuotaMode,
+  QuotaSnapshot,
+} from "@/lib/api/types"
+import {
+  defaultQuotaScript,
+  formatQuotaScript,
+  QUOTA_SCRIPT_TEMPLATES,
+  quotaScriptProblems,
+} from "@/lib/quotaScript"
 import { cn, errorMessage } from "@/lib/utils"
 
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+const QUOTA_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
+const HEADER_NAME_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
+const FORBIDDEN_QUOTA_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+])
+
+interface QuotaItemForm {
+  key: string
+  label: string
+  scope: string
+  unit: string
+  window: string
+  limit_path: string
+  used_path: string
+  remaining_path: string
+  unlimited_path: string
+  reset_path: string
+  divisor: string
+}
+
+function emptyQuotaItem(): QuotaItemForm {
+  return {
+    key: "",
+    label: "",
+    scope: "",
+    unit: "USD",
+    window: "",
+    limit_path: "",
+    used_path: "",
+    remaining_path: "",
+    unlimited_path: "",
+    reset_path: "",
+    divisor: "1",
+  }
+}
+
+function quotaItemToForm(item: QuotaConfigItem): QuotaItemForm {
+  return {
+    key: item.key,
+    label: item.label,
+    scope: item.scope ?? "",
+    unit: item.unit,
+    window: item.window ?? "",
+    limit_path: item.limit_path ?? "",
+    used_path: item.used_path ?? "",
+    remaining_path: item.remaining_path ?? "",
+    unlimited_path: item.unlimited_path ?? "",
+    reset_path: item.reset_path ?? "",
+    divisor: String(item.divisor || 1),
+  }
+}
+
+function headersToText(headers: Record<string, string> | null | undefined) {
+  return Object.entries(headers ?? {})
+    .map(([name, value]) => `${name}=${value}`)
+    .join("\n")
+}
+
+function parseHeaders(text: string) {
+  const headers: Record<string, string> = {}
+  const names = new Set<string>()
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const eq = trimmed.indexOf("=")
+    if (eq <= 0) throw new Error(`自定义请求头格式错误：「${trimmed}」，应为 名称=值`)
+    const name = trimmed.slice(0, eq).trim()
+    const value = trimmed.slice(eq + 1).trim()
+    if (!HEADER_NAME_PATTERN.test(name) || name.length > 128) {
+      throw new Error(`自定义请求头名称无效：「${name}」`)
+    }
+    if (FORBIDDEN_QUOTA_HEADERS.has(name.toLowerCase())) {
+      throw new Error(`自定义请求头不能设置 ${name}，请使用鉴权配置`)
+    }
+    const normalizedName = name.toLowerCase()
+    if (names.has(normalizedName)) {
+      throw new Error(`自定义请求头重复：「${name}」`)
+    }
+    names.add(normalizedName)
+    if (value.length > 1024) throw new Error(`自定义请求头 ${name} 的值不能超过 1024 字符`)
+    headers[name] = value
+  }
+  return headers
+}
+
+function validJSONPointer(path: string) {
+  if (!path.startsWith("/")) return false
+  for (let i = 0; i < path.length; i += 1) {
+    if (path[i] !== "~") continue
+    if (path[i + 1] !== "0" && path[i + 1] !== "1") return false
+    i += 1
+  }
+  return true
+}
 
 const PROTOCOLS: { value: ChannelType; label: string; desc: string; urlHint: string }[] = [
   {
@@ -89,6 +208,7 @@ export function ChannelFormDialog({
 }) {
   const editing = channel !== undefined
   const queryClient = useQueryClient()
+  const savedQuota = channel?.quota_config
 
   const [name, setName] = useState(channel?.name ?? "")
   const [type, setType] = useState<ChannelType>(channel?.type ?? "openai")
@@ -113,6 +233,38 @@ export function ChannelFormDialog({
   // Explicit removal of a stored proxy: ON + empty input means "keep", so
   // deleting needs its own action that sends proxy_url: "".
   const [proxyRemove, setProxyRemove] = useState(false)
+
+  const [quotaEnabled, setQuotaEnabled] = useState(savedQuota?.enabled ?? false)
+  const [quotaMode, setQuotaMode] = useState<QuotaMode | "">(
+    savedQuota?.mode || (savedQuota?.script ? "script" : savedQuota?.enabled ? "declarative" : ""),
+  )
+  const [quotaTemplate, setQuotaTemplate] = useState("")
+  const [quotaScript, setQuotaScript] = useState(
+    savedQuota?.script || (savedQuota?.mode === "script" ? defaultQuotaScript() : ""),
+  )
+  const [quotaTimeout, setQuotaTimeout] = useState(String(savedQuota?.timeout_seconds || 10))
+  const [quotaRefreshInterval, setQuotaRefreshInterval] = useState(
+    String(savedQuota?.refresh_interval_minutes || 0),
+  )
+  const [quotaTestResult, setQuotaTestResult] = useState<QuotaSnapshot | null>(null)
+  const [quotaTestError, setQuotaTestError] = useState("")
+  const [quotaURL, setQuotaURL] = useState(savedQuota?.url ?? "")
+  const [quotaMethod, setQuotaMethod] = useState<"GET" | "POST">(
+    savedQuota?.method === "POST" ? "POST" : "GET",
+  )
+  const [quotaAuthSource, setQuotaAuthSource] = useState<QuotaAuthSource>(
+    savedQuota?.auth_source || "none",
+  )
+  const [quotaAuthHeader, setQuotaAuthHeader] = useState(
+    savedQuota?.auth_header || "Authorization",
+  )
+  const [quotaAuthPrefix, setQuotaAuthPrefix] = useState(savedQuota?.auth_prefix ?? "")
+  const [quotaHeadersText, setQuotaHeadersText] = useState(headersToText(savedQuota?.headers))
+  const [quotaBody, setQuotaBody] = useState(savedQuota?.body ?? "")
+  const [quotaItems, setQuotaItems] = useState<QuotaItemForm[]>(() =>
+    savedQuota?.items?.length ? savedQuota.items.map(quotaItemToForm) : [emptyQuotaItem()],
+  )
+  const [quotaKey, setQuotaKey] = useState("")
 
   const [fetched, setFetched] = useState<string[] | null>(null)
   const [fetchError, setFetchError] = useState("")
@@ -163,6 +315,26 @@ export function ChannelFormDialog({
     },
   })
 
+  const quotaTest = useMutation({
+    mutationFn: () =>
+      testChannelQuota({
+        ...(editing ? { channel_id: channel.id } : {}),
+        base_url: baseURL.trim(),
+        ...(apiKey !== "" ? { api_key: apiKey } : {}),
+        ...(proxyEnabled && proxyText.trim() !== "" ? { proxy_url: proxyText.trim() } : {}),
+        ...(quotaKey !== "" ? { quota_key: quotaKey } : {}),
+        quota_config: buildQuotaConfig(),
+      }),
+    onSuccess: (snapshot) => {
+      setQuotaTestResult(snapshot)
+      setQuotaTestError("")
+    },
+    onError: (err) => {
+      setQuotaTestResult(null)
+      setQuotaTestError(errorMessage(err))
+    },
+  })
+
   function toggleModel(id: string) {
     const current = parseModels(modelsText)
     const next = current.includes(id)
@@ -190,6 +362,153 @@ export function ChannelFormDialog({
     }
   }
 
+  function buildQuotaConfig(): QuotaConfig {
+    const common = {
+      enabled: quotaEnabled,
+      mode: quotaMode,
+      timeout_seconds: Number(quotaTimeout),
+      refresh_interval_minutes: Number(quotaRefreshInterval),
+    }
+    if (!quotaEnabled) {
+      return {
+        ...common,
+        enabled: false,
+        mode: "declarative",
+        url: "",
+        method: "GET",
+        auth_source: "none",
+        auth_header: "Authorization",
+        auth_prefix: "",
+        headers: {},
+        body: "",
+        items: [],
+        script: "",
+        timeout_seconds: 10,
+        refresh_interval_minutes: 0,
+      }
+    }
+    if (quotaMode === "script") {
+      return {
+        ...common,
+        mode: "script",
+        url: "",
+        method: "GET",
+        auth_source: quotaAuthSource,
+        auth_header: "Authorization",
+        auth_prefix: "",
+        headers: {},
+        body: "",
+        items: [],
+        script: quotaScript,
+      }
+    }
+    return {
+      ...common,
+      mode: "declarative",
+      url: quotaURL.trim(),
+      method: quotaMethod,
+      auth_source: quotaAuthSource,
+      auth_header: quotaAuthHeader.trim() || "Authorization",
+      auth_prefix: quotaAuthPrefix,
+      headers: parseHeaders(quotaHeadersText),
+      body: quotaBody,
+      items: quotaItems.map((item) => ({
+        key: item.key.trim(),
+        label: item.label.trim(),
+        scope: item.scope.trim(),
+        unit: item.unit.trim(),
+        window: item.window as QuotaConfigItem["window"],
+        limit_path: item.limit_path,
+        used_path: item.used_path,
+        remaining_path: item.remaining_path,
+        unlimited_path: item.unlimited_path,
+        reset_path: item.reset_path,
+        divisor: Number(item.divisor),
+      })),
+      script: "",
+    }
+  }
+
+  function quotaProblems() {
+    if (!quotaEnabled) return []
+    if (quotaMode === "script") {
+      const config = buildQuotaConfig()
+      const problems = quotaScriptProblems(
+        config,
+        channel?.quota_key_configured ?? false,
+        quotaKey,
+      )
+      if (quotaKey !== "" && (quotaKey.length < 8 || quotaKey.length > 4096 || /[\r\n]/.test(quotaKey))) {
+        problems.push("自定义鉴权 Key 须为 8–4096 字符且不能包含换行")
+      }
+      return problems
+    }
+    const problems: string[] = []
+    try {
+      const parsed = new URL(quotaURL.trim())
+      if (!["http:", "https:"].includes(parsed.protocol)) problems.push("自定义额度地址须使用 http 或 https")
+      if (!parsed.hostname) problems.push("自定义额度地址须包含主机名")
+      if (parsed.username || parsed.password) problems.push("自定义额度地址不能包含用户名或密码")
+      if (parsed.hash) problems.push("自定义额度地址不能包含片段")
+    } catch {
+      problems.push("自定义额度地址须为有效 URL")
+    }
+    if (quotaAuthSource !== "none") {
+      if (!HEADER_NAME_PATTERN.test(quotaAuthHeader.trim()) || quotaAuthHeader.trim().length > 128) {
+        problems.push("鉴权头名称无效")
+      }
+      if (/[\r\n]/.test(quotaAuthPrefix) || quotaAuthPrefix.length > 128) {
+        problems.push("鉴权前缀不能超过 128 字符且不能包含换行")
+      }
+    }
+    try {
+      if (Object.keys(parseHeaders(quotaHeadersText)).length > 20) {
+        problems.push("自定义请求头最多 20 条")
+      }
+    } catch (err) {
+      problems.push(errorMessage(err))
+    }
+    if (quotaMethod === "POST" && quotaBody !== "") {
+      if (quotaBody.length > 16384) problems.push("自定义请求体不能超过 16384 字符")
+      try {
+        JSON.parse(quotaBody)
+      } catch {
+        problems.push("自定义请求体须为有效 JSON")
+      }
+    } else if (quotaMethod === "GET" && quotaBody !== "") {
+      problems.push("GET 请求不能配置请求体")
+    }
+    if (quotaItems.length === 0 || quotaItems.length > 20) problems.push("额度取值项须为 1–20 个")
+    const keys = new Set<string>()
+    for (const [index, item] of quotaItems.entries()) {
+      const key = item.key.trim()
+      if (!QUOTA_KEY_PATTERN.test(key)) problems.push(`第 ${index + 1} 个额度项的标识无效`)
+      if (keys.has(key)) problems.push(`额度项标识重复：${key}`)
+      keys.add(key)
+      if (!item.label.trim() || item.label.trim().length > 80) problems.push(`第 ${index + 1} 个额度项的标签须为 1–80 字符`)
+      if (!item.unit.trim() || item.unit.trim().length > 32) problems.push(`第 ${index + 1} 个额度项的单位无效`)
+      if (item.scope.length > 80) problems.push(`第 ${index + 1} 个额度项的范围不能超过 80 字符`)
+      if (item.window && !["minute", "day", "month"].includes(item.window)) problems.push(`第 ${index + 1} 个额度项的窗口无效`)
+      const divisor = Number(item.divisor)
+      if (!Number.isFinite(divisor) || divisor <= 0 || divisor > 1e12) problems.push(`第 ${index + 1} 个额度项的除数须大于 0 且不超过 1e12`)
+      const paths = [item.limit_path, item.used_path, item.remaining_path, item.unlimited_path]
+      if (!paths.some(Boolean)) problems.push(`第 ${index + 1} 个额度项至少配置一个取值路径`)
+      for (const path of [...paths, item.reset_path]) {
+        if (path && !validJSONPointer(path)) problems.push(`第 ${index + 1} 个额度项的 JSON Pointer 无效：${path}`)
+      }
+    }
+    if (quotaAuthSource === "custom_key" && !channel?.quota_key_configured && quotaKey === "") {
+      problems.push("自定义鉴权 Key 至少 8 个字符")
+    }
+    if (quotaKey !== "") {
+      if (quotaAuthSource !== "custom_key") problems.push("独立鉴权 Key 只能在自定义 Key 鉴权下填写")
+      if (quotaKey.length < 8 || quotaKey.length > 4096 || /[\r\n]/.test(quotaKey)) {
+        problems.push("自定义鉴权 Key 须为 8–4096 字符且不能包含换行")
+      }
+    }
+    return problems
+  }
+
   const mutation = useMutation({
     mutationFn: async () => {
       const parsed = parseModels(modelsText)
@@ -203,6 +522,8 @@ export function ChannelFormDialog({
         weight: Number(weight),
         status: enabled ? 1 : 2,
         auto_disable: parseAutoDisable(),
+        quota_config: buildQuotaConfig(),
+        ...(quotaKey !== "" ? { quota_key: quotaKey } : {}),
         ...(proxyRemove
           ? { proxy_url: "" }
           : proxyEnabled
@@ -274,13 +595,24 @@ export function ChannelFormDialog({
     ) {
       problems.push("代理须为 http/https/socks5/socks5h URL，如 socks5://127.0.0.1:1080")
     }
+    problems.push(...quotaProblems())
     setErrors(problems)
     if (problems.length === 0) mutation.mutate()
   }
 
+  function runQuotaTest() {
+    const problems: string[] = []
+    if (!/^https?:\/\/.+/.test(baseURL.trim())) problems.push("请先填写有效的 Base URL")
+    problems.push(...quotaProblems())
+    setErrors(problems)
+    setQuotaTestResult(null)
+    setQuotaTestError("")
+    if (problems.length === 0) quotaTest.mutate()
+  }
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
+      <DialogContent className="max-h-[92vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{editing ? `编辑渠道 · ${channel.name}` : "新建渠道"}</DialogTitle>
           <DialogDescription>
@@ -584,6 +916,402 @@ export function ChannelFormDialog({
                   />
                 </div>
               </div>
+            )}
+          </div>
+          <div className="space-y-3 rounded-md border p-3">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <Label>自定义额度查询（可选）</Label>
+                <p className="text-xs text-muted-foreground">
+                  开启后优先于内置额度接口；仅影响展示，不影响渠道调度。
+                </p>
+              </div>
+              <Switch checked={quotaEnabled} onCheckedChange={setQuotaEnabled} />
+            </div>
+            {quotaEnabled && (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">配置方式</Label>
+                    <Select
+                      value={quotaMode}
+                      onValueChange={(v) => {
+                        const mode = v as QuotaMode
+                        setQuotaMode(mode)
+                        setQuotaTestResult(null)
+                        setQuotaTestError("")
+                        if (mode === "script" && !quotaScript) setQuotaScript(defaultQuotaScript())
+                      }}
+                    >
+                      <SelectTrigger><SelectValue placeholder="请选择" /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="declarative">表单配置（JSON Pointer）</SelectItem>
+                        <SelectItem value="script">脚本配置（JavaScript）</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">查询超时（秒）</Label>
+                    <Input
+                      type="number"
+                      min="1"
+                      max="30"
+                      value={quotaTimeout}
+                      onChange={(e) => setQuotaTimeout(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-xs">自动查询间隔（分钟，0 为仅手动）</Label>
+                  <Input
+                    type="number"
+                    min="0"
+                    max="1440"
+                    value={quotaRefreshInterval}
+                    onChange={(e) => setQuotaRefreshInterval(e.target.value)}
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    打开渠道管理页时，按各渠道间隔刷新已到期的额度；不会在后台持续查询。
+                  </p>
+                </div>
+                {quotaMode === "script" ? (
+                  <div className="space-y-3">
+                    <div className="space-y-1.5">
+                      <Label className="text-xs">脚本模板</Label>
+                      <Select
+                        value={quotaTemplate}
+                        onValueChange={(id) => {
+                          const template = QUOTA_SCRIPT_TEMPLATES.find((entry) => entry.id === id)
+                          if (!template) return
+                          setQuotaTemplate(id)
+                          setQuotaScript(template.script)
+                          setQuotaAuthSource(template.authSource)
+                          if (template.authSource !== "custom_key") setQuotaKey("")
+                          setQuotaTestResult(null)
+                          setQuotaTestError("")
+                        }}
+                      >
+                        <SelectTrigger><SelectValue placeholder="选择模板以填入脚本" /></SelectTrigger>
+                        <SelectContent>
+                          {([
+                            ["custom", "通用与自定义"],
+                            ["official", "官方编程套餐"],
+                          ] as const).map(([category, label]) => (
+                            <SelectGroup key={category}>
+                              <SelectLabel>{label}</SelectLabel>
+                              {QUOTA_SCRIPT_TEMPLATES.filter((template) => template.category === category).map((template) => (
+                                <SelectItem key={template.id} value={template.id}>{template.name}</SelectItem>
+                              ))}
+                            </SelectGroup>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      {QUOTA_SCRIPT_TEMPLATES.find((entry) => entry.id === quotaTemplate) && (
+                        <p className="text-xs text-muted-foreground">
+                          {QUOTA_SCRIPT_TEMPLATES.find((entry) => entry.id === quotaTemplate)?.description}
+                        </p>
+                      )}
+                      {QUOTA_SCRIPT_TEMPLATES.find((entry) => entry.id === quotaTemplate)?.category === "official" && (
+                        <p className="text-xs text-muted-foreground">
+                          官方模板固定请求官方额度域名，只复用当前渠道 API Key，不使用 OAuth 或浏览器 Cookie。
+                        </p>
+                      )}
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label className="text-xs">鉴权变量来源</Label>
+                      <Select
+                        value={quotaAuthSource}
+                        onValueChange={(v) => {
+                          setQuotaAuthSource(v as QuotaAuthSource)
+                          if (v !== "custom_key") setQuotaKey("")
+                          setQuotaTestResult(null)
+                        }}
+                      >
+                        <SelectTrigger><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="none">无鉴权</SelectItem>
+                          <SelectItem value="channel_key">复用渠道 API Key（{"{{apiKey}}" }）</SelectItem>
+                          <SelectItem value="custom_key">独立加密 Key（{"{{quotaKey}}" }）</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    {quotaAuthSource === "custom_key" && (
+                      <div className="space-y-1.5">
+                        <Label className="text-xs">独立鉴权 Key</Label>
+                        <Input
+                          type="password"
+                          autoComplete="new-password"
+                          placeholder={channel?.quota_key_configured ? "已配置，留空保持不变" : "至少 8 个字符"}
+                          value={quotaKey}
+                          onChange={(e) => setQuotaKey(e.target.value)}
+                        />
+                        <p className="text-xs text-muted-foreground">加密存储，不会回显。</p>
+                      </div>
+                    )}
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <Label className="text-xs">额度查询脚本</Label>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setQuotaScript((current) => formatQuotaScript(current))
+                            setQuotaTemplate("")
+                          }}
+                        >
+                          <WandSparkles /> 格式化
+                        </Button>
+                      </div>
+                      <Textarea
+                        rows={16}
+                        spellCheck={false}
+                        className="font-mono text-xs leading-relaxed"
+                        value={quotaScript}
+                        onChange={(e) => {
+                          setQuotaScript(e.target.value)
+                          setQuotaTemplate("")
+                          setQuotaTestResult(null)
+                        }}
+                      />
+                      <p className="text-xs text-muted-foreground">
+                        可用变量：<code>{"{{baseUrl}}"}</code>、<code>{"{{apiKey}}"}</code>、<code>{"{{quotaKey}}"}</code>。
+                        脚本在隔离环境执行，仅支持 GET / POST，不能访问网络、文件或系统 API。
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button type="button" variant="outline" disabled={quotaTest.isPending} onClick={runQuotaTest}>
+                        <Braces className={quotaTest.isPending ? "animate-pulse" : undefined} />
+                        {quotaTest.isPending ? "测试中…" : "测试脚本"}
+                      </Button>
+                      <span className="text-xs text-muted-foreground">测试不会保存配置或更新额度缓存。</span>
+                    </div>
+                    {quotaTestError && <p className="text-xs text-destructive">{quotaTestError}</p>}
+                    {quotaTestResult && (
+                      <div className="space-y-2 rounded-md border bg-muted/20 p-3">
+                        <p className="text-xs font-medium">测试结果（未保存）</p>
+                        <SnapshotDetails snapshot={quotaTestResult} />
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <>
+                <div className="space-y-1.5">
+                  <Label className="text-xs">查询地址</Label>
+                  <Input
+                    placeholder="https://quota.example.com/api/balance"
+                    value={quotaURL}
+                    onChange={(e) => setQuotaURL(e.target.value)}
+                  />
+                  <p className="text-xs text-muted-foreground">支持查询参数；不要在 URL 中放置密钥。</p>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">请求方法</Label>
+                    <Select value={quotaMethod} onValueChange={(v) => setQuotaMethod(v as "GET" | "POST")}>
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="GET">GET</SelectItem>
+                        <SelectItem value="POST">POST</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">鉴权方式</Label>
+                    <Select
+                      value={quotaAuthSource}
+                      onValueChange={(v) => {
+                        setQuotaAuthSource(v as QuotaAuthSource)
+                        if (v !== "custom_key") setQuotaKey("")
+                      }}
+                    >
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="none">无鉴权</SelectItem>
+                        <SelectItem value="channel_key">复用渠道 API Key</SelectItem>
+                        <SelectItem value="custom_key">独立加密 Key</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+                {quotaAuthSource !== "none" && (
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1.5">
+                      <Label className="text-xs">鉴权头名称</Label>
+                      <Input
+                        placeholder="Authorization 或 X-API-Key"
+                        value={quotaAuthHeader}
+                        onChange={(e) => setQuotaAuthHeader(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label className="text-xs">鉴权前缀</Label>
+                      <Input
+                        placeholder="Bearer "
+                        value={quotaAuthPrefix}
+                        onChange={(e) => setQuotaAuthPrefix(e.target.value)}
+                      />
+                      <p className="text-xs text-muted-foreground">
+                        按原样拼接；使用 Bearer 时请填写「Bearer 」（含尾部空格）。
+                      </p>
+                    </div>
+                  </div>
+                )}
+                {quotaAuthSource === "custom_key" && (
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">独立鉴权 Key</Label>
+                    <Input
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder={channel?.quota_key_configured ? "已配置，留空保持不变" : "至少 8 个字符"}
+                      value={quotaKey}
+                      onChange={(e) => setQuotaKey(e.target.value)}
+                    />
+                    <p className="text-xs text-muted-foreground">加密存储，不会回显。</p>
+                  </div>
+                )}
+                <div className="space-y-1.5">
+                  <Label className="text-xs">自定义请求头（每行 名称=值，可选）</Label>
+                  <Textarea
+                    rows={2}
+                    placeholder={"X-Tenant=acme\nAccept-Language=zh-CN"}
+                    value={quotaHeadersText}
+                    onChange={(e) => setQuotaHeadersText(e.target.value)}
+                  />
+                </div>
+                {quotaMethod === "POST" && (
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">JSON 请求体（可选）</Label>
+                    <Textarea
+                      rows={3}
+                      placeholder={'{"period":"month"}'}
+                      value={quotaBody}
+                      onChange={(e) => setQuotaBody(e.target.value)}
+                    />
+                  </div>
+                )}
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <Label className="text-xs">额度取值项</Label>
+                      <p className="text-xs text-muted-foreground">
+                        使用 JSON Pointer，如 /data/balance、/data/items/0/remaining。
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={quotaItems.length >= 20}
+                      onClick={() => setQuotaItems((current) => [...current, emptyQuotaItem()])}
+                    >
+                      <Plus />
+                      添加
+                    </Button>
+                  </div>
+                  {quotaItems.map((item, index) => {
+                    const update = (patch: Partial<QuotaItemForm>) => {
+                      setQuotaItems((current) =>
+                        current.map((entry, itemIndex) => (itemIndex === index ? { ...entry, ...patch } : entry)),
+                      )
+                    }
+                    return (
+                      <div key={index} className="space-y-3 rounded-md border bg-muted/20 p-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-xs font-medium">额度项 {index + 1}</p>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            aria-label={`移除额度项 ${index + 1}`}
+                            onClick={() => setQuotaItems((current) => current.filter((_, itemIndex) => itemIndex !== index))}
+                          >
+                            <Trash2 />
+                          </Button>
+                        </div>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                          <div className="space-y-1.5">
+                            <Label className="text-xs">标识</Label>
+                            <Input placeholder="balance" value={item.key} onChange={(e) => update({ key: e.target.value })} />
+                          </div>
+                          <div className="space-y-1.5">
+                            <Label className="text-xs">标签</Label>
+                            <Input placeholder="账户余额" value={item.label} onChange={(e) => update({ label: e.target.value })} />
+                          </div>
+                          <div className="space-y-1.5">
+                            <Label className="text-xs">单位</Label>
+                            <Input placeholder="USD" value={item.unit} onChange={(e) => update({ unit: e.target.value })} />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                          <div className="space-y-1.5">
+                            <Label className="text-xs">范围（可选）</Label>
+                            <Input placeholder="账户" value={item.scope} onChange={(e) => update({ scope: e.target.value })} />
+                          </div>
+                          <div className="space-y-1.5">
+                            <Label className="text-xs">窗口</Label>
+                            <Select
+                              value={item.window || "none"}
+                              onValueChange={(v) => update({ window: v === "none" ? "" : v })}
+                            >
+                              <SelectTrigger>
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="none">不指定</SelectItem>
+                                <SelectItem value="minute">每分钟</SelectItem>
+                                <SelectItem value="day">每日</SelectItem>
+                                <SelectItem value="month">每月</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                          <div className="space-y-1.5">
+                            <Label className="text-xs">除数</Label>
+                            <Input
+                              type="number"
+                              min="0"
+                              step="any"
+                              value={item.divisor}
+                              onChange={(e) => update({ divisor: e.target.value })}
+                            />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                          <div className="space-y-1.5">
+                            <Label className="text-xs">剩余额度路径</Label>
+                            <Input placeholder="/data/remaining" value={item.remaining_path} onChange={(e) => update({ remaining_path: e.target.value })} />
+                          </div>
+                          <div className="space-y-1.5">
+                            <Label className="text-xs">总额度路径</Label>
+                            <Input placeholder="/data/limit" value={item.limit_path} onChange={(e) => update({ limit_path: e.target.value })} />
+                          </div>
+                          <div className="space-y-1.5">
+                            <Label className="text-xs">已使用路径</Label>
+                            <Input placeholder="/data/used" value={item.used_path} onChange={(e) => update({ used_path: e.target.value })} />
+                          </div>
+                          <div className="space-y-1.5">
+                            <Label className="text-xs">不限量标记路径</Label>
+                            <Input placeholder="/data/unlimited" value={item.unlimited_path} onChange={(e) => update({ unlimited_path: e.target.value })} />
+                          </div>
+                          <div className="space-y-1.5 sm:col-span-2">
+                            <Label className="text-xs">重置时间路径（RFC3339 或 Unix 秒）</Label>
+                            <Input placeholder="/data/reset_at" value={item.reset_path} onChange={(e) => update({ reset_path: e.target.value })} />
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+                  </>
+                )}
+              </div>
+            )}
+            {editing && channel?.quota_config.enabled && !quotaEnabled && (
+              <p className="text-xs text-destructive">开关已关闭：保存后将移除自定义额度查询配置。</p>
             )}
           </div>
           {errors.length > 0 && (

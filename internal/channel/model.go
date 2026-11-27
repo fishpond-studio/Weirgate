@@ -81,6 +81,9 @@ type Channel struct {
 	AutoDisable  AutoDisable
 	ProxyURLEnc  []byte // stored ciphertext
 	ProxyURL     string // decrypted; empty means direct
+	QuotaConfig  QuotaConfig
+	QuotaKeyEnc  []byte // stored ciphertext
+	QuotaKey     string // decrypted custom quota credential
 	Rules        []Rule
 	CreatedAt    time.Time
 	UpdatedAt    time.Time

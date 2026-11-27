@@ -6,6 +6,8 @@ import type {
   ChannelType,
   ChannelUpdate,
   Page,
+  QuotaConfig,
+  QuotaSnapshot,
 } from "./types"
 
 export interface ChannelListParams {
@@ -53,6 +55,39 @@ export function testChannel(
   body: { model?: string; prompt?: string } = {},
 ): Promise<ChannelTestResult> {
   return apiFetch<ChannelTestResult>(`/api/channels/${id}/test`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  })
+}
+
+export function getChannelQuota(id: number): Promise<QuotaSnapshot> {
+  return apiFetch<QuotaSnapshot>(`/api/channels/${id}/quota`)
+}
+
+export function refreshChannelQuota(id: number): Promise<QuotaSnapshot> {
+  return apiFetch<QuotaSnapshot>(`/api/channels/${id}/quota`, { method: "POST" })
+}
+
+export function refreshChannelQuotas(
+  ids: number[],
+): Promise<{ items: Record<string, QuotaSnapshot> }> {
+  return apiFetch<{ items: Record<string, QuotaSnapshot> }>("/api/channels/quota/refresh", {
+    method: "POST",
+    body: JSON.stringify({ ids }),
+  })
+}
+
+export interface ChannelQuotaTest {
+  channel_id?: number
+  base_url?: string
+  api_key?: string
+  proxy_url?: string
+  quota_key?: string
+  quota_config: QuotaConfig
+}
+
+export function testChannelQuota(body: ChannelQuotaTest): Promise<QuotaSnapshot> {
+  return apiFetch<QuotaSnapshot>("/api/channels/quota/test", {
     method: "POST",
     body: JSON.stringify(body),
   })

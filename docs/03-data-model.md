@@ -147,6 +147,8 @@ CREATE TABLE channels (
   auto_disable_status_codes    INT[] NOT NULL DEFAULT '{}',
   auto_disable_keywords        TEXT[] NOT NULL DEFAULT '{}',
   proxy_url_enc                BYTEA,                  -- 0004：出站代理 URL（AES-GCM 加密，NULL=直连）
+  quota_config                  JSONB NOT NULL DEFAULT '{}', -- 0005：自定义额度查询配置
+  quota_key_enc                 BYTEA,                  -- 0005：独立额度 Key（AES-GCM，NULL=未配置）
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
 
@@ -155,7 +157,8 @@ CREATE TABLE channels (
   CONSTRAINT channels_status_check CHECK (status IN (1, 2)),
   CONSTRAINT channels_weight_check CHECK (weight >= 0 AND weight <= 1000),
   CONSTRAINT channels_models_not_empty CHECK (array_length(models, 1) > 0),
-  CONSTRAINT channels_mapping_object CHECK (jsonb_typeof(model_mapping) = 'object')
+  CONSTRAINT channels_mapping_object CHECK (jsonb_typeof(model_mapping) = 'object'),
+  CONSTRAINT channels_quota_config_object CHECK (jsonb_typeof(quota_config) = 'object')
 );
 
 CREATE INDEX idx_channels_owner_status ON channels (owner_id, status);
@@ -174,6 +177,8 @@ CREATE INDEX idx_channels_models_gin ON channels USING GIN (models);
 | `priority` | 优先级，降序；越高越优先 |
 | `weight` | 同优先级内权重；0 表示均分 |
 | `status` | `1` 启用 / `2` 禁用 |
+| `quota_config` | 0005：自定义额度查询 JSONB；存声明式/脚本模式、URL 或脚本、方法、鉴权方式、静态头、JSON Body、取值项、超时与面板刷新间隔，不存凭据；结构校验见 [02-api-contract.md](02-api-contract.md#51-渠道管理admin) |
+| `quota_key_enc` | 0005：独立额度 Key 的 AES-256-GCM 密文；NULL 表示未配置；明文永不返回 |
 
 **为什么 `api_key_enc` 用 BYTEA**：AES-GCM 输出是二进制（nonce + 密文 + tag），用 BYTEA 避免 base64 编解码开销和存储膨胀。
 
