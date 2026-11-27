@@ -80,36 +80,51 @@ clean:
 
 ### 1.4 Dockerfile
 
+实际文件见仓库根目录 [Dockerfile](../Dockerfile)（配套 [.dockerignore](../.dockerignore) 控制构建上下文、防止 `.env*` 泄入镜像）：
+
 ```dockerfile
-FROM node:20-alpine AS web-builder
+FROM --platform=$BUILDPLATFORM node:20-alpine AS web-builder
 WORKDIR /web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-FROM golang:1.26.10-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS builder
+ARG TARGETOS
+ARG TARGETARCH
+ARG VERSION=dev
 WORKDIR /build
+# protocol/ 是 replace 进来的独立 module，下载依赖前需要它的 go.mod
 COPY go.mod go.sum ./
 COPY protocol/go.mod protocol/go.sum ./protocol/
 RUN go mod download
 COPY . .
-# 用前端构建产物覆盖占位目录
+# 用前端构建产物覆盖占位目录（git 中只有 .gitkeep）
 COPY --from=web-builder /web/dist/ ./internal/webdist/assets/
-RUN CGO_ENABLED=0 GOOS=linux go build \
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
     -trimpath \
     -ldflags "-s -w -X main.version=${VERSION}" \
     -o /out/weirgate ./cmd/weirgate
+# 用量落盘兜底目录；属主改为 distroless nonroot(65532) 以便运行时可写
+RUN mkdir -p /var/lib/weirgate && chown 65532:65532 /var/lib/weirgate
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=builder /out/weirgate /weirgate
-COPY --from=builder /build/migrations /migrations
+COPY --from=builder --chown=nonroot:nonroot /var/lib/weirgate /var/lib/weirgate
 USER nonroot:nonroot
 EXPOSE 8080
 ENTRYPOINT ["/weirgate"]
 ```
 
-**为什么用 distroless**：无 shell、无包管理器，攻击面最小，体积约 20MB。调试困难时可临时改用 `alpine` 基础镜像。
+**要点**：
+
+- **为什么用 distroless**：无 shell、无包管理器，攻击面最小，体积约 20MB。调试困难时可临时改用 `alpine` 基础镜像
+- **迁移不需要 COPY**：SQL 迁移经 `migrations/embed.go` 的 `go:embed` 打进二进制，启动时自动执行
+- **Go 版本钉 1.26.11**：与 CI 一致（含 govulncheck 要求的 stdlib 补丁）；官方 golang 镜像 `GOTOOLCHAIN=local`，低于 `go.mod` 的 1.26.10 会直接构建失败
+- **`--platform=$BUILDPLATFORM` + `TARGETOS/TARGETARCH`**：构建阶段始终跑在宿主机原生架构上，Go 交叉编译到目标架构。在 arm64 Mac 上 `docker buildx build --platform linux/amd64` 不必让 npm/tsc/go 全程跑 QEMU 模拟
+- **数据目录属主**：distroless nonroot 是 uid 65532，镜像内预建并 chown 了 `/var/lib/weirgate`——这只在**无挂载**运行时提供可写默认路径；compose 用 bind mount 映射宿主机目录时，镜像内路径被遮蔽，属主以宿主机目录为准（一次性初始化见 §2.2）。网关启动时会对数据目录做**写探测**（建临时文件再删）：目录存在但不可写＝挂载属主错，直接打 error 并**禁用**兜底、把 `weirgate_data_dir_writable` 置 0（§6.2 Critical 告警），绝不静默改用容器可写层里的 `./data`（那份数据重建即丢，见 §2.2）
+- 版本号通过构建参数注入：`docker build --build-arg VERSION=$(git describe --tags --always) .`
 
 ## 2. 部署形态
 
@@ -129,68 +144,15 @@ ENTRYPOINT ["/weirgate"]
 
 ### 2.2 docker-compose
 
-```yaml
-# deploy/docker-compose.yml
-services:
-  weirgate:
-    image: weirgate:latest
-    container_name: weirgate
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:8080:8080"
-    environment:
-      WEIRGATE_HTTP_ADDR: ":8080"
-      WEIRGATE_PUBLIC_BASE_URL: ${PUBLIC_BASE_URL}
-      WEIRGATE_TRUST_PROXY: "true"
-      WEIRGATE_DB_DSN: postgres://weirgate:${PG_PASSWORD}@postgres:5432/weirgate?sslmode=disable
-      WEIRGATE_REDIS_ADDR: redis:6379
-      WEIRGATE_REDIS_PASSWORD: ${REDIS_PASSWORD}
-      WEIRGATE_ENCRYPTION_KEY: ${ENCRYPTION_KEY}
-      WEIRGATE_SESSION_SECRET: ${SESSION_SECRET}
-      WEIRGATE_OIDC_ISSUER_URL: ${OIDC_ISSUER_URL}
-      WEIRGATE_OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
-      WEIRGATE_OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
-      WEIRGATE_OIDC_REDIRECT_URL: ${PUBLIC_BASE_URL}/api/auth/callback
-      WEIRGATE_BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL}
-      WEIRGATE_LOG_LEVEL: info
-    depends_on:
-      postgres:
-        condition: service_healthy
-      redis:
-        condition: service_started
-    volumes:
-      - ./fallback:/var/lib/weirgate
-    healthcheck:
-      test: ["CMD", "/weirgate", "-health-check"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-    stop_grace_period: 40s
+实际文件见 [deploy/docker-compose.yml](../deploy/docker-compose.yml)（gateway + PostgreSQL 16 + Redis 7），环境变量模板见 [deploy/.env.example](../deploy/.env.example)。
 
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: weirgate
-      POSTGRES_USER: weirgate
-      POSTGRES_PASSWORD: ${PG_PASSWORD}
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U weirgate"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  redis:
-    image: redis:7-alpine
-    command: redis-server --requirepass ${REDIS_PASSWORD} --appendonly yes
-    volumes:
-      - redisdata:/data
-
-volumes:
-  pgdata:
-  redisdata:
+```bash
+cd deploy
+cp .env.example .env      # 填写 PUBLIC_BASE_URL、PG_PASSWORD、密钥与 OIDC 配置
+mkdir -p data/weirgate && sudo chown 65532:65532 data/weirgate   # 一次性初始化
+docker compose build      # 构建镜像（VERSION 构建参数可注入版本号）
+docker compose up -d
+curl http://127.0.0.1:8080/health
 ```
 
 **注意**：
@@ -199,6 +161,15 @@ volumes:
 - `stop_grace_period: 40s` 配合优雅关闭（覆盖 Shutdown 25s + 两段排空宽限各 5s）
 - `sslmode=disable` 仅因为同一 docker 网络内
 - 没有独立前端容器：前端已经嵌入 Go 二进制
+- 存储**直接映射宿主机目录**（不使用 docker volumes）：`deploy/data/{weirgate,postgres,redis}`，开发栈用 `deploy/data-dev/`，两者均已被 gitignore；重置 = 删目录
+- ⚠️ `deploy/data/` 位于 git 工作树内：**勿在部署目录执行 `git clean -xdf`**，它会连生产 PGDATA 与 `deploy/.env` 一起删掉（不可恢复）；必须清理时带排除参数 `git clean -xdf -e deploy/data -e deploy/.env`
+- PostgreSQL 备份用 `pg_dump`（§8.1）：运行中直接拷贝数据目录**不是崩溃一致**的，不能当备份手段
+- 属主处理：PG/Redis 官方镜像 entrypoint 首启会自动 chown 自己的数据目录；gateway 是 distroless nonroot(65532) 且无 shell，**不能**自行 chown，首次启动前必须执行 `mkdir -p data/weirgate && sudo chown 65532:65532 data/weirgate`。漏做时启动写探测会显式报 `data dir not writable, usage fallback disabled`（error 级，附 chown 提示）并把 `weirgate_data_dir_writable` 置 0，网关仍运行但**禁用**用量落盘兜底——§6.2 的 Critical 告警立即可见，当天即发现
+  - 这里刻意**不回退**到 `./data`：distroless 的 `WORKDIR` 是 `/home/nonroot`，容器内 `./data` 落在镜像可写层，兜底文件看似写成功、下次 `docker compose down`/重建即全部丢失，比直接禁用更隐蔽。只有「配置目录压根建不出来」（如非 root 本机跑默认的 `/var/lib/weirgate`）才回退 `./data`，此时打 warn `data dir not creatable, using ./data`
+- SELinux 启用的主机（RHEL/Fedora 系）给挂载路径加 `:z` 后缀
+- 必填变量用 `${VAR:?}` 语法，缺失时 compose 直接报错，避免带着空密钥启动
+- 健康检查：gateway 用 `/weirgate -health-check`（distroless 无 curl）；Redis 的 healthcheck 带密码探测，`REDIS_PASSWORD` 为空时等价于无认证 ping
+- `depends_on` 等 postgres/redis 都 healthy 才启动 gateway，首次部署时迁移自动执行
 
 ### 2.3 systemd（裸机）
 
@@ -403,6 +374,7 @@ weirgate_usage_dropped_total
 weirgate_usage_batch_flush_total{status}
 weirgate_usage_aggregate_total{status}
 weirgate_usage_snapshot_age_seconds
+weirgate_data_dir_writable                                # 启动写探测置位：1 可写 / 0 兜底失效
 
 # 通知
 weirgate_notify_total{notifier, status}
@@ -424,8 +396,10 @@ go_gc_duration_seconds
 | 无可用渠道 | `no_candidate_total` 5 分钟内 > 100 | Critical |
 | 规则大量跳过 | `rule_filter_total{action="skip"}` 5 分钟内 > 500 | Warning |
 | 冷却渠道堆积 | `rule_cooldown_open > 0` 持续 10 分钟 | Warning |
+| 数据目录不可用 | `data_dir_writable == 0` | Critical |
 | 用量丢弃 | `usage_dropped_total` 增加 | Warning |
 | 落盘兜底 | `usage_fallback_file_total > 0` | Warning |
+| 用量批次落库失败 | `usage_batch_flush_total{status="error"}` 增加 | Warning |
 | 统计快照过期 | `usage_snapshot_age_seconds > 300` | Warning |
 | Redis 故障 | 健康检查 `redis: degraded` | Warning |
 | 通知失败 | `notify_total{status="error"} > 0` 持续 | Warning |
@@ -565,3 +539,7 @@ pg_restore -h host -U weirgate -d weirgate_restored -Fc /backup/weirgate-2026110
 | 2026-11-23 | PR #7 二轮评审修正：优雅关闭先等活跃 handler 排空（有界宽限 5s）再停用量 Recorder，避免尾部请求用量丢失 |
 | 2026-11-24 | PR #7 三轮评审修正：活跃请求改用显式计数器 `activeTracker`；排空宽限到期后 `srv.Close` 强制断连并二次排空；`stop_grace_period` 提到 40s、`TimeoutStopSec` 提到 45 |
 | 2026-11-25 | M6 选型：前端由 Vue3 改为 React 19 + shadcn/ui；嵌入路径修正为 `internal/webdist/assets/`（与代码一致）；未构建前端时返回占位页而非 404 |
+| 2026-11-27 | M7 部署：落地根目录 `Dockerfile`/`.dockerignore`、`deploy/docker-compose.yml`、`deploy/docker-compose.dev.yml`、`deploy/.env.example`；文档片段与实现同步（迁移已 go:embed 无需 COPY、Go 钉 1.26.11、BUILDPLATFORM 交叉编译、存储直接映射宿主机目录 `deploy/data/`，gateway 数据目录需一次性 `chown 65532`） |
+| 2026-11-27 | PR #13 评审修正：数据目录启动写探测（漏 chown 由静默丢兜底改为启动即 error）；`WEIRGATE_REDIS_DB` 实装（此前为死配置）；`deploy/.env.example` 移除合法全零密钥、改空值快速失败；澄清镜像内 chown 仅在无挂载时生效 |
+| 2026-11-27 | PR #13 复审修正：新增 `weirgate_data_dir_writable` gauge（启动写探测置位，error 日志不再依赖人工翻日志）；§6.2 补「数据目录不可用」（Critical）与「用量批次落库失败」（Warning）两条告警；§2.2 补 `git clean -xdf` 会删生产数据的警告、修正备份口径为 `pg_dump`（运行中拷贝数据目录非崩溃一致） |
+| 2026-11-27 | PR #13 容器实测修正：区分数据目录两种失败模式——「存在但不可写」（挂载属主错）改为 error + **禁用**兜底，不再回退 `./data`（distroless `WORKDIR=/home/nonroot`，回退会落到镜像可写层、重建即丢，且 `data_dir_writable` 会误报 1）；「压根建不出来」（非 root 本机）仍回退 `./data` 并打 warn。同步修正 §1.4/§2.2 的日志文本（原写的 `no usable data dir` 在 compose 形态下永不出现） |

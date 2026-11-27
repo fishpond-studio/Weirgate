@@ -1126,6 +1126,8 @@ M1 已实现的指标：`weirgate_http_requests_total`、`weirgate_http_request_
 
 M5 起用量指标已接入：`weirgate_usage_records_total`、`weirgate_usage_dropped_total`、`weirgate_usage_batch_flush_total{status}`、`weirgate_usage_batch_size`、`weirgate_usage_fallback_file_total`、`weirgate_usage_aggregate_total{status}`、`weirgate_usage_snapshot_age_seconds`。
 
+M7 部署补充：`weirgate_data_dir_writable`（Gauge，1/0；启动时对落盘兜底数据目录做写探测后置位，0 表示兜底失效，属 Critical 告警，见 [11-deployment.md](11-deployment.md#62-关键告警)）。
+
 ---
 
 ## 6. 限流响应
@@ -1222,3 +1224,4 @@ X-RateLimit-Reset: 1762300030
 | 2026-11-27 | 渠道列表新增 `quota` 快照；新增 `GET /api/channels/:id/quota`、`POST /api/channels/:id/quota` 与 `POST /api/channels/quota/refresh`，支持 OpenRouter、DeepSeek、Moonshot、new-api、sub2api 和响应头回退 |
 | 2026-11-27 | 新增 `quota_config` / `quota_key` 自定义额度查询契约：GET/POST、静态头、JSON 请求体、三种鉴权、独立加密 Key、JSON Pointer 多额度项、除数与重置时间 |
 | 2026-11-27 | 扩展 `quota_config.mode=script`、超时/刷新间隔与 `POST /api/channels/quota/test` 草稿测试；快照额度项新增 `plan_name` / `extra` |
+| 2026-11-27 | M7 部署（PR #13）：登记 `weirgate_data_dir_writable` gauge（落盘兜底数据目录可用性，启动写探测置位） |
