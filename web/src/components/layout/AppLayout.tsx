@@ -22,6 +22,7 @@ import { useAuth, useLogout } from "@/hooks/useAuth"
 import { cn } from "@/lib/utils"
 import { Badge } from "@/components/ui/Badge"
 import { Button } from "@/components/ui/Button"
+import { ThemeToggle } from "@/components/layout/ThemeToggle"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -178,6 +179,7 @@ export function AppLayout() {
             <Menu />
           </Button>
           <div className="ml-auto flex items-center gap-3">
+            <ThemeToggle />
             <Badge variant={isAdmin ? "default" : "secondary"}>
               {isAdmin ? "管理员" : "用户"}
             </Badge>
