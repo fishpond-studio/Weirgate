@@ -17,6 +17,7 @@ import { Skeleton } from "@/components/ui/Skeleton"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/Tabs"
 import { useAuth } from "@/hooks/useAuth"
 import { updateSetting } from "@/lib/api/settings"
+import type { User } from "@/lib/api/types"
 import { usageHeatmap } from "@/lib/api/usage"
 import { listUsers } from "@/lib/api/users"
 import { cn, errorMessage, formatNumber } from "@/lib/utils"
@@ -90,12 +91,19 @@ export function HeatmapPage() {
   })
   const users = useQuery({
     queryKey: ["users", "heatmap-scope"],
-    queryFn: () => listUsers({ page_size: 100 }),
+    queryFn: async () => {
+      const all: User[] = []
+      for (let page = 1; ; page += 1) {
+        const res = await listUsers({ page, page_size: 100 })
+        all.push(...res.items)
+        if (res.items.length === 0 || all.length >= res.total) return all
+      }
+    },
     enabled: isAdmin,
   })
 
   const data = heatmap.data
-  const scopeUser = users.data?.items.find((u) => u.id === scope)
+  const scopeUser = users.data?.find((u) => u.id === scope)
   useEffect(() => {
     if (!data || initialized.current) return
     initialized.current = true
@@ -130,6 +138,13 @@ export function HeatmapPage() {
   }, [data])
 
   const todayKey = utcDayKey(new Date())
+  const rangeKeys = useMemo(() => {
+    if (!data) return null
+    return {
+      start: utcDayKey(new Date(data.range.start)),
+      end: utcDayKey(new Date(data.range.end)),
+    }
+  }, [data])
   const levelOf = useMemo(() => {
     if (!data) return () => 0
     if (data.threshold.mode === "manual") {
@@ -230,7 +245,7 @@ export function HeatmapPage() {
                     </button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="start" className="max-h-72 overflow-y-auto">
-                    {users.data?.items.map((u) => (
+                    {users.data?.map((u) => (
                       <DropdownMenuItem key={u.id} onSelect={() => setScope(u.id)}>
                         {u.name}
                         {scope === u.id && <Check className="size-3.5" />}
@@ -327,6 +342,9 @@ export function HeatmapPage() {
                         const key = utcDayKey(day)
                         const entry = dayMap.get(key)
                         const future = key > todayKey
+                        const outside =
+                          !rangeKeys || key < rangeKeys.start || key > rangeKeys.end
+                        const inactive = future || outside
                         const value = entry
                           ? metric === "tokens"
                             ? entry.tokens
@@ -336,22 +354,22 @@ export function HeatmapPage() {
                           <button
                             key={key}
                             type="button"
-                            disabled={future}
+                            disabled={inactive}
                             aria-label={`${key} ${metricLabel} ${formatNumber(value)}`}
                             className={cn(
                               "size-3 rounded-[3px]",
-                              future ? "bg-transparent" : CELL_CLASS[levelOf(value)],
-                              !future && "hover:ring-1 hover:ring-foreground/40",
+                              inactive ? "bg-transparent" : CELL_CLASS[levelOf(value)],
+                              !inactive && "hover:ring-1 hover:ring-foreground/40",
                               pinned?.date === key && "ring-1 ring-foreground",
                             )}
                             onMouseEnter={(e) => {
-                              if (future) return
+                              if (inactive) return
                               const next = placeTip(key, e.currentTarget)
                               if (next) setHover(next)
                             }}
                             onMouseLeave={() => setHover(null)}
                             onClick={(e) => {
-                              if (future) return
+                              if (inactive) return
                               const next = placeTip(key, e.currentTarget)
                               setPinned((prev) =>
                                 prev?.date === key || !next ? null : next,
