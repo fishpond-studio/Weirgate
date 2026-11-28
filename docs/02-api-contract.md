@@ -496,7 +496,7 @@ admin 添加渠道，渠道进入共享池。
 | `base_url` | 必填，合法 `http`/`https` URL，且是完整 API 根路径（含版本段） |
 | `api_key` | 必填，长度 ≥ 8 |
 | `models` | 必填，非空数组，每项长度 ≤ 255 |
-| `model_mapping` | 可选；对象；key 必须存在于 `models` |
+| `model_mapping` | 可选；对象；将对外模型名映射为上游模型名，对外模型保存后自动纳入路由 |
 | `priority` | 可选，默认 0 |
 | `weight` | 可选，默认 0，范围 `[0, 1000]` |
 | `status` | 可选，默认 1 |

@@ -799,9 +799,12 @@ func validateModels(models []string, mapping map[string]string) error {
 		}
 		seen[m] = true
 	}
-	for public := range mapping {
-		if !seen[public] {
-			return fmt.Errorf("model_mapping key %q is not in models", public)
+	for public, upstream := range mapping {
+		if strings.TrimSpace(public) == "" || len(public) > 255 {
+			return errors.New("each model_mapping key must be 1-255 characters")
+		}
+		if strings.TrimSpace(upstream) == "" || len(upstream) > 255 {
+			return errors.New("each model_mapping value must be 1-255 characters")
 		}
 	}
 	return nil

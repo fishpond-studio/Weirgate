@@ -569,14 +569,10 @@ export function ChannelFormDialog({
     const parsed = parseModels(modelsText)
     if (parsed.length === 0) problems.push("模型列表不能为空")
     if (parsed.some((m) => m.length > 255)) problems.push("单个模型名不能超过 255 字符")
-    let mapping: Record<string, string> = {}
     try {
-      mapping = parseMapping(mappingText)
+      parseMapping(mappingText)
     } catch (err) {
       problems.push(errorMessage(err))
-    }
-    for (const key of Object.keys(mapping)) {
-      if (!parsed.includes(key)) problems.push(`模型映射的键「${key}」不在模型列表中`)
     }
     const w = Number(weight)
     if (!Number.isInteger(w) || w < 0 || w > 1000) problems.push("权重须为 0–1000 的整数")
@@ -850,7 +846,7 @@ export function ChannelFormDialog({
           </div>
 
           <div className="space-y-1.5">
-            <Label>模型映射（可选，每行 对外模型=上游模型）</Label>
+            <Label>模型映射（可选，每行 对外模型=上游模型；对外模型保存后自动纳入路由）</Label>
             <Textarea
               rows={2}
               placeholder="gpt-4o=gpt-4o-2024-11-20"

@@ -57,7 +57,7 @@ RETURNING id, owner_id, name, type, base_url, api_key_enc, array_to_json(models)
 	rec.QuotaConfig = p.QuotaConfig.Normalize()
 	rec.QuotaKeyEnc = p.QuotaKeyEnc
 
-	if err := insertAbilities(ctx, tx, rec.ID, p.Models, p.Priority, p.Weight, p.Status); err != nil {
+	if err := insertAbilities(ctx, tx, rec.ID, routedModels(p.Models, p.ModelMapping), p.Priority, p.Weight, p.Status); err != nil {
 		return nil, err
 	}
 
@@ -155,8 +155,9 @@ WHERE id = $1`,
 		return nil, translateChannelErr(err)
 	}
 
-	// Abilities mirror the channel's model list, priority, weight and status.
-	if err := replaceAbilities(ctx, tx, id, current.Models, current.Priority, current.Weight, current.Status); err != nil {
+	// Abilities mirror the channel's routable names: its model list plus any
+	// public alias introduced by the mapping, with priority, weight and status.
+	if err := replaceAbilities(ctx, tx, id, routedModels(current.Models, current.ModelMapping), current.Priority, current.Weight, current.Status); err != nil {
 		return nil, err
 	}
 
@@ -381,6 +382,23 @@ func normalizeAutoDisable(ad channel.AutoDisable) channel.AutoDisable {
 		ad.Keywords = []string{}
 	}
 	return ad
+}
+
+// routedModels is the channel's model list plus every public alias the
+// mapping introduces, so a mapped alias is routable like a listed model.
+func routedModels(models []string, mapping map[string]string) []string {
+	out := append([]string(nil), models...)
+	seen := make(map[string]bool, len(models))
+	for _, m := range models {
+		seen[m] = true
+	}
+	for public := range mapping {
+		if !seen[public] {
+			seen[public] = true
+			out = append(out, public)
+		}
+	}
+	return out
 }
 
 func insertAbilities(ctx context.Context, tx *sql.Tx, channelID int64, models []string, priority int64, weight, status int) error {

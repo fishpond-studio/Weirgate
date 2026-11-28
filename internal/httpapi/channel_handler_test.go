@@ -190,7 +190,7 @@ func TestChannelCreate_ValidatesInput(t *testing.T) {
 		{"bad url", `{"name":"ok","type":"openai","base_url":"ftp://u.example.com","api_key":"sk-12345678","models":["m"]}`},
 		{"short key", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-1","models":["m"]}`},
 		{"no models", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":[]}`},
-		{"mapping key missing", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"],"model_mapping":{"other":"x"}}`},
+		{"mapping value blank", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"],"model_mapping":{"other":"  "}}`},
 		{"weight out of range", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"],"weight":1001}`},
 		{"bad status", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"],"status":9}`},
 	}
@@ -494,4 +494,27 @@ func TestChannelProxy_ValidationAndNeverReturned(t *testing.T) {
 	assert.True(t, gjson.Get(rec.Body.String(), "data.proxy_configured").Bool())
 	assert.NotContains(t, rec.Body.String(), "127.0.0.1:1080", "proxy URL must never be returned")
 	assert.NotContains(t, rec.Body.String(), "user:pass")
+}
+
+func TestChannelCreate_MappingAliasOutsideModels(t *testing.T) {
+	t.Parallel()
+	h, _, _, sessions := newChannelHandlerFixture(t)
+	router, sid, csrf := adminRouter(t, h, sessions)
+
+	body := `{"name":"alias-channel","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678",` +
+		`"models":["autoclaw-cn/zai_glm-x-preview"],` +
+		`"model_mapping":{"autoclaw-cn/zai_glm-5.4":"autoclaw-cn/zai_glm-x-preview"}}`
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewReader([]byte(body))), sid, csrf)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+	blank := `{"name":"alias-blank","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678",` +
+		`"models":["m"],"model_mapping":{"alias":"  "}}`
+	req = withSession(httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewReader([]byte(blank))), sid, csrf)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 }
