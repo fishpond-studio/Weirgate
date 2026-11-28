@@ -348,3 +348,19 @@ export interface UsageRanking {
   range: { start: string; end: string }
   items: RankingRow[]
 }
+
+export interface UsageHeatmapDay {
+  date: string
+  requests: number
+  tokens: number
+}
+
+export interface UsageHeatmap {
+  metric: "tokens" | "requests"
+  scope_user_id: number
+  range: { start: string; end: string }
+  oldest_month: string
+  threshold: { mode: "auto" | "manual"; value: number }
+  max: { tokens: number; requests: number }
+  items: UsageHeatmapDay[]
+}

@@ -18,6 +18,9 @@ const ModelsPage = lazy(() =>
 const RankingPage = lazy(() =>
   import("@/pages/RankingPage").then((m) => ({ default: m.RankingPage })),
 )
+const HeatmapPage = lazy(() =>
+  import("@/pages/HeatmapPage").then((m) => ({ default: m.HeatmapPage })),
+)
 const AnalyticsPage = lazy(() =>
   import("@/pages/AnalyticsPage").then((m) => ({ default: m.AnalyticsPage })),
 )
@@ -57,6 +60,7 @@ export default function App() {
               <Route index element={<DashboardPage />} />
               <Route path="/models" element={<ModelsPage />} />
               <Route path="/ranking" element={<RankingPage />} />
+              <Route path="/heatmap" element={<HeatmapPage />} />
               <Route path="/tokens" element={<TokensPage />} />
               <Route path="/usage" element={<UsageLogsPage />} />
               <Route element={<RequireAdmin />}>

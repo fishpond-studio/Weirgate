@@ -6,6 +6,7 @@ import {
   BarChart3,
   Boxes,
   ChevronDown,
+  Flame,
   KeyRound,
   LayoutDashboard,
   LogOut,
@@ -36,6 +37,7 @@ const navItems = [
   { to: "/", label: "仪表盘", icon: LayoutDashboard, end: true },
   { to: "/models", label: "可用模型", icon: Boxes },
   { to: "/ranking", label: "排行榜", icon: Trophy },
+  { to: "/heatmap", label: "用量热力图", icon: Flame },
   { to: "/tokens", label: "令牌管理", icon: KeyRound },
   { to: "/usage", label: "用量明细", icon: Activity },
 ]
