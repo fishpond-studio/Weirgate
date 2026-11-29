@@ -100,6 +100,17 @@ func canonContentToResponsesOutput(blocks []canon.ContentBlock) ([]dto.Responses
 	return out, nil
 }
 
+// responsesResponseID maps an upstream response id into the Responses
+// namespace. Chat Completions upstreams return `chatcmpl-*` ids, which belong
+// to a different object type and are not valid response ids, so they are
+// replaced; a genuine `resp_*` id is kept.
+func responsesResponseID(upstream string) string {
+	if strings.HasPrefix(upstream, "resp_") {
+		return upstream
+	}
+	return "resp_" + uuid.NewString()
+}
+
 // CanonToOpenAIResponsesResponse renders a canonical chat response as an OpenAI
 // Responses object. req may be nil, in which case only the fields derivable
 // from the response itself are echoed back.
@@ -107,10 +118,7 @@ func CanonToOpenAIResponsesResponse(resp *canon.ChatResponse, publicModel string
 	if resp == nil {
 		return nil, newClientErr(ErrInvalidJSON, "nil canon response")
 	}
-	id := resp.ID
-	if id == "" {
-		id = "resp_" + uuid.NewString()
-	}
+	id := responsesResponseID(resp.ID)
 	model := publicModel
 	if model == "" {
 		model = resp.Model
@@ -529,10 +537,10 @@ func (r *OpenAIResponsesStreamRenderer) ensureFunctionCall(callID, name string) 
 func (r *OpenAIResponsesStreamRenderer) Render(evt canon.StreamEvent) ([]byte, bool, error) {
 	switch evt.Type {
 	case canon.EventMessageStart:
-		r.ensureIdentity()
-		if evt.MessageID != "" && !strings.HasPrefix(r.id, "resp_") {
+		if evt.MessageID != "" && strings.HasPrefix(evt.MessageID, "resp_") {
 			r.id = evt.MessageID
 		}
+		r.ensureIdentity()
 		if r.model == "" && evt.Model != "" {
 			r.model = evt.Model
 		}

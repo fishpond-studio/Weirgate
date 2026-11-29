@@ -261,6 +261,35 @@ func TestCanonToOpenAIResponsesResponse_Text(t *testing.T) {
 	assert.Equal(t, 4, got.Usage.InputTokensDetails.CachedTokens)
 }
 
+func TestCanonToOpenAIResponsesResponse_ReplacesForeignID(t *testing.T) {
+	t.Parallel()
+
+	// Chat Completions upstreams return `chatcmpl-*` ids; relaying them on the
+	// Responses endpoint would expose an id from another object namespace.
+	got, err := CanonToOpenAIResponsesResponse(&canon.ChatResponse{
+		ID:         "chatcmpl-1",
+		Model:      "m",
+		Content:    []canon.ContentBlock{canon.TextBlock("ok")},
+		StopReason: canon.StopReasonStop,
+	}, "m", nil)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(got.ID, "resp_"))
+	assert.NotEqual(t, "chatcmpl-1", got.ID)
+}
+
+func TestOpenAIResponsesStreamRenderer_AdoptsResponsesID(t *testing.T) {
+	t.Parallel()
+
+	// A Responses-speaking upstream's id is kept, unlike a chatcmpl-* one.
+	payload, _, terminal := renderResponsesStream(t, []canon.StreamEvent{
+		{Type: canon.EventMessageStart, MessageID: "resp_upstream"},
+		{Type: canon.EventMessageDelta, StopReason: canon.StopReasonStop},
+		{Type: canon.EventMessageStop},
+	})
+	assert.True(t, terminal)
+	assert.Equal(t, "resp_upstream", terminalResponse(t, payload).ID)
+}
+
 func TestCanonToOpenAIResponsesResponse_ToolCallAndReasoning(t *testing.T) {
 	t.Parallel()
 
