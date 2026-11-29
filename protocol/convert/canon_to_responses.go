@@ -283,6 +283,9 @@ func (r *OpenAIResponsesStreamRenderer) snapshot(status string) *dto.ResponsesRe
 		})
 	}
 	if r.req != nil {
+		if r.req.Instructions != "" {
+			resp.Instructions = &r.req.Instructions
+		}
 		resp.MaxOutputTokens = r.req.MaxOutputTokens
 		resp.Temperature = r.req.Temperature
 		resp.TopP = r.req.TopP

@@ -586,6 +586,21 @@ func TestOpenAIResponsesStreamRenderer_ContentFilterStopsIncomplete(t *testing.T
 	assert.Contains(t, string(payload), `"reason":"content_filter"`)
 }
 
+func TestOpenAIResponsesStreamRenderer_EchoesInstructions(t *testing.T) {
+	t.Parallel()
+
+	r := NewOpenAIResponsesStreamRenderer("gpt-4o", &dto.ResponsesRequest{Instructions: "be brief"})
+	created, terminal, err := r.Render(canon.StreamEvent{Type: canon.EventMessageStart})
+	require.NoError(t, err)
+	assert.False(t, terminal)
+	assert.Contains(t, string(created), `"instructions":"be brief"`)
+
+	final, terminal, err := r.Render(canon.StreamEvent{Type: canon.EventMessageStop})
+	require.NoError(t, err)
+	assert.True(t, terminal)
+	assert.Contains(t, string(final), `"instructions":"be brief"`)
+}
+
 func TestOpenAIResponsesStreamRenderer_DeltasWithoutExplicitStart(t *testing.T) {
 	t.Parallel()
 
