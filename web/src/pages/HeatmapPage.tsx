@@ -70,6 +70,32 @@ function addDays(date: Date, days: number): Date {
   return next
 }
 
+const USER_PAGE_SIZE = 100
+// A sane ceiling so a bad `total` from the API cannot make the picker page
+// forever; at the default page size of 100 this covers 20k users.
+const MAX_USER_PAGES = 200
+
+// UserListTooLargeError marks the deterministic page-cap failure: retrying
+// cannot succeed, so the picker must not offer a retry action for it.
+class UserListTooLargeError extends Error {}
+
+async function loadAllUsers(): Promise<User[]> {
+  const first = await listUsers({ page: 1, page_size: USER_PAGE_SIZE })
+  // Page by the server's effective size; the requested one may be clamped.
+  const pageSize = first.page_size || USER_PAGE_SIZE
+  const pages = Math.ceil(first.total / pageSize)
+  if (pages > MAX_USER_PAGES) {
+    throw new UserListTooLargeError(`用户数量超出选择器上限（${first.total}）`)
+  }
+  const users = [...first.items]
+  for (let page = 2; page <= pages; page += 1) {
+    const res = await listUsers({ page, page_size: pageSize })
+    if (res.items.length === 0) break
+    users.push(...res.items)
+  }
+  return users
+}
+
 export function HeatmapPage() {
   const { isAdmin } = useAuth()
   const queryClient = useQueryClient()
@@ -91,15 +117,10 @@ export function HeatmapPage() {
   })
   const users = useQuery({
     queryKey: ["users", "heatmap-scope"],
-    queryFn: async () => {
-      const all: User[] = []
-      for (let page = 1; ; page += 1) {
-        const res = await listUsers({ page, page_size: 100 })
-        all.push(...res.items)
-        if (res.items.length === 0 || all.length >= res.total) return all
-      }
-    },
+    queryFn: loadAllUsers,
     enabled: isAdmin,
+    // The scope picker is a convenience; avoid re-paging every mount.
+    staleTime: 5 * 60_000,
   })
 
   const data = heatmap.data
@@ -137,7 +158,6 @@ export function HeatmapPage() {
     return out
   }, [data])
 
-  const todayKey = utcDayKey(new Date())
   const rangeKeys = useMemo(() => {
     if (!data) return null
     return {
@@ -245,12 +265,39 @@ export function HeatmapPage() {
                     </button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="start" className="max-h-72 overflow-y-auto">
-                    {users.data?.map((u) => (
-                      <DropdownMenuItem key={u.id} onSelect={() => setScope(u.id)}>
-                        {u.name}
-                        {scope === u.id && <Check className="size-3.5" />}
-                      </DropdownMenuItem>
-                    ))}
+                    {users.isLoading ? (
+                      <div className="px-2 py-1.5 text-xs text-muted-foreground">
+                        正在加载用户…
+                      </div>
+                    ) : users.isError ? (
+                      <>
+                        <div className="text-destructive max-w-64 px-2 py-1.5 text-xs">
+                          {errorMessage(users.error)}
+                        </div>
+                        {!(users.error instanceof UserListTooLargeError) && (
+                          <DropdownMenuItem
+                            onSelect={(e) => {
+                              // Keep the menu open so the retry is visibly re-loading.
+                              e.preventDefault()
+                              void users.refetch()
+                            }}
+                          >
+                            点击重试
+                          </DropdownMenuItem>
+                        )}
+                      </>
+                    ) : users.data && users.data.length > 0 ? (
+                      users.data.map((u) => (
+                        <DropdownMenuItem key={u.id} onSelect={() => setScope(u.id)}>
+                          {u.name}
+                          {scope === u.id && <Check className="size-3.5" />}
+                        </DropdownMenuItem>
+                      ))
+                    ) : (
+                      <div className="px-2 py-1.5 text-xs text-muted-foreground">
+                        暂无可选用户
+                      </div>
+                    )}
                   </DropdownMenuContent>
                 </DropdownMenu>
               </div>
@@ -341,10 +388,10 @@ export function HeatmapPage() {
                         const day = addDays(week.start, row)
                         const key = utcDayKey(day)
                         const entry = dayMap.get(key)
-                        const future = key > todayKey
-                        const outside =
+                        // Rely on the server range rather than the client clock:
+                        // a lagging local clock would otherwise disable "today".
+                        const inactive =
                           !rangeKeys || key < rangeKeys.start || key > rangeKeys.end
-                        const inactive = future || outside
                         const value = entry
                           ? metric === "tokens"
                             ? entry.tokens
