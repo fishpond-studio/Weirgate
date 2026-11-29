@@ -72,7 +72,7 @@ function addDays(date: Date, days: number): Date {
 
 const USER_PAGE_SIZE = 100
 // A sane ceiling so a bad `total` from the API cannot make the picker page
-// forever; 200 pages covers 20k users.
+// forever; at the default page size of 100 this covers 20k users.
 const MAX_USER_PAGES = 200
 
 // UserListTooLargeError marks the deterministic page-cap failure: retrying
