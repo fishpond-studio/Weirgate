@@ -27,7 +27,7 @@ func ParseOpenAIResponsesRequest(raw []byte) (*dto.ResponsesRequest, error) {
 }
 
 // ValidateOpenAIResponsesRequest checks Responses request boundaries and rejects
-// the parameters a stateless gateway cannot honour.
+// the parameters a stateless gateway cannot honor.
 func ValidateOpenAIResponsesRequest(req *dto.ResponsesRequest) error {
 	if req == nil {
 		return newClientErr(ErrInvalidJSON, "request is nil")
@@ -41,7 +41,7 @@ func ValidateOpenAIResponsesRequest(req *dto.ResponsesRequest) error {
 	}
 
 	// previous_response_id resolves against OpenAI's server-side response store.
-	// The gateway keeps no such state, so honouring it is impossible; failing
+	// The gateway keeps no such state, so honoring it is impossible; failing
 	// loudly beats silently dropping the conversation the client meant to continue.
 	if strings.TrimSpace(req.PreviousResponseID) != "" {
 		return newClientErr(ErrUnsupportedParameter,

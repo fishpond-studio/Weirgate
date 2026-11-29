@@ -448,8 +448,11 @@ func (r *OpenAIResponsesStreamRenderer) ensureMessage() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := append(pre, add...)
-	return append(out, partFrame...), nil
+	out := make([]byte, 0, len(pre)+len(add)+len(partFrame))
+	out = append(out, pre...)
+	out = append(out, add...)
+	out = append(out, partFrame...)
+	return out, nil
 }
 
 // ensureReasoning opens a reasoning output item plus its first summary part.
@@ -486,8 +489,11 @@ func (r *OpenAIResponsesStreamRenderer) ensureReasoning() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := append(pre, add...)
-	return append(out, partFrame...), nil
+	out := make([]byte, 0, len(pre)+len(add)+len(partFrame))
+	out = append(out, pre...)
+	out = append(out, add...)
+	out = append(out, partFrame...)
+	return out, nil
 }
 
 // ensureFunctionCall opens a function_call output item for a canon block index.
