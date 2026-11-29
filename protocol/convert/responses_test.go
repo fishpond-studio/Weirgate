@@ -559,6 +559,22 @@ func TestOpenAIResponsesStreamRenderer_LengthStopsIncomplete(t *testing.T) {
 	assert.Contains(t, string(payload), `"reason":"max_output_tokens"`)
 }
 
+func TestOpenAIResponsesStreamRenderer_ContentFilterStopsIncomplete(t *testing.T) {
+	t.Parallel()
+
+	payload, names, terminal := renderResponsesStream(t, []canon.StreamEvent{
+		{Type: canon.EventMessageStart},
+		{Type: canon.EventTextDelta, Index: 0, Text: "blocked"},
+		{Type: canon.EventMessageDelta, StopReason: canon.StopReasonContentFilter},
+		{Type: canon.EventMessageStop},
+	})
+
+	assert.True(t, terminal)
+	assert.Equal(t, dto.ResponsesEventIncomplete, names[len(names)-1])
+	assert.Contains(t, string(payload), `"status":"incomplete"`)
+	assert.Contains(t, string(payload), `"reason":"content_filter"`)
+}
+
 func TestOpenAIResponsesStreamRenderer_DeltasWithoutExplicitStart(t *testing.T) {
 	t.Parallel()
 

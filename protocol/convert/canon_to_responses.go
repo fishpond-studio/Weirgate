@@ -693,14 +693,21 @@ func (r *OpenAIResponsesStreamRenderer) Render(evt canon.StreamEvent) ([]byte, b
 		if err != nil {
 			return nil, false, err
 		}
+		status, incomplete := responsesStatus(r.stopReason)
 		typ := dto.ResponsesEventCompleted
-		status := "completed"
-		if r.stopReason == canon.StopReasonLength {
-			typ, status = dto.ResponsesEventIncomplete, "incomplete"
+		switch status {
+		case "incomplete":
+			typ = dto.ResponsesEventIncomplete
+		case "failed":
+			typ = dto.ResponsesEventFailed
 		}
 		snap := r.snapshot(status)
-		if r.stopReason == canon.StopReasonLength {
-			snap.IncompleteDetails = &dto.ResponsesIncompleteDetail{Reason: "max_output_tokens"}
+		snap.IncompleteDetails = incomplete
+		if status == "failed" {
+			snap.Error = &dto.ResponsesErrorDetail{
+				Code:    "upstream_error",
+				Message: "the upstream did not produce a complete response",
+			}
 		}
 		if !r.hasUsage {
 			snap.Usage = nil
