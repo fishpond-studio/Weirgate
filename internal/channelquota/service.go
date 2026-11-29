@@ -72,6 +72,7 @@ type refreshCall struct {
 	done   chan struct{}
 	cancel context.CancelFunc
 	force  bool
+	result Snapshot
 }
 
 type Service struct {
@@ -171,7 +172,7 @@ func (s *Service) refresh(ctx context.Context, ch *channel.Channel, force bool) 
 				// A force refresh must not inherit an ordinary refresh result.
 				return s.refresh(ctx, ch, true)
 			}
-			return s.Snapshot(ch.ID)
+			return cloneSnapshot(call.result)
 		case <-ctx.Done():
 			return Failure("timeout", "查询上游额度超时")
 		}
@@ -207,6 +208,9 @@ func (s *Service) refresh(ctx context.Context, ch *channel.Channel, force bool) 
 			snapshot.Stale = !entry.lastGoodAt.IsZero() && s.now().Sub(entry.lastGoodAt) > successTTL
 			entry.snapshot = cloneSnapshot(snapshot)
 			s.entries[ch.ID] = entry
+			call.result = cloneSnapshot(snapshot)
+		} else {
+			call.result = Unknown()
 		}
 		if s.calls[ch.ID] == call {
 			delete(s.calls, ch.ID)
@@ -217,7 +221,7 @@ func (s *Service) refresh(ctx context.Context, ch *channel.Channel, force bool) 
 
 	select {
 	case <-call.done:
-		return s.Snapshot(ch.ID)
+		return cloneSnapshot(call.result)
 	case <-ctx.Done():
 		return Failure("timeout", "查询上游额度超时")
 	}
