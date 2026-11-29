@@ -75,13 +75,17 @@ const USER_PAGE_SIZE = 100
 // forever; 200 pages covers 20k users.
 const MAX_USER_PAGES = 200
 
+// UserListTooLargeError marks the deterministic page-cap failure: retrying
+// cannot succeed, so the picker must not offer a retry action for it.
+class UserListTooLargeError extends Error {}
+
 async function loadAllUsers(): Promise<User[]> {
   const first = await listUsers({ page: 1, page_size: USER_PAGE_SIZE })
   // Page by the server's effective size; the requested one may be clamped.
   const pageSize = first.page_size || USER_PAGE_SIZE
   const pages = Math.ceil(first.total / pageSize)
   if (pages > MAX_USER_PAGES) {
-    throw new Error(`用户数量超出选择器上限（${first.total}）`)
+    throw new UserListTooLargeError(`用户数量超出选择器上限（${first.total}）`)
   }
   const users = [...first.items]
   for (let page = 2; page <= pages; page += 1) {
@@ -270,15 +274,17 @@ export function HeatmapPage() {
                         <div className="text-destructive max-w-64 px-2 py-1.5 text-xs">
                           {errorMessage(users.error)}
                         </div>
-                        <DropdownMenuItem
-                          onSelect={(e) => {
-                            // Keep the menu open so the retry is visibly re-loading.
-                            e.preventDefault()
-                            void users.refetch()
-                          }}
-                        >
-                          点击重试
-                        </DropdownMenuItem>
+                        {!(users.error instanceof UserListTooLargeError) && (
+                          <DropdownMenuItem
+                            onSelect={(e) => {
+                              // Keep the menu open so the retry is visibly re-loading.
+                              e.preventDefault()
+                              void users.refetch()
+                            }}
+                          >
+                            点击重试
+                          </DropdownMenuItem>
+                        )}
                       </>
                     ) : users.data && users.data.length > 0 ? (
                       users.data.map((u) => (
