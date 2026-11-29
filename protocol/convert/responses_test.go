@@ -190,6 +190,16 @@ func TestValidateOpenAIResponsesRequest_Rejections(t *testing.T) {
 		{"bad max_output_tokens", `{"model":"gpt-4o","input":"hi","max_output_tokens":0}`, "max_output_tokens must be at least 1"},
 		{"bad truncation", `{"model":"gpt-4o","input":"hi","truncation":"sometimes"}`, `unsupported truncation "sometimes"`},
 		{"bad text format", `{"model":"gpt-4o","input":"hi","text":{"format":{"type":"xml"}}}`, `unsupported text.format.type "xml"`},
+		{
+			"json_schema without name",
+			`{"model":"gpt-4o","input":"hi","text":{"format":{"type":"json_schema","schema":{"type":"object"}}}}`,
+			"text.format.name is required for json_schema",
+		},
+		{
+			"json_schema without schema",
+			`{"model":"gpt-4o","input":"hi","text":{"format":{"type":"json_schema","name":"colors"}}}`,
+			"text.format.schema is required for json_schema",
+		},
 		{"bad role", `{"model":"gpt-4o","input":[{"role":"banana","content":"hi"}]}`, `unsupported role "banana"`},
 	}
 

@@ -75,11 +75,23 @@ func ValidateOpenAIResponsesRequest(req *dto.ResponsesRequest) error {
 		return newClientErr(ErrUnsupportedParameter, fmt.Sprintf("unsupported truncation %q", req.Truncation))
 	}
 	if req.Text != nil && req.Text.Format != nil {
-		switch req.Text.Format.Type {
-		case "", "text", "json_object", "json_schema":
+		f := req.Text.Format
+		switch f.Type {
+		case "", "text", "json_object":
+		case "json_schema":
+			// Responses requires both fields; forwarding a schema-less format
+			// would make the upstream reject the relayed chat completion request.
+			if strings.TrimSpace(f.Name) == "" {
+				return newClientErr(ErrInvalidResponseFormat,
+					"text.format.name is required for json_schema")
+			}
+			if !isNonNullJSON(f.Schema) {
+				return newClientErr(ErrInvalidResponseFormat,
+					"text.format.schema is required for json_schema")
+			}
 		default:
 			return newClientErr(ErrInvalidResponseFormat,
-				fmt.Sprintf("unsupported text.format.type %q", req.Text.Format.Type))
+				fmt.Sprintf("unsupported text.format.type %q", f.Type))
 		}
 	}
 
