@@ -170,6 +170,7 @@ func OpenAIChatRequestToCanon(req *dto.ChatRequest) (*canon.ChatRequest, error) 
 		FrequencyPenalty: req.FrequencyPenalty,
 		User:             req.User,
 		Stream:           req.Stream,
+		ReasoningEffort:  strings.TrimSpace(req.ReasoningEffort),
 	}
 	if len(req.Stop) > 0 {
 		out.Stop = append([]string(nil), req.Stop...)

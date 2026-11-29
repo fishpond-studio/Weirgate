@@ -297,10 +297,11 @@ OpenAI Responses API 入口。网关在此入口上是**无状态**的：请求�
 | `tool_choice` | `tool_choice` | `auto` / `none` / `required` / `{"type":"function","name":...}` |
 | `text.format` | `response_format` | `json_schema` 会重新包成 chat completions 的 `{name,description,schema,strict}` 形状 |
 | `temperature` / `top_p` / `stream` | 同名 | |
+| `reasoning.effort` | `reasoning_effort` | 原样转发给 OpenAI 兼容上游；Claude / Gemini 上游用各自的思考预算机制，忽略该字段而不报错，以免打断跨协议路由 |
 
 **返回 400 的不支持项**：`previous_response_id` 与 `item_reference`（依赖 OpenAI 的响应留存）、`background`、`conversation`、`prompt`、`max_tool_calls`、`top_logprobs`、`input_file` content part、`tool_choice` 的 `allowed_tools` / `custom` 形式、`tools[].type` 为 `custom`（文本语法无法用 canon 表达）或任何托管工具（`web_search`、`file_search`、`code_interpreter`、`computer_use`、`mcp` 等，这些在 OpenAI 自己的基础设施内执行，无法中转）。
 
-**接受但忽略**（canon 无对应字段，且不改变生成语义）：`store`、`include`、`stream_options`（Responses 侧只有 `include_obfuscation`，控制 OpenAI 的抗时序填充事件，网关不产生填充）、`reasoning`（`effort` / `summary`）、`metadata`、`service_tier`、`prompt_cache_key`、`safety_identifier`、`truncation`、`parallel_tool_calls`、`text.verbosity`。其中 `metadata`、`tools`、`tool_choice`、`max_output_tokens`、`temperature`、`top_p`、`reasoning`、`text`、`truncation` 会在响应里原样回显。
+**接受但忽略**（canon 无对应字段，且不改变生成语义）：`store`、`include`、`stream_options`（Responses 侧只有 `include_obfuscation`，控制 OpenAI 的抗时序填充事件，网关不产生填充）、`reasoning.summary`、`metadata`、`service_tier`、`prompt_cache_key`、`safety_identifier`、`truncation`、`parallel_tool_calls`、`text.verbosity`。其中 `metadata`、`tools`、`tool_choice`、`max_output_tokens`、`temperature`、`top_p`、`reasoning`、`text`、`truncation` 会在响应里原样回显。
 
 **非流式响应**
 
@@ -1312,3 +1313,4 @@ X-RateLimit-Reset: 1762300030
 | 2026-11-27 | M7 部署（PR #13）：登记 `weirgate_data_dir_writable` gauge（落盘兜底数据目录可用性，启动写探测置位） |
 | 2026-11-28 | 额度脚本明确 256 层调用栈上限与 getter/导出异常收敛语义 |
 | 2026-11-30 | 新增 `POST /v1/responses`（OpenAI Responses API）入口契约：字段映射、不支持项与忽略项、非流式响应、SSE 事件映射、`entry_protocol=openai_responses` |
+| 2026-11-30 | canon 新增 `reasoning_effort`：`/v1/chat/completions` 与 `/v1/responses`（`reasoning.effort`）均转发给 OpenAI 兼容上游，Claude / Gemini 上游忽略而不报错 |

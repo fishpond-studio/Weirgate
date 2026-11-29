@@ -34,6 +34,7 @@ func CanonToOpenAIChatRequest(req *canon.ChatRequest) (*dto.ChatRequest, error) 
 		FrequencyPenalty: req.FrequencyPenalty,
 		User:             req.User,
 		Stream:           req.Stream,
+		ReasoningEffort:  req.ReasoningEffort,
 	}
 	if len(req.Stop) > 0 {
 		out.Stop = append(dto.OpenAIStop(nil), req.Stop...)

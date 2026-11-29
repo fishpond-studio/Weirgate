@@ -112,10 +112,11 @@ func ValidateOpenAIResponsesRequest(req *dto.ResponsesRequest) error {
 
 // OpenAIResponsesRequestToCanon converts a Responses request into canonical form.
 //
-// Parameters with no canonical equivalent that do not change generation
-// semantics (store, include, reasoning, metadata, service_tier, prompt_cache_key,
-// safety_identifier, truncation, parallel_tool_calls) are accepted and dropped;
-// see docs/02-api-contract.md.
+// `reasoning.effort` is forwarded; `reasoning.summary` has no canonical
+// equivalent. Parameters with no canonical equivalent that do not change
+// generation semantics (store, include, stream_options, metadata, service_tier,
+// prompt_cache_key, safety_identifier, truncation, parallel_tool_calls) are
+// accepted and dropped; see docs/02-api-contract.md.
 func OpenAIResponsesRequestToCanon(req *dto.ResponsesRequest) (*canon.ChatRequest, error) {
 	if err := ValidateOpenAIResponsesRequest(req); err != nil {
 		return nil, err
@@ -127,6 +128,9 @@ func OpenAIResponsesRequestToCanon(req *dto.ResponsesRequest) (*canon.ChatReques
 		Temperature: req.Temperature,
 		TopP:        req.TopP,
 		Stream:      req.Stream,
+	}
+	if req.Reasoning != nil {
+		out.ReasoningEffort = strings.TrimSpace(req.Reasoning.Effort)
 	}
 	if strings.TrimSpace(req.Instructions) != "" {
 		out.System = append(out.System, canon.TextBlock(req.Instructions))
