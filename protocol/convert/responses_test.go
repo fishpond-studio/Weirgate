@@ -417,7 +417,7 @@ func TestOpenAIResponsesStreamRenderer_Text(t *testing.T) {
 	t.Parallel()
 
 	payload, names, terminal := renderResponsesStream(t, []canon.StreamEvent{
-		{Type: canon.EventMessageStart, MessageID: "msg_upstream", Model: "m", Usage: &canon.Usage{InputTokens: 5}},
+		{Type: canon.EventMessageStart, MessageID: "msg_upstream", Model: "m", Usage: &canon.Usage{InputTokens: 5, CacheReadInputTokens: 2}},
 		{Type: canon.EventContentBlockStart, Index: 0, BlockType: canon.BlockText},
 		{Type: canon.EventTextDelta, Index: 0, Text: "Hel"},
 		{Type: canon.EventTextDelta, Index: 0, Text: "lo"},
@@ -469,6 +469,7 @@ func TestOpenAIResponsesStreamRenderer_Text(t *testing.T) {
 	assert.Equal(t, "Hello", done.Output[0].Content[0].Text)
 	require.NotNil(t, done.Usage)
 	assert.Equal(t, 5, done.Usage.InputTokens)
+	assert.Equal(t, 2, done.Usage.InputTokensDetails.CachedTokens)
 	assert.Equal(t, 2, done.Usage.OutputTokens)
 	assert.Equal(t, 7, done.Usage.TotalTokens)
 }

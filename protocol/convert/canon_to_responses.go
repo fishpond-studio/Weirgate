@@ -208,10 +208,11 @@ type OpenAIResponsesStreamRenderer struct {
 	text     strings.Builder
 	args     strings.Builder
 
-	inputTokens  int
-	outputTokens int
-	hasUsage     bool
-	stopReason   canon.StopReason
+	inputTokens          int
+	cacheReadInputTokens int
+	outputTokens         int
+	hasUsage             bool
+	stopReason           canon.StopReason
 }
 
 // NewOpenAIResponsesStreamRenderer constructs a StreamRenderer for clients
@@ -276,8 +277,9 @@ func (r *OpenAIResponsesStreamRenderer) snapshot(status string) *dto.ResponsesRe
 	}
 	if r.hasUsage {
 		resp.Usage = responsesUsage(canon.Usage{
-			InputTokens:  r.inputTokens,
-			OutputTokens: r.outputTokens,
+			InputTokens:          r.inputTokens,
+			OutputTokens:         r.outputTokens,
+			CacheReadInputTokens: r.cacheReadInputTokens,
 		})
 	}
 	if r.req != nil {
@@ -546,6 +548,7 @@ func (r *OpenAIResponsesStreamRenderer) Render(evt canon.StreamEvent) ([]byte, b
 		}
 		if evt.Usage != nil {
 			r.inputTokens = evt.Usage.InputTokens
+			r.cacheReadInputTokens = evt.Usage.CacheReadInputTokens
 			if evt.Usage.OutputTokens > 0 {
 				r.outputTokens = evt.Usage.OutputTokens
 			}
@@ -676,6 +679,9 @@ func (r *OpenAIResponsesStreamRenderer) Render(evt canon.StreamEvent) ([]byte, b
 		if evt.Usage != nil {
 			if evt.Usage.InputTokens > 0 {
 				r.inputTokens = evt.Usage.InputTokens
+			}
+			if evt.Usage.CacheReadInputTokens > 0 {
+				r.cacheReadInputTokens = evt.Usage.CacheReadInputTokens
 			}
 			if evt.Usage.OutputTokens > 0 {
 				r.outputTokens = evt.Usage.OutputTokens
