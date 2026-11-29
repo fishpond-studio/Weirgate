@@ -77,13 +77,15 @@ const MAX_USER_PAGES = 200
 
 async function loadAllUsers(): Promise<User[]> {
   const first = await listUsers({ page: 1, page_size: USER_PAGE_SIZE })
-  const pages = Math.ceil(first.total / USER_PAGE_SIZE)
+  // Page by the server's effective size; the requested one may be clamped.
+  const pageSize = first.page_size || USER_PAGE_SIZE
+  const pages = Math.ceil(first.total / pageSize)
   if (pages > MAX_USER_PAGES) {
     throw new Error(`用户数量超出选择器上限（${first.total}）`)
   }
   const users = [...first.items]
   for (let page = 2; page <= pages; page += 1) {
-    const res = await listUsers({ page, page_size: USER_PAGE_SIZE })
+    const res = await listUsers({ page, page_size: pageSize })
     if (res.items.length === 0) break
     users.push(...res.items)
   }
@@ -264,9 +266,20 @@ export function HeatmapPage() {
                         正在加载用户…
                       </div>
                     ) : users.isError ? (
-                      <DropdownMenuItem onSelect={() => void users.refetch()}>
-                        用户列表加载失败，点击重试
-                      </DropdownMenuItem>
+                      <>
+                        <div className="text-destructive max-w-64 px-2 py-1.5 text-xs">
+                          {errorMessage(users.error)}
+                        </div>
+                        <DropdownMenuItem
+                          onSelect={(e) => {
+                            // Keep the menu open so the retry is visibly re-loading.
+                            e.preventDefault()
+                            void users.refetch()
+                          }}
+                        >
+                          点击重试
+                        </DropdownMenuItem>
+                      </>
                     ) : users.data && users.data.length > 0 ? (
                       users.data.map((u) => (
                         <DropdownMenuItem key={u.id} onSelect={() => setScope(u.id)}>
