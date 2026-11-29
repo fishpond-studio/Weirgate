@@ -59,7 +59,7 @@ Cookie: weirgate_session=<opaque-session-id>
 
 ### 统一错误格式
 
-**OpenAI 协议**（`/v1/chat/completions`、`/v1/embeddings`）：
+**OpenAI 协议**（`/v1/chat/completions`、`/v1/responses`、`/v1/embeddings`）：
 
 ```json
 {
@@ -261,6 +261,91 @@ data: [DONE]
 ```
 
 **实现要点**：从 `abilities` 表查 `enabled=true` 的模型，去重后返回。**不暴露渠道信息、不暴露 model_mapping 的上游名**。
+
+### 2.4 POST /v1/responses
+
+OpenAI Responses API 入口。网关在此入口上是**无状态**的：请求先翻译成 canon，再经既有 chat 适配器转发到任意上游（OpenAI 兼容 / Claude / Gemini），响应最后渲染回 Responses 格式。因此该入口**不走同协议透传**；`store` / `include` 只影响 OpenAI 侧的响应留存，网关接受但忽略。
+
+**请求体**
+
+```json
+{
+  "model": "gpt-4o",
+  "input": [{"role": "user", "content": [{"type": "input_text", "text": "ping"}]}],
+  "instructions": "be brief",
+  "max_output_tokens": 1024,
+  "temperature": 1,
+  "stream": false,
+  "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object", "properties": {}}}],
+  "tool_choice": "auto",
+  "text": {"format": {"type": "text"}}
+}
+```
+
+`input` 既可以是字符串，也可以是 item 数组。支持的 item 类型：`message`（`role` 取 `user` / `assistant` / `system` / `developer`）、`function_call`、`function_call_output`、`reasoning`（回放残留，直接忽略）。`content` part 支持 `input_text` / `output_text` / `text` / `input_image`（`image_url` 可为普通 URL 或 data URI）。
+
+**字段映射**
+
+| Responses 字段 | canon | 说明 |
+|---|---|---|
+| `instructions` | `system` | 置于 system 块最前 |
+| `input[].content[]` | `messages[].content[]` | `input_text`→text、`input_image`→image |
+| `function_call` | assistant 消息里的 `tool_use` 块 | `call_id` 作为工具调用 ID，缺省回落到 `id` |
+| `function_call_output` | `tool_result` 块 | 必须带 `call_id`，否则 400 |
+| `max_output_tokens` | `max_tokens` | 1–65536 |
+| `tools[].{name,description,parameters}` | `tools[].{name,description,input_schema}` | Responses 的工具是扁平结构，无 `function` 嵌套层 |
+| `tool_choice` | `tool_choice` | `auto` / `none` / `required` / `{"type":"function","name":...}` |
+| `text.format` | `response_format` | `json_schema` 会重新包成 chat completions 的 `{name,description,schema,strict}` 形状 |
+| `temperature` / `top_p` / `stream` | 同名 | |
+
+**返回 400 的不支持项**：`previous_response_id` 与 `item_reference`（依赖 OpenAI 的响应留存）、`background`、`conversation`、`prompt`、`stream_options`、`max_tool_calls`、`top_logprobs`、`input_file` content part、`tool_choice` 的 `allowed_tools` / `custom` 形式、`tools[].type` 为 `custom`（文本语法无法用 canon 表达）或任何托管工具（`web_search`、`file_search`、`code_interpreter`、`computer_use`、`mcp` 等，这些在 OpenAI 自己的基础设施内执行，无法中转）。
+
+**接受但忽略**（canon 无对应字段，且不改变生成语义）：`store`、`include`、`reasoning`（`effort` / `summary`）、`metadata`、`service_tier`、`prompt_cache_key`、`safety_identifier`、`truncation`、`parallel_tool_calls`、`text.verbosity`。其中 `metadata`、`tools`、`tool_choice`、`max_output_tokens`、`temperature`、`top_p`、`reasoning`、`text`、`truncation` 会在响应里原样回显。
+
+**非流式响应**
+
+```json
+{
+  "id": "resp_...",
+  "object": "response",
+  "created_at": 1762300000,
+  "status": "completed",
+  "model": "gpt-4o",
+  "output": [
+    {"type": "message", "id": "msg_...", "status": "completed", "role": "assistant",
+     "content": [{"type": "output_text", "text": "pong", "annotations": []}]}
+  ],
+  "usage": {
+    "input_tokens": 5, "input_tokens_details": {"cached_tokens": 0},
+    "output_tokens": 1, "output_tokens_details": {"reasoning_tokens": 0},
+    "total_tokens": 6
+  },
+  "error": null,
+  "incomplete_details": null
+}
+```
+
+`output` 由 canon 内容块还原：thinking 块 → `reasoning` item（带 `summary`），连续 text 块 → 一个 `message` item，tool_use 块 → `function_call` item。`status` 与 `incomplete_details` 由停止原因映射：正常结束 / 工具调用 → `completed`；长度截断 → `incomplete` + `{"reason":"max_output_tokens"}`；内容过滤 → `incomplete` + `{"reason":"content_filter"}`；上游失败 → `failed` + `error`。`usage.input_tokens_details.cached_tokens` 取 canon 的缓存读；canon 不单独统计推理 token，`output_tokens_details.reasoning_tokens` 恒为 0。
+
+**流式响应**
+
+SSE 每帧同时带 `event:` 名与 data 内的 `type` 字段，`sequence_number` 从 0 单调递增。canon 事件映射：
+
+| canon 事件 | Responses SSE |
+|---|---|
+| `message_start` | `response.created`、`response.in_progress` |
+| 首个文本增量 | `response.output_item.added`（message）+ `response.content_part.added` |
+| `text_delta` | `response.output_text.delta` |
+| `thinking_delta` | `response.output_item.added`（reasoning）+ `response.reasoning_summary_part.added` + `response.reasoning_summary_text.delta` |
+| 工具调用块开始 | `response.output_item.added`（function_call） |
+| `tool_call_delta` | `response.function_call_arguments.delta` |
+| `content_block_stop` | 对应的 `...done` 帧（`output_text.done` + `content_part.done` / `function_call_arguments.done` / `reasoning_summary_text.done` + `reasoning_summary_part.done`）加 `response.output_item.done` |
+| `message_delta` | 不产帧，仅累积 usage 与停止原因 |
+| `message_stop` | `response.completed`（长度截断时为 `response.incomplete`），并终止流 |
+
+流中出错沿用 relay 既有语义：中断流、由 `usage_logs.end_reason` 记录，不补发 `response.failed`。
+
+**用量记录**：`entry_protocol` 记为 `openai_responses`，`kind` 为 `chat`，token 数取自上游响应。
 
 ---
 
@@ -1226,3 +1311,4 @@ X-RateLimit-Reset: 1762300030
 | 2026-11-27 | 扩展 `quota_config.mode=script`、超时/刷新间隔与 `POST /api/channels/quota/test` 草稿测试；快照额度项新增 `plan_name` / `extra` |
 | 2026-11-27 | M7 部署（PR #13）：登记 `weirgate_data_dir_writable` gauge（落盘兜底数据目录可用性，启动写探测置位） |
 | 2026-11-28 | 额度脚本明确 256 层调用栈上限与 getter/导出异常收敛语义 |
+| 2026-11-30 | 新增 `POST /v1/responses`（OpenAI Responses API）入口契约：字段映射、不支持项与忽略项、非流式响应、SSE 事件映射、`entry_protocol=openai_responses` |

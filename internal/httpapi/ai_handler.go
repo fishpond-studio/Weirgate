@@ -1,5 +1,5 @@
-// Package httpapi: AI protocol endpoints (/v1/chat/completions, /v1/embeddings,
-// /v1/messages, /v1/models).
+// Package httpapi: AI protocol endpoints (/v1/chat/completions, /v1/responses,
+// /v1/embeddings, /v1/messages, /v1/models).
 package httpapi
 
 import (
@@ -18,6 +18,7 @@ type ModelLister interface {
 type AIRelayer interface {
 	ServeOpenAIChat(w http.ResponseWriter, r *http.Request, meta relay.CallerMeta)
 	ServeOpenAIEmbeddings(w http.ResponseWriter, r *http.Request, meta relay.CallerMeta)
+	ServeOpenAIResponses(w http.ResponseWriter, r *http.Request, meta relay.CallerMeta)
 	ServeClaudeMessages(w http.ResponseWriter, r *http.Request, meta relay.CallerMeta)
 }
 
@@ -32,6 +33,7 @@ type AIHandler struct {
 func (h *AIHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/models", h.listModels)
 	mux.HandleFunc("POST /v1/chat/completions", h.chatCompletions)
+	mux.HandleFunc("POST /v1/responses", h.responses)
 	mux.HandleFunc("POST /v1/embeddings", h.embeddings)
 	mux.HandleFunc("POST /v1/messages", h.claudeMessages)
 }
@@ -55,6 +57,15 @@ func (h *AIHandler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.Relay.ServeOpenAIChat(w, r, h.callerMeta(r))
+}
+
+func (h *AIHandler) responses(w http.ResponseWriter, r *http.Request) {
+	if h.Relay == nil {
+		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "channel_unavailable",
+			relay.Safe5xxMessage)
+		return
+	}
+	h.Relay.ServeOpenAIResponses(w, r, h.callerMeta(r))
 }
 
 func (h *AIHandler) embeddings(w http.ResponseWriter, r *http.Request) {

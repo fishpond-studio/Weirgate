@@ -15,8 +15,9 @@ import (
 type EntryProtocol string
 
 const (
-	EntryOpenAI    EntryProtocol = "openai"
-	EntryAnthropic EntryProtocol = "anthropic"
+	EntryOpenAI          EntryProtocol = "openai"
+	EntryAnthropic       EntryProtocol = "anthropic"
+	EntryOpenAIResponses EntryProtocol = "openai_responses"
 )
 
 // Capability identifies the AI operation requested by the client.

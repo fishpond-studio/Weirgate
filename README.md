@@ -17,7 +17,7 @@
 | 团队 | 3–4 人 |
 | 工期 | 不设硬期限，按里程碑交付 |
 | 部署 | 单 Go 二进制 + 单台服务器 Docker（compose：gateway + PostgreSQL + Redis；前端构建后嵌入二进制） |
-| 入口协议 | OpenAI（`/v1/chat/completions`、`/v1/embeddings`）+ Anthropic（`/v1/messages`），含流式 |
+| 入口协议 | OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/embeddings`）+ Anthropic（`/v1/messages`），含流式 |
 | 上游类型 | OpenAI 兼容 / Claude / Gemini |
 | 协议互转 | 完整互转：任意入口协议 → canon → 任意上游协议 |
 | 用户体系 | OIDC/OAuth2 登录；user/admin 两级角色；用户自建 `sk-` token |
@@ -91,6 +91,7 @@ GET  /metrics                   Prometheus 指标
 GET  /                          React 管理面板（webdist 嵌入静态资源；未构建前端时为 API-only 模式）
 
 POST /v1/chat/completions       OpenAI 对话接口（含流式、跨协议互转、同协议透传）
+POST /v1/responses              OpenAI Responses 接口（含流式；无状态，经 canon 转发到任意上游）
 POST /v1/embeddings             OpenAI 向量接口（支持 OpenAI / Gemini 上游）
 POST /v1/messages               Anthropic Claude 对话接口（兼容 Bearer 与 x-api-key，含流式互转）
 GET  /v1/models                 OpenAI 兼容的模型列表（Bearer token）

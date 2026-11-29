@@ -282,6 +282,58 @@ func (r *Relay) ServeClaudeMessages(w http.ResponseWriter, req *http.Request, me
 	r.dispatch(req.Context(), w, reqCtx, opts)
 }
 
+// ServeOpenAIResponses handles POST /v1/responses.
+//
+// The Responses API is stateless here: it is translated into canonical form and
+// relayed through the same chat adaptors as /v1/chat/completions, so any
+// already-configured upstream can serve it. Response retention features
+// (store, previous_response_id) are therefore unavailable.
+func (r *Relay) ServeOpenAIResponses(w http.ResponseWriter, req *http.Request, meta CallerMeta) {
+	opts := r.options()
+	raw, gwErr := readRequestBody(w, req, opts.maxRequestBodyBytes)
+	if gwErr != nil {
+		WriteProtocolError(w, EntryOpenAIResponses, gwErr)
+		return
+	}
+
+	parsed, err := convert.ParseOpenAIResponsesRequest(raw)
+	if err != nil {
+		WriteProtocolError(w, EntryOpenAIResponses, &GatewayError{
+			Code:    "invalid_request",
+			Status:  http.StatusBadRequest,
+			Message: err.Error(),
+			Cause:   err,
+		})
+		return
+	}
+	canonReq, err := convert.OpenAIResponsesRequestToCanon(parsed)
+	if err != nil {
+		WriteProtocolError(w, EntryOpenAIResponses, &GatewayError{
+			Code:    "invalid_request",
+			Status:  http.StatusBadRequest,
+			Message: err.Error(),
+			Cause:   err,
+		})
+		return
+	}
+
+	reqCtx := &RequestContext{
+		RequestID:      meta.RequestID,
+		EntryProtocol:  EntryOpenAIResponses,
+		Capability:     CapabilityChat,
+		RawBody:        raw,
+		Parsed:         parsed,
+		CanonChat:      canonReq,
+		RequestedModel: canonReq.Model,
+		IsStream:       canonReq.Stream,
+		UserID:         meta.UserID,
+		TokenID:        meta.TokenID,
+		ClientIP:       meta.ClientIP,
+		StartedAt:      time.Now(),
+	}
+	r.dispatch(req.Context(), w, reqCtx, opts)
+}
+
 // ServeOpenAIEmbeddings handles POST /v1/embeddings.
 func (r *Relay) ServeOpenAIEmbeddings(w http.ResponseWriter, req *http.Request, meta CallerMeta) {
 	opts := r.options()
