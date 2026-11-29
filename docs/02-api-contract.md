@@ -295,7 +295,7 @@ OpenAI Responses API 入口。网关在此入口上是**无状态**的：请求�
 | `max_output_tokens` | `max_tokens` | 1–65536 |
 | `tools[].{name,description,parameters}` | `tools[].{name,description,input_schema}` | Responses 的工具是扁平结构，无 `function` 嵌套层 |
 | `tool_choice` | `tool_choice` | `auto` / `none` / `required` / `{"type":"function","name":...}` |
-| `text.format` | `response_format` | `json_schema` 会重新包成 chat completions 的 `{name,description,schema,strict}` 形状 |
+| `text.format` | `response_format` | `json_schema` 会重新包成 chat completions 的 `{name,description,schema,strict}` 形状；`type=json_schema` 时必须同时带 `name` 与 `schema`，否则 400 |
 | `temperature` / `top_p` / `stream` | 同名 | |
 | `reasoning.effort` | `reasoning_effort` | 原样转发给 OpenAI 兼容上游；Claude / Gemini 上游用各自的思考预算机制，忽略该字段而不报错，以免打断跨协议路由 |
 
@@ -326,7 +326,7 @@ OpenAI Responses API 入口。网关在此入口上是**无状态**的：请求�
 }
 ```
 
-`output` 由 canon 内容块还原：thinking 块 → `reasoning` item（带 `summary`），连续 text 块 → 一个 `message` item，tool_use 块 → `function_call` item。`status` 与 `incomplete_details` 由停止原因映射：正常结束 / 工具调用 → `completed`；长度截断 → `incomplete` + `{"reason":"max_output_tokens"}`；内容过滤 → `incomplete` + `{"reason":"content_filter"}`；上游失败 → `failed` + `error`。`usage.input_tokens_details.cached_tokens` 取 canon 的缓存读；canon 不单独统计推理 token，`output_tokens_details.reasoning_tokens` 恒为 0。
+`output` 由 canon 内容块还原：thinking 块 → `reasoning` item（带 `summary`），连续 text 块 → 一个 `message` item，tool_use 块 → `function_call` item。`id` 始终为 `resp_*`：上游 chat completions 的 `chatcmpl-*` id 会被替换为新 id，仅当上游本身返回 `resp_*` 时保留。`status` 与 `incomplete_details` 由停止原因映射：正常结束 / 工具调用 → `completed`；长度截断 → `incomplete` + `{"reason":"max_output_tokens"}`；内容过滤 → `incomplete` + `{"reason":"content_filter"}`；上游失败 → `failed` + `error`。`usage.input_tokens_details.cached_tokens` 取 canon 的缓存读；canon 不单独统计推理 token，`output_tokens_details.reasoning_tokens` 恒为 0。
 
 **流式响应**
 
@@ -342,7 +342,9 @@ SSE 每帧同时带 `event:` 名与 data 内的 `type` 字段，`sequence_number
 | `tool_call_delta` | `response.function_call_arguments.delta` |
 | `content_block_stop` | 对应的 `...done` 帧（`output_text.done` + `content_part.done` / `function_call_arguments.done` / `reasoning_summary_text.done` + `reasoning_summary_part.done`）加 `response.output_item.done` |
 | `message_delta` | 不产帧，仅累积 usage 与停止原因 |
-| `message_stop` | `response.completed`（长度截断时为 `response.incomplete`），并终止流 |
+| `message_stop` | 按停止原因渲染：正常结束 / 工具调用 → `response.completed`；长度截断或内容过滤 → `response.incomplete`（`incomplete_details.reason` 分别为 `max_output_tokens` / `content_filter`）；上游报错 → `response.failed`，并终止流 |
+
+流式结束帧的 `usage` 与非流式一致，同样包含 `input_tokens_details.cached_tokens`（取 canon 缓存读）；未收到任何 usage 事件时省略该字段。
 
 流中出错沿用 relay 既有语义：中断流、由 `usage_logs.end_reason` 记录，不补发 `response.failed`。
 
@@ -1314,3 +1316,4 @@ X-RateLimit-Reset: 1762300030
 | 2026-11-28 | 额度脚本明确 256 层调用栈上限与 getter/导出异常收敛语义 |
 | 2026-11-30 | 新增 `POST /v1/responses`（OpenAI Responses API）入口契约：字段映射、不支持项与忽略项、非流式响应、SSE 事件映射、`entry_protocol=openai_responses` |
 | 2026-11-30 | canon 新增 `reasoning_effort`：`/v1/chat/completions` 与 `/v1/responses`（`reasoning.effort`）均转发给 OpenAI 兼容上游，Claude / Gemini 上游忽略而不报错 |
+| 2026-11-30 | PR #23 评审修正：Responses id 始终为 `resp_*`（不转发 `chatcmpl-*`）；流式 `message_stop` 按停止原因渲染 `completed` / `incomplete` / `failed`；流式 usage 补报缓存读；`json_schema` 强制要求 `name` 与 `schema`；流式生命周期回显 `instructions` |
