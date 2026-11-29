@@ -57,6 +57,12 @@ type Settings struct {
 	Ranking struct {
 		UserRankingEnabled int `json:"user_ranking_enabled"`
 	} `json:"ranking"`
+
+	Heatmap struct {
+		ThresholdMode  string `json:"threshold_mode"`
+		ThresholdValue int64  `json:"threshold_value"`
+		OldestMonth    string `json:"oldest_month"`
+	} `json:"heatmap"`
 }
 
 // Duration is a time.Duration that marshals as a Go duration string ("30s").
@@ -107,6 +113,8 @@ func DefaultSettings() Settings {
 	s.Usage.FlushInterval = Duration(500 * time.Millisecond)
 	s.Usage.RetainDays = 90
 	s.Ranking.UserRankingEnabled = 1
+	s.Heatmap.ThresholdMode = "auto"
+	s.Heatmap.ThresholdValue = 1000
 	return s
 }
 
@@ -173,6 +181,23 @@ func (s *Settings) Validate() error {
 	}
 	if s.Ranking.UserRankingEnabled != 0 && s.Ranking.UserRankingEnabled != 1 {
 		return errors.New("ranking.user_ranking_enabled must be 0 or 1")
+	}
+	if s.Heatmap.ThresholdMode != "auto" && s.Heatmap.ThresholdMode != "manual" {
+		return errors.New("heatmap.threshold_mode must be auto or manual")
+	}
+	if s.Heatmap.ThresholdValue < 1 || s.Heatmap.ThresholdValue > 1000000000000 {
+		return errors.New("heatmap.threshold_value must be between 1 and 1000000000000")
+	}
+	if s.Heatmap.OldestMonth != "" {
+		month, err := time.Parse("2006-01", s.Heatmap.OldestMonth)
+		if err != nil {
+			return errors.New("heatmap.oldest_month must be empty or YYYY-MM")
+		}
+		now := time.Now().UTC()
+		latest := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+		if month.After(latest) || month.Before(latest.AddDate(0, -23, 0)) {
+			return errors.New("heatmap.oldest_month must be within the last 24 months")
+		}
 	}
 	return nil
 }
@@ -279,6 +304,9 @@ func settingTargets(s *Settings) map[string]any {
 		"usage.flush_interval":              &s.Usage.FlushInterval,
 		"usage.retain_days":                 &s.Usage.RetainDays,
 		"ranking.user_ranking_enabled":      &s.Ranking.UserRankingEnabled,
+		"heatmap.threshold_mode":            &s.Heatmap.ThresholdMode,
+		"heatmap.threshold_value":           &s.Heatmap.ThresholdValue,
+		"heatmap.oldest_month":              &s.Heatmap.OldestMonth,
 	}
 }
 

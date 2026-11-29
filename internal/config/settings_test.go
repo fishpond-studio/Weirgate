@@ -219,3 +219,34 @@ func TestValidateUpdate_DoesNotMutateSharedMap(t *testing.T) {
 	require.Error(t, m.ValidateUpdate("rate_limit.model_per_minute", json.RawMessage(`{"gpt-4o": 0}`)))
 	assert.Equal(t, map[string]int{"gpt-4o": 10}, m.Get().RateLimit.ModelPerMinute)
 }
+
+func TestSettingsHeatmapValidation(t *testing.T) {
+	t.Parallel()
+	valid := DefaultSettings()
+	require.NoError(t, valid.Validate())
+
+	badMode := DefaultSettings()
+	badMode.Heatmap.ThresholdMode = "bogus"
+	assert.Error(t, badMode.Validate())
+
+	badValue := DefaultSettings()
+	badValue.Heatmap.ThresholdValue = 0
+	assert.Error(t, badValue.Validate())
+
+	badMonth := DefaultSettings()
+	badMonth.Heatmap.OldestMonth = "2026-13"
+	assert.Error(t, badMonth.Validate())
+
+	futureMonth := DefaultSettings()
+	futureMonth.Heatmap.OldestMonth = time.Now().UTC().AddDate(0, 2, 0).Format("2006-01")
+	assert.Error(t, futureMonth.Validate())
+
+	oldMonth := DefaultSettings()
+	oldMonth.Heatmap.OldestMonth = time.Now().UTC().AddDate(0, -30, 0).Format("2006-01")
+	assert.Error(t, oldMonth.Validate())
+
+	m := NewManager(nil)
+	assert.ErrorIs(t, m.ValidateUpdate("heatmap.threshold_mode", []byte(`"manual"`)), nil)
+	assert.Error(t, m.ValidateUpdate("heatmap.threshold_mode", []byte(`"bogus"`)))
+	assert.Error(t, m.ValidateUpdate("heatmap.oldest_month", []byte(`"nope"`)))
+}

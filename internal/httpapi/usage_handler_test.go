@@ -30,6 +30,8 @@ type captureUsageStore struct {
 	analysis     *usage.AnalysisResult
 	ranking      []usage.RankingRow
 	rankingKind  string
+	heatmapQ     usage.HeatmapQuery
+	heatmap      []usage.HeatmapDay
 }
 
 func (c *captureUsageStore) UsageSummary(_ context.Context, q usage.SummaryQuery) (*usage.SummaryResult, error) {
@@ -75,6 +77,11 @@ func (c *captureUsageStore) UsageAnalysis(_ context.Context, _, _ time.Time) (*u
 func (c *captureUsageStore) UsageRanking(_ context.Context, _, _ time.Time, kind string) ([]usage.RankingRow, error) {
 	c.rankingKind = kind
 	return c.ranking, nil
+}
+
+func (c *captureUsageStore) UsageHeatmap(_ context.Context, q usage.HeatmapQuery) ([]usage.HeatmapDay, error) {
+	c.heatmapQ = q
+	return c.heatmap, nil
 }
 
 func usageRequest(t *testing.T, h *UsageHandler, user *auth.User, target string) *httptest.ResponseRecorder {
@@ -332,4 +339,60 @@ func TestUsageRanking_KindValidationAndUserGate(t *testing.T) {
 	rec = usageRequest(t, h, user, "/api/usage/ranking?start=2026-11-01T00:00:00Z&end=2026-11-02T00:00:00Z")
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Equal(t, "model", store.rankingKind, "kind defaults to model")
+}
+
+func TestUsageHeatmap_ScopeAndMetric(t *testing.T) {
+	t.Parallel()
+	store := &captureUsageStore{heatmap: []usage.HeatmapDay{
+		{Date: "2026-11-01", Requests: 3, Tokens: 300},
+		{Date: "2026-11-02", Requests: 1, Tokens: 50},
+	}}
+	settings := &config.Settings{}
+	settings.Heatmap.ThresholdMode = "manual"
+	settings.Heatmap.ThresholdValue = 500
+	settings.Heatmap.OldestMonth = "2026-06"
+	h := &UsageHandler{Usage: store, Settings: func() *config.Settings { return settings }}
+	user := &auth.User{ID: 42, Role: auth.RoleUser}
+	admin := &auth.User{ID: 1, Role: auth.RoleAdmin}
+
+	rec := usageRequest(t, h, user, "/api/usage/heatmap?user_id=1")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, int64(42), store.heatmapQ.ScopeUserID, "normal user's user_id param must be ignored")
+	body := rec.Body.String()
+	assert.Equal(t, "tokens", gjson.Get(body, "data.metric").String())
+	assert.Equal(t, "manual", gjson.Get(body, "data.threshold.mode").String())
+	assert.Equal(t, int64(500), gjson.Get(body, "data.threshold.value").Int())
+	assert.Equal(t, "2026-06-01T00:00:00Z", gjson.Get(body, "data.range.start").String())
+	assert.Equal(t, int64(300), gjson.Get(body, "data.max.tokens").Int())
+	assert.Equal(t, int64(3), gjson.Get(body, "data.max.requests").Int())
+	assert.Equal(t, "2026-11-01", gjson.Get(body, "data.items.0.date").String())
+
+	rec = usageRequest(t, h, admin, "/api/usage/heatmap?metric=requests")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, int64(0), store.heatmapQ.ScopeUserID, "admin without user_id sees all users")
+	assert.Equal(t, "requests", gjson.Get(rec.Body.String(), "data.metric").String())
+
+	rec = usageRequest(t, h, admin, "/api/usage/heatmap?user_id=7")
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, int64(7), store.heatmapQ.ScopeUserID)
+
+	rec = usageRequest(t, h, user, "/api/usage/heatmap?metric=bogus")
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestUsageHeatmap_DefaultsToAutoSixMonths(t *testing.T) {
+	t.Parallel()
+	store := &captureUsageStore{}
+	h := &UsageHandler{Usage: store}
+
+	rec := usageRequest(t, h, &auth.User{ID: 1, Role: auth.RoleUser}, "/api/usage/heatmap")
+	require.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	assert.Equal(t, "auto", gjson.Get(body, "data.threshold.mode").String())
+	assert.Equal(t, "", gjson.Get(body, "data.oldest_month").String())
+	start, err := time.Parse(time.RFC3339, gjson.Get(body, "data.range.start").String())
+	require.NoError(t, err)
+	now := time.Now().UTC()
+	firstOfCurrent := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	assert.Equal(t, firstOfCurrent.AddDate(0, -5, 0), start)
 }

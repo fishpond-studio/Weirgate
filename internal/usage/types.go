@@ -224,3 +224,18 @@ type PartitionStore interface {
 	// number of rows deleted.
 	DeleteExpiredDefaultUsageLogs(ctx context.Context, cutoff time.Time) (int64, error)
 }
+
+// HeatmapQuery describes a per-day usage aggregation for the heatmap view.
+type HeatmapQuery struct {
+	Start time.Time
+	End   time.Time
+	// ScopeUserID restricts results to one user; 0 means all users.
+	ScopeUserID int64
+}
+
+// HeatmapDay is one UTC day cell of the heatmap.
+type HeatmapDay struct {
+	Date     string `json:"date"`
+	Requests int64  `json:"requests"`
+	Tokens   int64  `json:"tokens"`
+}

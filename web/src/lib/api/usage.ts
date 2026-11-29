@@ -5,6 +5,7 @@ import type {
   UsageAnalysis,
   UsageRanking,
   UsageGroupBy,
+  UsageHeatmap,
   UsageInterval,
   UsageLog,
   UsageSummary,
@@ -58,4 +59,11 @@ export function usageRanking(
   params: { start: string; end: string; kind?: "model" | "user" },
 ): Promise<UsageRanking> {
   return apiFetch<UsageRanking>(`/api/usage/ranking${queryString({ ...params })}`)
+}
+
+export function usageHeatmap(params: {
+  metric: "tokens" | "requests"
+  user_id?: number
+}): Promise<UsageHeatmap> {
+  return apiFetch<UsageHeatmap>(`/api/usage/heatmap${queryString({ ...params })}`)
 }

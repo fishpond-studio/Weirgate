@@ -21,6 +21,7 @@ type UsageQuerier interface {
 	ModelStats(ctx context.Context, since time.Time) ([]usage.ModelStat, error)
 	UsageAnalysis(ctx context.Context, start, end time.Time) (*usage.AnalysisResult, error)
 	UsageRanking(ctx context.Context, start, end time.Time, kind string) ([]usage.RankingRow, error)
+	UsageHeatmap(ctx context.Context, q usage.HeatmapQuery) ([]usage.HeatmapDay, error)
 }
 
 // UsageHandler serves /api/usage/* with handler-enforced permission scoping.
@@ -39,6 +40,7 @@ func (h *UsageHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/model-stats", h.modelStats)
 	mux.HandleFunc("GET /api/usage/analysis", requireAdmin(h.analysis))
 	mux.HandleFunc("GET /api/usage/ranking", h.ranking)
+	mux.HandleFunc("GET /api/usage/heatmap", h.heatmap)
 }
 
 const (
@@ -46,6 +48,7 @@ const (
 	maxHourSpan       = 7 * 24 * time.Hour
 	maxDaySpan        = 90 * 24 * time.Hour
 	maxRankingSpan    = 366 * 24 * time.Hour
+	maxHeatmapSpan    = 732 * 24 * time.Hour
 	maxUsagePageSize  = 1000
 	defaultUsagePages = 100
 )
@@ -317,6 +320,85 @@ func (h *UsageHandler) ranking(w http.ResponseWriter, r *http.Request) {
 	writeAdminOK(w, map[string]any{
 		"kind":  kind,
 		"range": rangeView(start, end),
+		"items": items,
+	})
+}
+
+// heatmapStart resolves the oldest visible month from settings; an empty
+// value falls back to a six month window ending at the current month.
+func heatmapStart(oldestMonth string, now time.Time) time.Time {
+	current := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
+	if oldestMonth != "" {
+		if month, err := time.Parse("2006-01", oldestMonth); err == nil {
+			return month.UTC()
+		}
+	}
+	return current.AddDate(0, -5, 0)
+}
+
+// heatmap serves the per-day usage calendar. Non-admin viewers are pinned to
+// their own usage; admins may scope to all users (0) or a single user_id.
+func (h *UsageHandler) heatmap(w http.ResponseWriter, r *http.Request) {
+	scope, ok := usageViewer(w, r)
+	if !ok {
+		return
+	}
+	metric := r.URL.Query().Get("metric")
+	if metric == "" {
+		metric = "tokens"
+	}
+	if metric != "tokens" && metric != "requests" {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "metric must be tokens or requests")
+		return
+	}
+
+	thresholdMode, oldestMonth := "auto", ""
+	var thresholdValue int64 = 1
+	if h.Settings != nil {
+		heatmap := h.Settings().Heatmap
+		thresholdMode, thresholdValue, oldestMonth = heatmap.ThresholdMode, heatmap.ThresholdValue, heatmap.OldestMonth
+	}
+	now := time.Now().UTC()
+	start := heatmapStart(oldestMonth, now)
+	if span := now.Sub(start); span > maxHeatmapSpan {
+		start = now.Add(-maxHeatmapSpan)
+	}
+
+	days, err := h.Usage.UsageHeatmap(r.Context(), usage.HeatmapQuery{
+		Start: start, End: now, ScopeUserID: scope,
+	})
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to query usage heatmap")
+		return
+	}
+	var maxTokens, maxRequests int64
+	items := make([]map[string]any, 0, len(days))
+	for _, day := range days {
+		if day.Tokens > maxTokens {
+			maxTokens = day.Tokens
+		}
+		if day.Requests > maxRequests {
+			maxRequests = day.Requests
+		}
+		items = append(items, map[string]any{
+			"date":     day.Date,
+			"requests": day.Requests,
+			"tokens":   day.Tokens,
+		})
+	}
+	writeAdminOK(w, map[string]any{
+		"metric":        metric,
+		"scope_user_id": scope,
+		"range":         rangeView(start, now),
+		"oldest_month":  oldestMonth,
+		"threshold": map[string]any{
+			"mode":  thresholdMode,
+			"value": thresholdValue,
+		},
+		"max": map[string]any{
+			"tokens":   maxTokens,
+			"requests": maxRequests,
+		},
 		"items": items,
 	})
 }
