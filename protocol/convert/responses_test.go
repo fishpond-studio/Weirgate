@@ -15,7 +15,9 @@ import (
 func TestParseOpenAIResponsesRequest_StringInput(t *testing.T) {
 	t.Parallel()
 
-	raw := []byte(`{"model":"gpt-4o","input":"hello","instructions":"be brief","max_output_tokens":64}`)
+	// stream_options only controls OpenAI's obfuscation padding, so a stock SDK
+	// request carrying it must not be rejected.
+	raw := []byte(`{"model":"gpt-4o","input":"hello","instructions":"be brief","max_output_tokens":64,"stream_options":{"include_obfuscation":false}}`)
 	req, err := ParseOpenAIResponsesRequest(raw)
 	require.NoError(t, err)
 
@@ -152,7 +154,7 @@ func TestValidateOpenAIResponsesRequest_Rejections(t *testing.T) {
 		},
 		{"background", `{"model":"gpt-4o","input":"hi","background":true}`, "background is not supported"},
 		{"prompt ref", `{"model":"gpt-4o","input":"hi","prompt":{"id":"pmpt_1"}}`, "prompt is not supported"},
-		{"stream_options", `{"model":"gpt-4o","input":"hi","stream_options":{"include_usage":true}}`, "stream_options is not supported"},
+		{"max_tool_calls", `{"model":"gpt-4o","input":"hi","max_tool_calls":4}`, "max_tool_calls is not supported"},
 		{
 			"hosted tool",
 			`{"model":"gpt-4o","input":"hi","tools":[{"type":"web_search"}]}`,

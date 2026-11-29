@@ -30,12 +30,14 @@ type ResponsesRequest struct {
 	PromptCacheKey    string              `json:"prompt_cache_key,omitempty"`
 	SafetyIdentifier  string              `json:"safety_identifier,omitempty"`
 
-	// Store and Include only affect OpenAI's server-side response retention.
-	// The gateway is stateless, so both are accepted and ignored rather than
-	// rejected: `store` defaults to true, so refusing it would break every
-	// stock SDK call.
-	Store   *bool    `json:"store,omitempty"`
-	Include []string `json:"include,omitempty"`
+	// Store, Include and StreamOptions only affect OpenAI's server-side response
+	// retention and anti-timing obfuscation padding. The gateway is stateless
+	// and emits no padding, so all three are accepted and ignored rather than
+	// rejected: `store` defaults to true and the official SDK may send
+	// `stream_options`, so refusing them would break stock clients.
+	Store         *bool           `json:"store,omitempty"`
+	Include       []string        `json:"include,omitempty"`
+	StreamOptions json.RawMessage `json:"stream_options,omitempty"`
 
 	// Explicitly unsupported parameters captured so validation returns 400
 	// instead of silently dropping them.
@@ -43,7 +45,6 @@ type ResponsesRequest struct {
 	Background         json.RawMessage `json:"background,omitempty"`
 	Conversation       json.RawMessage `json:"conversation,omitempty"`
 	Prompt             json.RawMessage `json:"prompt,omitempty"`
-	StreamOptions      json.RawMessage `json:"stream_options,omitempty"`
 	MaxToolCalls       json.RawMessage `json:"max_tool_calls,omitempty"`
 	TopLogprobs        json.RawMessage `json:"top_logprobs,omitempty"`
 }

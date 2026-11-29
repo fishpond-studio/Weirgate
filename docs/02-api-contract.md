@@ -298,9 +298,9 @@ OpenAI Responses API 入口。网关在此入口上是**无状态**的：请求�
 | `text.format` | `response_format` | `json_schema` 会重新包成 chat completions 的 `{name,description,schema,strict}` 形状 |
 | `temperature` / `top_p` / `stream` | 同名 | |
 
-**返回 400 的不支持项**：`previous_response_id` 与 `item_reference`（依赖 OpenAI 的响应留存）、`background`、`conversation`、`prompt`、`stream_options`、`max_tool_calls`、`top_logprobs`、`input_file` content part、`tool_choice` 的 `allowed_tools` / `custom` 形式、`tools[].type` 为 `custom`（文本语法无法用 canon 表达）或任何托管工具（`web_search`、`file_search`、`code_interpreter`、`computer_use`、`mcp` 等，这些在 OpenAI 自己的基础设施内执行，无法中转）。
+**返回 400 的不支持项**：`previous_response_id` 与 `item_reference`（依赖 OpenAI 的响应留存）、`background`、`conversation`、`prompt`、`max_tool_calls`、`top_logprobs`、`input_file` content part、`tool_choice` 的 `allowed_tools` / `custom` 形式、`tools[].type` 为 `custom`（文本语法无法用 canon 表达）或任何托管工具（`web_search`、`file_search`、`code_interpreter`、`computer_use`、`mcp` 等，这些在 OpenAI 自己的基础设施内执行，无法中转）。
 
-**接受但忽略**（canon 无对应字段，且不改变生成语义）：`store`、`include`、`reasoning`（`effort` / `summary`）、`metadata`、`service_tier`、`prompt_cache_key`、`safety_identifier`、`truncation`、`parallel_tool_calls`、`text.verbosity`。其中 `metadata`、`tools`、`tool_choice`、`max_output_tokens`、`temperature`、`top_p`、`reasoning`、`text`、`truncation` 会在响应里原样回显。
+**接受但忽略**（canon 无对应字段，且不改变生成语义）：`store`、`include`、`stream_options`（Responses 侧只有 `include_obfuscation`，控制 OpenAI 的抗时序填充事件，网关不产生填充）、`reasoning`（`effort` / `summary`）、`metadata`、`service_tier`、`prompt_cache_key`、`safety_identifier`、`truncation`、`parallel_tool_calls`、`text.verbosity`。其中 `metadata`、`tools`、`tool_choice`、`max_output_tokens`、`temperature`、`top_p`、`reasoning`、`text`、`truncation` 会在响应里原样回显。
 
 **非流式响应**
 

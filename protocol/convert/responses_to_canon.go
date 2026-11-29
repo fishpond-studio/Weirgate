@@ -54,7 +54,6 @@ func ValidateOpenAIResponsesRequest(req *dto.ResponsesRequest) error {
 		{"background", req.Background},
 		{"conversation", req.Conversation},
 		{"prompt", req.Prompt},
-		{"stream_options", req.StreamOptions},
 		{"max_tool_calls", req.MaxToolCalls},
 		{"top_logprobs", req.TopLogprobs},
 	} {
