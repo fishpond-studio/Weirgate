@@ -73,7 +73,7 @@ type Channel struct {
 	BaseURL      string
 	KeyEncrypted []byte            // stored ciphertext, cleared after decryption
 	APIKey       string            // decrypted
-	Models       []string          // public model names
+	Models       []string          // routable model names; ModelMapping resolves them upstream
 	ModelMapping map[string]string // public name -> upstream name
 	Priority     int64
 	Weight       int

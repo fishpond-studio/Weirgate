@@ -104,6 +104,34 @@ func TestProvider_RefreshAndLookup(t *testing.T) {
 	assert.Equal(t, time.Date(2026, 11, 17, 16, 0, 0, 0, time.UTC), store.lastFrom.UTC())
 }
 
+func TestProvider_RefreshSeedsMappedAliasWithZeroUsage(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 18, 10, 30, 0, 0, time.UTC)
+	ch := &channel.Channel{
+		ID: 7, Name: "c7", Type: channel.ProtocolOpenAI,
+		Models: []string{"upstream-model"},
+		ModelMapping: map[string]string{
+			"public-alias": "upstream-model",
+		},
+		Status: 1,
+		Rules: []channel.Rule{{
+			ID: 1, ChannelID: 7, Type: channel.RuleUsagePercent,
+			Config:  []byte(`{"basis":"channel_model","period":"day","metric":"tokens","timezone":"UTC"}`),
+			Enabled: true,
+		}},
+	}
+	cache := channel.Build([]*channel.Channel{ch}, map[int64][]string{7: ch.Models}, now)
+	store := &fakeQueryStore{}
+	p := NewProvider(store, func() *channel.Cache { return cache }, nil, nil, func() time.Time { return now })
+
+	p.Refresh(context.Background())
+
+	used, updatedAt, ok := p.ChannelUsage(7, "public-alias", "channel_model", "day", "tokens", "UTC", now)
+	require.True(t, ok, "mapped alias must have a zero-usage snapshot before its first request")
+	assert.Zero(t, used)
+	assert.Equal(t, now, updatedAt)
+}
+
 func TestProvider_SharedWindowDifferentBasisNoDoubleCount(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 11, 18, 10, 30, 0, 0, time.UTC)

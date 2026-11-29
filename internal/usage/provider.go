@@ -294,7 +294,18 @@ func (p *Provider) channelModels(id int64) []string {
 	if !ok {
 		return nil
 	}
-	return ch.Models
+	models := append([]string(nil), ch.Models...)
+	seen := make(map[string]struct{}, len(models)+len(ch.ModelMapping))
+	for _, model := range models {
+		seen[model] = struct{}{}
+	}
+	for public := range ch.ModelMapping {
+		if _, ok := seen[public]; !ok {
+			seen[public] = struct{}{}
+			models = append(models, public)
+		}
+	}
+	return models
 }
 
 func providerKey(channelID int64, model, basis, period, metric, timezone string) string {

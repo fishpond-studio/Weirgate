@@ -36,6 +36,17 @@ func quotaFixture(t *testing.T, protocol channel.Protocol, handler http.HandlerF
 	return service, ch, &calls
 }
 
+type doneObservedContext struct {
+	context.Context
+	observed chan struct{}
+	once     sync.Once
+}
+
+func (c *doneObservedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.observed) })
+	return c.Context.Done()
+}
+
 func TestBalanceProviders(t *testing.T) {
 	tests := []struct {
 		name, path, body, source, key string
@@ -587,7 +598,13 @@ func TestForceRefreshDoesNotJoinFailedOrdinaryRefresh(t *testing.T) {
 	go func() { ordinaryDone <- service.Refresh(context.Background(), ch) }()
 	<-started
 	forceDone := make(chan Snapshot, 1)
-	go func() { forceDone <- service.ForceRefresh(context.Background(), ch) }()
+	forceCtx := &doneObservedContext{Context: context.Background(), observed: make(chan struct{})}
+	go func() { forceDone <- service.ForceRefresh(forceCtx, ch) }()
+	select {
+	case <-forceCtx.observed:
+	case <-time.After(time.Second):
+		t.Fatal("force refresh did not join the ordinary in-flight refresh")
+	}
 	close(release)
 
 	assert.Equal(t, StateError, (<-ordinaryDone).State)
