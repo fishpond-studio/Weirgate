@@ -2,8 +2,14 @@
 #
 # Usage:
 #   cp .env.example .env   # fill in real values (keep it out of git)
-#   docker compose build   # or: docker compose up -d --build
+#   docker compose pull
 #   docker compose up -d
+#
+# The gateway image comes from Docker Hub, so there is no local build here.
+# Set WEIRGATE_IMAGE_TAG in .env to pin a version (e.g. 1.2.3) instead of
+# `latest`; `latest` moves on stable releases only, and pre-releases are
+# published as :rc / :beta (:beta on GHCR only).
+# To build from source instead, add back a `build: { context: .. }` block.
 #
 # The gateway binds to 127.0.0.1 only — put nginx/Caddy in front for TLS.
 # See docs/11-deployment.md for the full deployment guide.
@@ -12,11 +18,7 @@ name: weirgate
 
 services:
   weirgate:
-    build:
-      context: ..
-      args:
-        VERSION: ${VERSION:-dev}
-    image: weirgate:latest
+    image: fpstd/weirgate:${WEIRGATE_IMAGE_TAG:-latest}
     restart: unless-stopped
     ports:
       - "127.0.0.1:8080:8080"
