@@ -15,7 +15,7 @@ import (
 	"github.com/fishpond-studio/Weirgate/protocol/canon"
 )
 
-// Validation limits defined in docs/02-api-contract.md and docs/10-security.md.
+// Validation limits enforced at the entry boundary; see API.md §1.
 const (
 	MaxModelNameLen       = 255
 	MaxMessagesCount      = 10000
