@@ -4,7 +4,7 @@
 
 Weirgate 是**单进程、单实例**的 AI 网关：
 
-- 对外暴露 OpenAI 兼容协议与 Anthropic Claude 协议（chat + embeddings，含流式）
+- 对外暴露 OpenAI 兼容协议（chat completions + Responses + embeddings）与 Anthropic Claude 协议（含流式）
 - 对内把请求路由到 OpenAI 兼容 / Claude / Gemini 三类上游
 - 在入口协议与上游协议之间做**完整互转**（以 canon 为中间表示）
 - 按渠道执行用户可配置的**规则引擎**（时段、用量、并发、上下文、冷却、拒绝）

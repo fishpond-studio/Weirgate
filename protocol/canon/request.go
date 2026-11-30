@@ -51,6 +51,11 @@ type ChatRequest struct {
 	User             string          `json:"user,omitempty"`
 	ResponseFormat   *ResponseFormat `json:"response_format,omitempty"`
 	Thinking         json.RawMessage `json:"thinking,omitempty"`
+	// ReasoningEffort carries OpenAI's reasoning effort verbatim. Upstreams with
+	// a different mechanism (Claude thinking budgets, Gemini thinkingBudget)
+	// ignore it rather than rejecting the request, so cross-protocol routing of
+	// o-series traffic keeps working.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 
 	Stream bool `json:"stream,omitempty"`
 }

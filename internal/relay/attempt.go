@@ -13,6 +13,7 @@ import (
 
 	"github.com/fishpond-studio/Weirgate/protocol/canon"
 	"github.com/fishpond-studio/Weirgate/protocol/convert"
+	"github.com/fishpond-studio/Weirgate/protocol/dto"
 )
 
 const maxNonStreamResponseBytes = 32 << 20 // 32 MiB safety cap
@@ -186,7 +187,7 @@ func (r *Relay) executeChatAttempt(
 			}
 		}
 
-		rendered, renderErr := renderNonStreamChatResponse(reqCtx.EntryProtocol, canonResp, reqCtx.RequestedModel)
+		rendered, renderErr := renderNonStreamChatResponse(reqCtx, canonResp)
 		if renderErr != nil {
 			return attemptResult{
 				statusCode: http.StatusInternalServerError,
@@ -243,9 +244,13 @@ func (r *Relay) executeChatAttempt(
 			}
 		}
 		var renderer convert.StreamRenderer
-		if reqCtx.EntryProtocol == EntryAnthropic {
+		switch reqCtx.EntryProtocol {
+		case EntryAnthropic:
 			renderer = convert.NewClaudeStreamRenderer(reqCtx.RequestedModel)
-		} else {
+		case EntryOpenAIResponses:
+			responsesReq, _ := reqCtx.Parsed.(*dto.ResponsesRequest)
+			renderer = convert.NewOpenAIResponsesStreamRenderer(reqCtx.RequestedModel, responsesReq)
+		default:
 			renderer = convert.NewOpenAIStreamRenderer(reqCtx.RequestedModel)
 		}
 		usage = relayCanonStream(
@@ -454,16 +459,23 @@ func (r *Relay) executeEmbeddingAttempt(
 	}
 }
 
-func renderNonStreamChatResponse(entry EntryProtocol, canonResp *canon.ChatResponse, publicModel string) ([]byte, error) {
-	switch entry {
+func renderNonStreamChatResponse(reqCtx *RequestContext, canonResp *canon.ChatResponse) ([]byte, error) {
+	switch reqCtx.EntryProtocol {
 	case EntryAnthropic:
-		cl, err := convert.CanonToClaudeResponse(canonResp, publicModel)
+		cl, err := convert.CanonToClaudeResponse(canonResp, reqCtx.RequestedModel)
 		if err != nil {
 			return nil, err
 		}
 		return json.Marshal(cl)
+	case EntryOpenAIResponses:
+		responsesReq, _ := reqCtx.Parsed.(*dto.ResponsesRequest)
+		oa, err := convert.CanonToOpenAIResponsesResponse(canonResp, reqCtx.RequestedModel, responsesReq)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(oa)
 	default:
-		oa, err := convert.CanonToOpenAIChatResponse(canonResp, publicModel)
+		oa, err := convert.CanonToOpenAIChatResponse(canonResp, reqCtx.RequestedModel)
 		if err != nil {
 			return nil, err
 		}

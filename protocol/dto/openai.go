@@ -53,6 +53,7 @@ type ChatRequest struct {
 	Seed                *int64                `json:"seed,omitempty"`
 	PresencePenalty     *float64              `json:"presence_penalty,omitempty"`
 	FrequencyPenalty    *float64              `json:"frequency_penalty,omitempty"`
+	ReasoningEffort     string                `json:"reasoning_effort,omitempty"`
 
 	// Explicitly unsupported parameters captured so validation returns 400
 	// instead of silently dropping them.
