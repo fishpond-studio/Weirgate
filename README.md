@@ -236,4 +236,31 @@ git tag -s v1.0.0 -m "release v1.0.0" && git push origin v1.0.0
 
 ## License
 
-尚未选择。发布公开版本前需要补 `LICENSE` 文件。
+Copyright 2026 Fishpond Studio
+
+Weirgate is licensed under the **GNU Affero General Public License v3.0 only**
+([LICENSE](LICENSE)).
+
+```
+Weirgate — a lightweight AI gateway
+Copyright (C) 2026  Fishpond Studio
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU Affero General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program.  If not, see <https://www.gnu.org/licenses/>.
+```
+
+**AGPL 第 13 条的实际含义**:如果你把 Weirgate(含任何修改版)通过计算机网络提供给用户使用,就必须同时向这些用户提供完整对应源码——即使你没有分发二进制、只是自建服务对外提供接口。普通 GPL 管不到的「托管服务」场景,正是 AGPL 覆盖的部分。自用、内部部署、不分发给他人的场景不受此条约束。
+
+部分运行时依赖采用 Apache License 2.0 并附带 NOTICE,已按第 4 条要求汇总在 [NOTICE](NOTICE);其余依赖为 MIT / BSD-3-Clause / ISC,与 AGPL-3.0 兼容。
+
+如需以其他许可分发本项目的全部或部分代码(例如集成进闭源产品),请先与项目维护者协商另行授权。
