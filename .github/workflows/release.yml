@@ -36,7 +36,7 @@ on:
 
 # Two tags pushed back to back must not race over the floating image tags.
 concurrency:
-  group: release-${{ github.event_name }}-${{ github.ref_name }}
+  group: release
   cancel-in-progress: false
 
 permissions:
