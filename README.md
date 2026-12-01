@@ -37,21 +37,24 @@ Weirgate 把多个上游模型服务收成一个入口。对外同时说 OpenAI 
 
 ### 方式一:Docker Compose(推荐)
 
-需要 Docker 24+。一套起 gateway + PostgreSQL 16 + Redis 7:
+需要 Docker 24+。生产形态为 gateway + PostgreSQL 16 + Redis 7；本地开发可只在容器中运行 PG + Redis。
+
+本地开发时从仓库根目录启动依赖：
+
+```bash
+docker compose -f deploy/docker-compose.dev.yml up -d
+```
+
+生产部署：
 
 ```bash
 git clone https://github.com/fishpond-studio/Weirgate.git
 cd Weirgate/deploy
-
 cp .env.example .env          # 必填:PUBLIC_BASE_URL / PG_PASSWORD / ENCRYPTION_KEY
                               #       SESSION_SECRET / OIDC_* / BOOTSTRAP_ADMIN_EMAIL
 openssl rand -hex 32          # 用来生成上面两个密钥
-
 mkdir -p data/weirgate && sudo chown 65532:65532 data/weirgate
-docker compose up -d
-```
-
-```bash
+docker compose pull && docker compose up -d
 curl http://127.0.0.1:8080/health
 ```
 
