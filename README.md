@@ -201,7 +201,7 @@ docker compose -f deploy/docker-compose.dev.yml up -d
 cd deploy
 cp .env.example .env        # 填写 PUBLIC_BASE_URL、数据库密码、密钥与 OIDC 配置
 mkdir -p data/weirgate && sudo chown 65532:65532 data/weirgate   # 一次性初始化（网关以 nonroot 运行）
-docker compose up -d --build
+docker compose pull && docker compose up -d
 curl http://127.0.0.1:8080/health
 ```
 

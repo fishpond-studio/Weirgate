@@ -126,6 +126,43 @@ ENTRYPOINT ["/weirgate"]
 - **数据目录属主**：distroless nonroot 是 uid 65532，镜像内预建并 chown 了 `/var/lib/weirgate`——这只在**无挂载**运行时提供可写默认路径；compose 用 bind mount 映射宿主机目录时，镜像内路径被遮蔽，属主以宿主机目录为准（一次性初始化见 §2.2）。网关启动时会对数据目录做**写探测**（建临时文件再删）：目录存在但不可写＝挂载属主错，直接打 error 并**禁用**兜底、把 `weirgate_data_dir_writable` 置 0（§6.2 Critical 告警），绝不静默改用容器可写层里的 `./data`（那份数据重建即丢，见 §2.2）
 - 版本号通过构建参数注入：`docker build --build-arg VERSION=$(git describe --tags --always) .`
 
+### 1.5 发版流程
+
+发布由 GitHub Actions 的 `.github/workflows/release.yml` 完成，**打 tag 即发布**，不需要手动跑任何构建命令：
+
+```bash
+git tag -s v1.2.0 -m "release v1.2.0"
+git push origin v1.2.0
+```
+
+tag 词汇表是**受限**的，只允许三种（其余一律在 `meta` job 报错并提示下一个该打的 tag）：
+
+| tag | 含义 | GHCR `fishpond-studio/weirgate` | Docker Hub `fpstd/weirgate` |
+|---|---|---|---|
+| `v1.2.3` | 正式版 | `v1.2.3` `1.2.3` `latest` `v1` `v1.2` | 同左 |
+| `v1.2.3-rc.N` | 候选版，N 取 0–9 | `v1.2.3-rc.N` `1.2.3-rc.N` `rc` | 同左 |
+| `v1.2.3-beta.N` | 内测版，N 取 0–9 | `v1.2.3-beta.N` `1.2.3-beta.N` `beta` | **不发布** |
+
+被拒绝的写法与对应提示：
+
+- `alpha` 及任何其它标识符 —— 明确列出允许的三个渠道，并说明想新增渠道要先改 workflow 里的白名单和镜像仓库策略
+- `v1.2.3-rc`（缺序号） —— 提示写成 `-rc.1`，理由是无序号无法排序，重打同名 tag 会静默改变用户拉到的内容
+- `v1.2.3-rc.10` 及以上 —— 提示单版本十候选通常意味着没收敛，下一步该是 `-beta.1→rc.1` 或递增版本号
+- `v1.2` / `v1.2.3.4` / `V1.2.3` / `1.2.3` —— 给出正确形态与常见错误清单
+
+要点：
+
+- **`latest` 只在真正式版移动**。手动把 `v1.4.0` 勾成 prerelease 重发，只会推精确版本标签，不会把 `latest` 挪走。
+- **一次构建推两个仓库**：buildx 把同一份多架构 manifest（linux/amd64 + linux/arm64）分别打上两边标签，不是构建两遍。
+- Docker Hub 凭据缺失时**自动跳过**，只发 GHCR，不会把发布弄失败（step 级 `if` 读不到 `secrets`，所以判定在 `meta` 里经 `env` 转成 output）。
+- 同时产出 5 个平台的二进制（linux/darwin 的 amd64+arm64、windows amd64）+ `SHA256SUMS.txt` + 两个 compose 文件，挂到 GitHub Release，说明由 `--generate-notes` 从合并的 PR 生成。
+- 发布前置一道 `verify`（build + 单元测试，不含数据库集成测试），坏 tag 不会发货。
+- 发布中途失败（比如镜像推成功、Release 创建失败）用 `workflow_dispatch` 填同一个 tag 重跑：已存在的 Release 走 `gh release upload --clobber` 覆盖资产并保留已写的 notes。
+
+需要配置的仓库 secret：`DOCKERHUB_USERNAME`、`DOCKERHUB_TOKEN`（Docker Hub 的 Read/Write access token）。镜像地址 `fpstd/weirgate` 写在 workflow 顶层 `env.HUB_IMAGE`，**不跟随 token 持有者**，换维护人或换 CI 机器人时对外地址不变。
+
+---
+
 ## 2. 部署形态
 
 ### 2.1 单实例（推荐）
@@ -150,7 +187,7 @@ ENTRYPOINT ["/weirgate"]
 cd deploy
 cp .env.example .env      # 填写 PUBLIC_BASE_URL、PG_PASSWORD、密钥与 OIDC 配置
 mkdir -p data/weirgate && sudo chown 65532:65532 data/weirgate   # 一次性初始化
-docker compose build      # 构建镜像（VERSION 构建参数可注入版本号）
+docker compose pull       # 拉取 fpstd/weirgate:latest
 docker compose up -d
 curl http://127.0.0.1:8080/health
 ```
@@ -492,13 +529,15 @@ pg_restore -h host -U weirgate -d weirgate_restored -Fc /backup/weirgate-2026110
 
 ```
 1. 备份数据库和环境变量文件
-2. 构建新版本镜像/二进制
+2. 取新版本镜像（`docker compose pull`）或二进制（下载 Release 附件并核对 SHA256SUMS.txt）
 3. 检查迁移文件（新版本可能含 DDL）
 4. 停旧版本（优雅关闭，30s）
 5. 启动新版本（自动执行迁移）
 6. 检查 /health
 7. 验证一次真实请求 + 一次面板登录
 ```
+
+生产环境建议把 `image:` 钉到具体版本（如 `fpstd/weirgate:1.2.3`）而不是 `latest`，升级就是改这一行再 `pull` + `up -d`，回滚同样是改回上一版；用 `latest` 时注意它只在正式版移动，`-rc` 版需要显式写标签。
 
 **回滚**：
 
@@ -543,3 +582,4 @@ pg_restore -h host -U weirgate -d weirgate_restored -Fc /backup/weirgate-2026110
 | 2026-11-27 | PR #13 评审修正：数据目录启动写探测（漏 chown 由静默丢兜底改为启动即 error）；`WEIRGATE_REDIS_DB` 实装（此前为死配置）；`deploy/.env.example` 移除合法全零密钥、改空值快速失败；澄清镜像内 chown 仅在无挂载时生效 |
 | 2026-11-27 | PR #13 复审修正：新增 `weirgate_data_dir_writable` gauge（启动写探测置位，error 日志不再依赖人工翻日志）；§6.2 补「数据目录不可用」（Critical）与「用量批次落库失败」（Warning）两条告警；§2.2 补 `git clean -xdf` 会删生产数据的警告、修正备份口径为 `pg_dump`（运行中拷贝数据目录非崩溃一致） |
 | 2026-11-27 | PR #13 容器实测修正：区分数据目录两种失败模式——「存在但不可写」（挂载属主错）改为 error + **禁用**兜底，不再回退 `./data`（distroless `WORKDIR=/home/nonroot`，回退会落到镜像可写层、重建即丢，且 `data_dir_writable` 会误报 1）；「压根建不出来」（非 root 本机）仍回退 `./data` 并打 warn。同步修正 §1.4/§2.2 的日志文本（原写的 `no usable data dir` 在 compose 形态下永不出现） |
+| 2026-12-01 | 新增 `.github/workflows/release.yml`：推 tag 自动发 Release（5 平台二进制 + SHA256SUMS + compose 附件）并一次构建推 GHCR 与 Docker Hub；tag 仅允许 `vX.Y.Z` / `-beta.N` / `-rc.N`（N 0–9）。§2.2 与 README 的部署改为 `docker compose pull`，compose 去掉 `build:` 段改用 `fpstd/weirgate:${WEIRGATE_IMAGE_TAG:-latest}`（`.env.example` 的 `VERSION` 换为 `WEIRGATE_IMAGE_TAG`）；新增 §1.5 发版流程、§9 补钉版本与回滚口径 |

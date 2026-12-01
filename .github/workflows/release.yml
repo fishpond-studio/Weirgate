@@ -1,0 +1,452 @@
+name: Release
+
+# Publishing is tag-driven, and the tag vocabulary is deliberately small:
+#
+#   v1.2.3          stable      GHCR: v1.2.3 1.2.3 latest v1 v1.2   Docker Hub: same
+#   v1.2.3-rc.N     rc (N 0-9)  GHCR: v1.2.3-rc.N 1.2.3-rc.N rc     Docker Hub: same
+#   v1.2.3-beta.N   beta (N0-9) GHCR: v1.2.3-beta.N 1.2.3-beta.N beta  Docker Hub: not published
+#
+# Any other tag — alpha, a bare -beta/-rc without a sequence, a sequence of 10
+# or more, or a non-semver shape — fails in the meta job with a message naming
+# the next tag to cut. Docker Hub is skipped entirely when its secrets are absent.
+#
+# workflow_dispatch re-runs the same pipeline for an existing tag, which is the
+# recovery path when a publish step fails halfway.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to (re)publish, e.g. v1.0.0'
+        required: true
+        type: string
+      prerelease:
+        description: 'Force prerelease even for a plain vX.Y.Z tag'
+        required: false
+        type: boolean
+        default: false
+      publish_image:
+        description: 'Build and push the container image to GHCR'
+        required: false
+        type: boolean
+        default: true
+
+# Two tags pushed back to back must not race over the floating image tags.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Public Docker Hub coordinate for this product. Deliberately not derived from
+  # DOCKERHUB_USERNAME: the token belongs to a person or CI bot, while the image
+  # path belongs to the project.
+  HUB_IMAGE: docker.io/fpstd/weirgate
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      ref: ${{ steps.resolve.outputs.ref }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      channel: ${{ steps.resolve.outputs.channel }}
+      image: ${{ steps.resolve.outputs.image }}
+      hub_enabled: ${{ steps.resolve.outputs.hub_enabled }}
+      image_tags: ${{ steps.tags.outputs.docker_tags }}
+    steps:
+      - name: Resolve and validate the release target
+        id: resolve
+        env:
+          EVENT: ${{ github.event_name }}
+          PUSHED_TAG: ${{ github.ref_name }}
+          DISPATCH_TAG: ${{ inputs.tag }}
+          DISPATCH_PRERELEASE: ${{ inputs.prerelease }}
+          # Secrets reach a step through env, which lets the logic below expose
+          # the result as a step output. A step-level `if` cannot read the
+          # secrets context directly, so the gating has to happen here.
+          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT" = "push" ]; then
+            tag="$PUSHED_TAG"
+            ref="refs/tags/$tag"
+            forced_prerelease=false
+          else
+            tag="${DISPATCH_TAG#refs/tags/}"
+            tag="${tag#v}"
+            tag="v$tag"
+            ref="refs/tags/$tag"
+            forced_prerelease="$DISPATCH_PRERELEASE"
+          fi
+
+          # Release tags are limited to three channels so the published image
+          # tags stay guessable: vX.Y.Z, vX.Y.Z-beta.N, vX.Y.Z-rc.N (N = 0-9).
+          # Anything else fails here with the fix spelled out, instead of
+          # shipping a tag nobody can predict.
+          subject="$tag"
+          if [[ "$subject" == *+* ]]; then
+            # Build metadata is legal semver but is not a valid Docker tag
+            # character, so it never reaches a registry.
+            subject="${subject%%+*}"
+          fi
+
+          if [[ ! "$subject" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)(-(.*))?$ ]]; then
+            echo "::error::'$tag' is not a valid release tag."
+            echo "::error::Use vX.Y.Z, vX.Y.Z-beta.N or vX.Y.Z-rc.N with N from 0 to 9 — e.g. v1.0.0, v1.2.0-rc.3."
+            echo "::error::Typical causes: 'v1.2' (patch missing), 'v1.2.3.4' (four components), 'V1.2.3' (capital V), '1.2.3' (leading v missing)."
+            exit 1
+          fi
+
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[2]}"
+          patch="${BASH_REMATCH[3]}"
+          # Full pre-release string, e.g. "rc.2"; `channel` below narrows it to
+          # the identifier alone, which is what names the floating image tag.
+          pre="${BASH_REMATCH[5]}"
+          channel=""
+
+          if [[ "$subject" == *-* && -z "$pre" ]]; then
+            echo "::error::'$tag' has a trailing '-' but no pre-release identifier."
+            echo "::error::Write the channel, e.g. v$major.$minor.$patch-beta.1 or v$major.$minor.$patch-rc.1."
+            exit 1
+          fi
+
+          if [ -z "$pre" ]; then
+            # A plain version: stable unless a human ticked the prerelease box
+            # when re-publishing, which must then also stop `latest` moving.
+            prerelease="$forced_prerelease"
+          else
+            ident="${pre%%.*}"
+            seq="${pre#*.}"
+            channel="$ident"
+
+            case "$ident" in
+              beta|rc) ;;
+              alpha)
+                echo "::error::'$tag' uses the retired 'alpha' channel."
+                echo "::error::Only beta and rc are published. Rename it to v$major.$minor.$patch-beta.1 (or rc.1), or build from a branch if this was a throwaway."
+                exit 1
+                ;;
+              *)
+                echo "::error::'$tag' uses unsupported pre-release channel '$ident'."
+                echo "::error::Allowed channels: stable (vX.Y.Z), beta (vX.Y.Z-beta.N), rc (vX.Y.Z-rc.N). 'alpha' and any other identifier are rejected so unpublished images never reach a registry."
+                echo "::error::If you really want a new channel, add it to the allow list in .github/workflows/release.yml and decide its Docker Hub / GHCR policy first."
+                exit 1
+                ;;
+            esac
+
+            if [ "$seq" = "$pre" ]; then
+              echo "::error::'$tag' is missing the pre-release sequence."
+              echo "::error::Use v$major.$minor.$patch-$ident.1 — a bare '$ident' cannot be ordered, and re-tagging the same name silently changes what users pull."
+              exit 1
+            fi
+
+            if [[ ! "$seq" =~ ^[0-9]+$ ]]; then
+              echo "::error::Pre-release sequence '$seq' in '$tag' must be a plain number."
+              echo "::error::Use v$major.$minor.$patch-$ident.1, or bump the version instead of appending extra segments like '$pre'."
+              exit 1
+            fi
+
+            if (( 10#$seq >= 10 )); then
+              if [ "$ident" = beta ]; then
+                next_hint="v$major.$minor.$patch-rc.1"
+              else
+                next_hint="v$major.$minor.$((patch+1))-rc.1, or ship v$major.$minor.$patch"
+              fi
+              echo "::error::Pre-release sequence $ident.$seq in '$tag' is out of range: N must be 0-9."
+              echo "::error::Hitting ten candidates on one version usually means it never converged. Next step should be $next_hint."
+              exit 1
+            fi
+
+            prerelease=true
+          fi
+
+          # GHCR only accepts lowercase namespaces; the repository is
+          # "Weirgate", so the image path has to be down-cased here rather than
+          # relying on an expression function.
+          image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "published $tag (channel=${channel:-stable}, prerelease=$prerelease) as $image"
+
+          # Docker Hub is opt-in: absent credentials skip it instead of failing
+          # the release. The namespace is a fixed product coordinate, not the
+          # token owner's account, so org members can publish without changing
+          # the published image path.
+          if [ -n "$HUB_USER" ]; then
+            echo "hub_enabled=true" >> "$GITHUB_OUTPUT"
+            echo "also publishing to $HUB_IMAGE"
+          else
+            echo "hub_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "DOCKERHUB_USERNAME not set; skipping Docker Hub"
+          fi
+
+      - name: Compute floating image tags
+        id: tags
+        env:
+          IMAGE: ${{ steps.resolve.outputs.image }}
+          HUB_IMAGE: ${{ env.HUB_IMAGE }}
+          HUB_ENABLED: ${{ steps.resolve.outputs.hub_enabled }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+          PRERELEASE: ${{ steps.resolve.outputs.prerelease }}
+          CHANNEL: ${{ steps.resolve.outputs.channel }}
+        run: |
+          set -euo pipefail
+
+          # Build metadata is already excluded by the validator; strip it again
+          # so the tag list can never carry an illegal Docker tag character.
+          bare="${VERSION#v}"
+          bare="${bare%%+*}"
+
+          # Float tags only move for a genuine stable release. A plain version
+          # manually ticked as prerelease must not drag `latest` with it.
+          floats_ok=false
+          if [ -z "$CHANNEL" ] && [ "$PRERELEASE" != "true" ]; then
+            floats_ok=true
+          fi
+
+          emit() {
+            local registry="$1"
+            echo "$registry:v$bare"
+            echo "$registry:$bare"
+          }
+
+          emit_stable_floats() {
+            local registry="$1"
+            echo "$registry:latest"
+            printf '%s\n' "${bare%%-*}" | awk -F. '{
+              printf "%s\n", $1;
+              if (NF > 1) printf "%s.%s\n", $1, $2
+            }' | while read -r alias; do
+              echo "$registry:v$alias"
+            done
+          }
+
+          {
+            echo "docker_tags<<TAGS_EOF"
+
+            # GHCR carries every allowed channel, plus a floating name per
+            # channel, so beta-only testing images stay reachable there.
+            emit "$IMAGE"
+            if [ -n "$CHANNEL" ]; then
+              echo "$IMAGE:$CHANNEL"
+            elif [ "$floats_ok" = "true" ]; then
+              emit_stable_floats "$IMAGE"
+            fi
+
+            # Docker Hub is what `docker compose pull` consumes, so it only
+            # carries stable and rc. Beta stays on GHCR.
+            if [ "$HUB_ENABLED" = "true" ]; then
+              if [ "$CHANNEL" = "beta" ]; then
+                echo "beta is GHCR-only; skipping Docker Hub" >&2
+              elif [ -z "$CHANNEL" ] && [ "$floats_ok" = "true" ]; then
+                emit "$HUB_IMAGE"
+                emit_stable_floats "$HUB_IMAGE"
+              elif [ -z "$CHANNEL" ]; then
+                emit "$HUB_IMAGE"
+                echo "plain version forced to prerelease; publishing exact tags only, no Docker Hub floats" >&2
+              else
+                emit "$HUB_IMAGE"
+                echo "$HUB_IMAGE:rc"
+              fi
+            fi
+
+            echo "TAGS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+  # A bad tag must not ship. This mirrors the fast parts of CI without the
+  # database-backed integration suite, so publishing stays quick.
+  verify:
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.11'
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build the panel and embed it
+        run: make web
+
+      - name: Build
+        run: |
+          go build ./...
+          (cd protocol && go build ./...)
+
+      - name: Test (unit)
+        run: |
+          go test -short ./...
+          (cd protocol && go test -short ./...)
+
+  binaries:
+    needs: [meta, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.11'
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # internal/webdist/ only holds a .gitkeep in the repository, so the panel
+      # has to be built before any cross-compilation picks the assets up.
+      - name: Build the panel and embed it
+        run: make web
+
+      - name: Cross-compile
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # GOOS/GOARCH/ARCHIVE-suffix, one per line.
+          for spec in \
+            "linux amd64 tar.gz" \
+            "linux arm64 tar.gz" \
+            "darwin amd64 tar.gz" \
+            "darwin arm64 tar.gz" \
+            "windows amd64 zip"
+          do
+            read -r goos goarch suffix <<< "$spec"
+            name="weirgate-${VERSION}-${goos}-${goarch}"
+            out="build/weirgate"
+            if [ "$goos" = "windows" ]; then
+              out="build/weirgate.exe"
+            fi
+
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build \
+              -trimpath \
+              -ldflags "-s -w -X main.version=${VERSION}" \
+              -o "$out" ./cmd/weirgate
+
+            if [ "$suffix" = "zip" ]; then
+              (cd build && zip -q "../dist/${name}.zip" "$(basename "$out")")
+            else
+              # Strip the build directory prefix so the archive unpacks to a
+              # bare binary instead of ./build/weirgate.
+              tar -C build -czf "dist/${name}.tar.gz" "$(basename "$out")"
+            fi
+          done
+
+      - name: Bundle the deployment files
+        run: |
+          cp deploy/docker-compose.yml dist/docker-compose.yml
+          cp deploy/docker-compose.dev.yml dist/docker-compose.dev.yml
+          ls -l dist
+
+      # A gateway binary is worth verifying after download, so the digests ship
+      # with the release rather than living only in the job log.
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum weirgate-*.{tar.gz,zip} > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          # `gh release upload` only takes files and --clobber; title and
+          # prerelease flags belong to `create`/`edit`. Keeping the two lists
+          # apart is what lets the re-run path work at all.
+          assets=(dist/*)
+          create_args=(--title "$VERSION")
+          if [ "$PRERELEASE" = "true" ]; then
+            create_args+=(--prerelease)
+          fi
+
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Re-running a partially published release: replace the assets and
+            # keep whatever notes were already written.
+            gh release upload "$VERSION" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$VERSION" \
+              --title "$VERSION" \
+              --prerelease="$PRERELEASE" \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$VERSION" "${assets[@]}" "${create_args[@]}" \
+              --verify-tag \
+              --generate-notes \
+              --repo "$GITHUB_REPOSITORY"
+          fi
+
+          echo "release: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$VERSION"
+
+  image:
+    needs: [meta, verify]
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_image }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Skipped when the Docker Hub secrets are absent; both registries are
+      # logged in before the single build-push step that targets them.
+      - name: Log in to Docker Hub
+        if: ${{ needs.meta.outputs.hub_enabled == 'true' }}
+        uses: docker/login-action@v3
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ needs.meta.outputs.version }}
+          tags: ${{ needs.meta.outputs.image_tags }}
+          cache-from: type=gha,scope=release
+          cache-to: type=gha,scope=release,mode=max
+          provenance: mode=max
+          sbom: true
