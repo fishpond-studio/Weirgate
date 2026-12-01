@@ -6,7 +6,8 @@
 .DS_Store
 Makefile
 README.md
-docs/
+API.md
+assets/
 deploy/
 bin/
 data/

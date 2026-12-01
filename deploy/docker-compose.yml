@@ -12,7 +12,7 @@
 # To build from source instead, add back a `build: { context: .. }` block.
 #
 # The gateway binds to 127.0.0.1 only — put nginx/Caddy in front for TLS.
-# See docs/11-deployment.md for the full deployment guide.
+# See README.md for the deployment walkthrough and API.md for the interface contract.
 
 name: weirgate
 

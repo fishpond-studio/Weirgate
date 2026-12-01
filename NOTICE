@@ -1,0 +1,56 @@
+Weirgate
+Copyright 2026 Fishpond Studio
+
+This product includes software developed at third parties, whose notices are
+reproduced below as required by the Apache License, Version 2.0.
+
+================================================================================
+github.com/coreos/go-oidc/v3  (Apache License 2.0)
+================================================================================
+
+CoreOS Project
+Copyright 2014 CoreOS, Inc
+
+This product includes software developed at CoreOS, Inc.
+(http://www.coreos.com/).
+
+================================================================================
+github.com/prometheus/client_golang  (Apache License 2.0)
+================================================================================
+
+Prometheus instrumentation library for Go applications
+Copyright 2012-2015 The Prometheus Authors
+
+This product includes software developed at
+SoundCloud Ltd. (http://soundcloud.com/).
+
+The following components are included in this product:
+
+perks - a fork of https://github.com/bmizerany/perks
+https://github.com/beorn7/perks
+Copyright 2013-2015 Blake Mizerany, Björn Rabenstein
+See https://github.com/beorn7/perks/blob/master/README.md for license details.
+
+Go support for Protocol Buffers - Google's data interchange format
+http://github.com/golang/protobuf/
+Copyright 2010 The Go Authors
+See source code for license details.
+
+================================================================================
+echarts  (Apache License 2.0)
+================================================================================
+
+Apache ECharts
+Copyright 2017-2024 The Apache Software Foundation
+
+This product includes software developed at
+The Apache Software Foundation (https://www.apache.org/).
+
+================================================================================
+Other third-party components
+================================================================================
+
+The remaining runtime dependencies are distributed under the MIT, BSD 3-Clause
+or ISC licenses. Their full terms ship with the sources in the Go module cache
+and in web/node_modules, and each is listed with its SPDX identifier in go.mod,
+go.sum and web/package.json.

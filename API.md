@@ -1,6 +1,8 @@
-# 02 · API 契约
+# API 契约
 
 本文档定义 Weirgate 对客户端暴露的全部 HTTP 接口。**接口路径与字段一旦确定不得随意变更**——客户端依赖这些契约。
+
+> 仓库内唯一的规格文档。产品概览、部署与开发流程见 [README.md](README.md)。
 
 ## 1. 通用约定
 
@@ -210,7 +212,7 @@ data: [DONE]
 - 必须以 `data: [DONE]` 结束（除非上游异常中断）
 - 若上游中断，转发已完成的部分，然后关闭连接（**不补 `[DONE]`**）
 - 若客户端断开，立即停止转发并释放上游连接
-- 跨协议互转时，由网关按入口协议重新渲染事件序列（见 [06-streaming.md](06-streaming.md)）
+- 跨协议互转时，由网关按入口协议重新渲染事件序列，并遵守入口协议对应的流式结局约定
 
 ### 2.2 POST /v1/embeddings
 
@@ -844,7 +846,16 @@ admin。返回当前 `abilities` 中启用的对外模型列表，供面板的�
 }
 ```
 
-**校验**：`rule_type` 必须是六种之一；`config` 按类型校验（见 [04-channel-scheduling.md](04-channel-scheduling.md#62-各规则的-config)）。非法配置返回 400，不落库。
+**校验**：`rule_type` 必须是六种之一；`config` 按类型校验，非法配置返回 400，不落库：
+
+| `rule_type` | `config` 字段 |
+|---|---|
+| `time_window` | `windows`（每项含 `days`、`start`、`end`），可选 `timezone`、`action`（`skip` / `reject`） |
+| `usage_percent` | `basis`（`channel_total` / `channel_model` / `custom`）、`period`（`day` / `week` / `month`）、`metric`（`tokens` / `requests`）、`threshold_percent`（1–100）；`basis=custom` 时必填正整数 `baseline`；可选 `timezone` |
+| `concurrency` | `limit`、`action`（`queue` / `reject`）、`queue_timeout_seconds` |
+| `context_limit` | `max_context_tokens`、`max_output_tokens` |
+| `cooldown` | `consecutive_failures`、`failure_rate`、`min_requests`、`window_seconds`、`cooldown_seconds`、`max_cooldown_seconds` |
+| `reject` | `status_code`、`message`、`until` |
 
 #### PUT /api/rules/:id
 
@@ -1208,13 +1219,13 @@ GET /api/audit-logs?actor_user_id=1&object_type=channel&object_id=1&start=...&en
 
 #### GET /metrics
 
-Prometheus 格式。**应用层不做认证**，部署时必须只监听内网或由反向代理限制访问。见 [11-deployment.md](11-deployment.md#6-监控指标)。
+Prometheus 格式。**应用层不做认证**，部署时必须只监听内网或由反向代理限制访问。
 
 M1 已实现的指标：`weirgate_http_requests_total`、`weirgate_http_request_duration_seconds`、`weirgate_auth_token_total`、`weirgate_auth_session_total`、`weirgate_auth_oidc_login_total`、`weirgate_rate_limited_total`。渠道、规则、用量、通知相关指标随对应模块在 M2–M7 接入。
 
 M5 起用量指标已接入：`weirgate_usage_records_total`、`weirgate_usage_dropped_total`、`weirgate_usage_batch_flush_total{status}`、`weirgate_usage_batch_size`、`weirgate_usage_fallback_file_total`、`weirgate_usage_aggregate_total{status}`、`weirgate_usage_snapshot_age_seconds`。
 
-M7 部署补充：`weirgate_data_dir_writable`（Gauge，1/0；启动时对落盘兜底数据目录做写探测后置位，0 表示兜底失效，属 Critical 告警，见 [11-deployment.md](11-deployment.md#62-关键告警)）。
+M7 部署补充：`weirgate_data_dir_writable`（Gauge，1/0；启动时对落盘兜底数据目录做写探测后置位，0 表示兜底失效，属 Critical 告警）。
 
 ---
 
@@ -1238,7 +1249,7 @@ X-RateLimit-Reset: 1762300030
 }
 ```
 
-**限流维度**（见 [10-security.md](10-security.md#3-限流)）：
+**限流维度**：
 
 - 按 Token：默认 100 次/分钟
 - 按模型：默认无限制，可按模型配置
@@ -1281,7 +1292,7 @@ X-RateLimit-Reset: 1762300030
 - 能无损映射的字段直接映射
 - 入口协议有、上游协议无法表达的字段，**不静默丢弃**，返回 400 `invalid_request` 并说明原因
 - 上游返回但入口协议无法表达的字段，可以丢弃（例如上游的思考过程在 OpenAI 非流式响应里没有位置），但要在 `usage_logs.upstream_model` 之外不做额外承诺
-- 所有转换方向必须有黄金用例测试（见 [12-testing.md](12-testing.md)）
+- 所有转换方向必须有固定输入和输出的黄金用例测试，覆盖 OpenAI、Claude、Gemini 之间的六个转换方向
 
 ### 7.3 明确不支持
 

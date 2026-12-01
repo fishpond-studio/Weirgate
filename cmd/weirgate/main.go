@@ -314,8 +314,8 @@ func resolveDataDir(dir string, logger *slog.Logger) string {
 	if !dirWritable(dir) {
 		logger.Error("data dir not writable, usage fallback disabled",
 			"configured", dir,
-			"hint", "chown the mount to the runtime uid (65532 for distroless nonroot); "+
-				"see docs/11-deployment.md §2.2")
+			"hint", "the gateway runs as uid 65532 (distroless nonroot); the bind-mounted "+
+				"host directory must be chown'd to it once, e.g. sudo chown 65532:65532 "+dir)
 		return ""
 	}
 	return dir

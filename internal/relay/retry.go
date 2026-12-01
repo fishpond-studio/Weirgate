@@ -125,10 +125,11 @@ func parseUpstreamError(proto channel.Protocol, statusCode int, body io.Reader) 
 		}
 	}
 
-	// Other 4xx errors (400, 401, 403, 404, 422...) are not retryable except
-	// wait: what if an upstream channel's own API key is invalid (401/403)?
-	// Per docs/05-protocol-adaptors.md §6/§10: "4xx（除 429）不可重试；429、5xx、网络错误可重试"
-	// and "4xx 透传上游 error.message". Let's follow docs/05 §10 & docs/10 §5.2!
+	// Other 4xx errors (400, 401, 403, 404, 422...) are not retryable — an
+	// upstream rejecting the request body or its own API key will reject the
+	// retry too, so another attempt only burns latency. Retry budget goes to
+	// 429, 5xx and transport failures. 4xx bodies keep the upstream
+	// error.message so the caller can act on it.
 	code := extractedCode
 	if code == "" {
 		code = map4xxCode(statusCode)

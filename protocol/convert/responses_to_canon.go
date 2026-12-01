@@ -128,7 +128,7 @@ func ValidateOpenAIResponsesRequest(req *dto.ResponsesRequest) error {
 // equivalent. Parameters with no canonical equivalent that do not change
 // generation semantics (store, include, stream_options, metadata, service_tier,
 // prompt_cache_key, safety_identifier, truncation, parallel_tool_calls) are
-// accepted and dropped; see docs/02-api-contract.md.
+// accepted and dropped; see API.md §2.4.
 func OpenAIResponsesRequestToCanon(req *dto.ResponsesRequest) (*canon.ChatRequest, error) {
 	if err := ValidateOpenAIResponsesRequest(req); err != nil {
 		return nil, err

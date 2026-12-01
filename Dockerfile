@@ -36,7 +36,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
 # Default data dir for usage fallback files, owned by distroless nonroot (65532).
 # Only effective when nothing is mounted over it: under the compose bind mount
 # (deploy/docker-compose.yml) the HOST directory's ownership wins and must be
-# chown'd to 65532 once — see docs/11-deployment.md §2.2.
+# chown'd to 65532 once — see the deployment section of README.md.
 RUN mkdir -p /var/lib/weirgate && chown 65532:65532 /var/lib/weirgate
 
 FROM gcr.io/distroless/static-debian12:nonroot
