@@ -380,20 +380,25 @@ jobs:
           PRERELEASE: ${{ needs.meta.outputs.prerelease }}
         run: |
           set -euo pipefail
-          args=(--title "$VERSION" dist/*)
+          # `gh release upload` only takes files and --clobber; title and
+          # prerelease flags belong to `create`/`edit`. Keeping the two lists
+          # apart is what lets the re-run path work at all.
+          assets=(dist/*)
+          create_args=(--title "$VERSION")
           if [ "$PRERELEASE" = "true" ]; then
-            args+=(--prerelease)
+            create_args+=(--prerelease)
           fi
 
           if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # Re-running a partially published release: replace the assets and
             # keep whatever notes were already written.
-            gh release upload "$VERSION" "${args[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release upload "$VERSION" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
             gh release edit "$VERSION" \
+              --title "$VERSION" \
               --prerelease="$PRERELEASE" \
               --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$VERSION" "${args[@]}" \
+            gh release create "$VERSION" "${assets[@]}" "${create_args[@]}" \
               --verify-tag \
               --generate-notes \
               --repo "$GITHUB_REPOSITORY"
