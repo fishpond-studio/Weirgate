@@ -118,10 +118,36 @@ func (s *Store) ReapExpiredKeys(ctx context.Context) (int64, error) {
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	// Lock the affected channel rows before touching their keys, which is the
+	// order DisableChannelKey and SetChannelKeyStatus already use. The reverse
+	// order would let a reap and a concurrent key disable deadlock.
+	var lockedJSON []byte
+	err = tx.QueryRowContext(ctx, `
+SELECT COALESCE(array_to_json(array_agg(id)), '[]')::text FROM (
+  SELECT c.id FROM channels c
+  WHERE EXISTS (
+    SELECT 1 FROM channel_keys k
+    WHERE k.channel_id = c.id AND k.status = $1
+      AND k.disabled_until IS NOT NULL AND k.disabled_until <= now()
+  )
+  ORDER BY c.id FOR UPDATE
+) locked`, channel.StatusDisabled).Scan(&lockedJSON)
+	if err != nil {
+		return 0, fmt.Errorf("lock channels with expired keys: %w", err)
+	}
+	var locked []int64
+	if err := json.Unmarshal(lockedJSON, &locked); err != nil {
+		return 0, fmt.Errorf("decode locked channel ids: %w", err)
+	}
+	if len(locked) == 0 {
+		return 0, nil
+	}
+
 	// One aggregated row instead of a cursor: the transaction has to be free for
 	// the channel restoration below, and TEXT[] cannot be scanned straight into
 	// []int64 through database/sql, so the ids come back as JSON like elsewhere
-	// in this package.
+	// in this package. Restricting to the locked set keeps every row this
+	// statement touches under a lock taken in the same order.
 	var reaped int64
 	var idsJSON []byte
 	err = tx.QueryRowContext(ctx, `
@@ -129,10 +155,11 @@ WITH reaped AS (
   UPDATE channel_keys
   SET status = $1, disabled_at = NULL, disabled_until = NULL, updated_at = now()
   WHERE status = $2 AND disabled_until IS NOT NULL AND disabled_until <= now()
+    AND channel_id = ANY($3)
   RETURNING channel_id
 )
 SELECT count(*), COALESCE(array_to_json(array_agg(DISTINCT channel_id)), '[]')::text FROM reaped`,
-		channel.StatusEnabled, channel.StatusDisabled).Scan(&reaped, &idsJSON)
+		channel.StatusEnabled, channel.StatusDisabled, locked).Scan(&reaped, &idsJSON)
 	if err != nil {
 		return 0, fmt.Errorf("reap expired channel keys: %w", err)
 	}

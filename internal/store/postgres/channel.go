@@ -121,12 +121,16 @@ func (s *Store) UpdateChannel(ctx context.Context, id int64, p channel.UpdatePar
 		current.Weight = *p.Weight
 	}
 	if p.Status != nil {
-		current.Status = *p.Status
-		// An admin flipping the switch owns the reason from here on: enabling
-		// clears it, disabling marks it manual so no cooldown can undo it.
-		if *p.Status == channel.StatusEnabled {
+		// Only an actual transition re-states the reason. The panel form submits
+		// status on every save, so treating an unchanged value as a fresh
+		// decision would turn a keys_exhausted disable into a manual one and
+		// silently cancel its cooldown recovery.
+		switch {
+		case *p.Status == channel.StatusEnabled:
+			current.Status = channel.StatusEnabled
 			current.DisabledReason = ""
-		} else {
+		case current.Status != channel.StatusDisabled:
+			current.Status = channel.StatusDisabled
 			current.DisabledReason = channel.DisableReasonManual
 		}
 	}
@@ -184,6 +188,25 @@ WHERE id = $1`,
 	if p.Keys != nil {
 		if err := syncChannelKeys(ctx, tx, id, current.Keys, p.Keys); err != nil {
 			return nil, err
+		}
+		// A full sync is the third way the last usable key can disappear, so it
+		// needs the same closing check as the two disable paths. Without it an
+		// admin who deletes the enabled rows and keeps a disabled one leaves a
+		// channel that reports itself up while every request to it fails.
+		var usable int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT count(*) FROM channel_keys WHERE channel_id = $1 AND status = $2`,
+			id, channel.StatusEnabled).Scan(&usable); err != nil {
+			return nil, fmt.Errorf("count usable channel keys: %w", err)
+		}
+		if usable == 0 && current.Status == channel.StatusEnabled {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE channels SET status = $2, disabled_reason = $3, updated_at = now() WHERE id = $1`,
+				id, channel.StatusDisabled, channel.DisableReasonKeysExhausted); err != nil {
+				return nil, fmt.Errorf("disable exhausted channel: %w", err)
+			}
+			current.Status = channel.StatusDisabled
+			current.DisabledReason = channel.DisableReasonKeysExhausted
 		}
 	}
 

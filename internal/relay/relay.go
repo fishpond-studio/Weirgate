@@ -645,6 +645,13 @@ func (r *Relay) pickFromTier(
 			// without keys.
 			key, ok := r.keys.Pick(ch, rng)
 			if !ok {
+				// Admission may already hold concurrency leases; this branch
+				// gives the channel back, so it must give them back too.
+				for _, l := range decision.Leases {
+					if l != nil {
+						l.Release()
+					}
+				}
 				skipped[ch.ID] = true
 				continue
 			}

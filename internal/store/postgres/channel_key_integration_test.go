@@ -567,12 +567,15 @@ func TestReapExpiredKeys_LeavesManualDisableAlone(t *testing.T) {
 	ctx := context.Background()
 	owner := seedUser(t, store)
 
-	rec := createPoolChannel(t, store, owner, "manual-off", []channel.KeyChange{{KeyEncrypted: []byte{1}}})
+	rec := createPoolChannel(t, store, owner, "manual-off", []channel.KeyChange{
+		{KeyEncrypted: []byte{1}}, {KeyEncrypted: []byte{2}},
+	})
+	// One key goes into cooldown while the other still serves, so the channel is
+	// still up when the admin turns it off by hand.
 	_, err := store.DisableChannelKey(ctx, rec.ID, rec.Keys[0].ID, 15*time.Minute,
 		channel.AuditEntry{Action: "channel_key.auto_disable"})
 	require.NoError(t, err)
 
-	// The admin turns the channel off by hand while its pool happens to be dry.
 	_, err = store.UpdateChannel(ctx, rec.ID, channel.UpdateParams{
 		Status: ptrInt(channel.StatusDisabled),
 		Audit:  channel.AuditEntry{ActorUserID: owner, Action: "channel.update"},
@@ -674,4 +677,82 @@ func TestReapExpiredKeys_HealthyChannelUntouched(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(ctx,
 		`SELECT count(*) FROM audit_logs WHERE action = 'channel.auto_enable'`).Scan(&audits))
 	assert.Zero(t, audits, "a channel that never went down needs no restoration entry")
+}
+
+// A full sync is the third way the last usable key can disappear, so it needs
+// the same closing check as the two disable paths.
+func TestUpdateChannel_SyncDrainingUsablePoolDisablesChannel(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	owner := seedUser(t, store)
+
+	rec := createPoolChannel(t, store, owner, "drain-sync", []channel.KeyChange{
+		{Label: "a", KeyEncrypted: []byte{1}},
+		{Label: "b", KeyEncrypted: []byte{2}},
+	})
+	_, err := store.SetChannelKeyStatus(ctx, rec.ID, rec.Keys[1].ID, channel.StatusDisabled,
+		channel.AuditEntry{ActorUserID: owner, Action: "channel_key.disable"})
+	require.NoError(t, err)
+
+	// Keep only the disabled key: reachable from the panel by deleting the
+	// enabled row and saving.
+	updated, err := store.UpdateChannel(ctx, rec.ID, channel.UpdateParams{
+		Keys:  []channel.KeyChange{{ID: rec.Keys[1].ID, Label: "b"}},
+		Audit: channel.AuditEntry{ActorUserID: owner, Action: "channel.update"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, channel.StatusDisabled, updated.Status,
+		"an enabled channel with no usable key must not report itself up")
+	assert.Equal(t, channel.DisableReasonKeysExhausted, updated.DisabledReason)
+	assert.Zero(t, enabledAbilityCount(t, db, rec.ID))
+}
+
+// The panel form submits status on every save, so re-sending the value a
+// channel already has must not be treated as a fresh disable decision.
+func TestUpdateChannel_UnchangedStatusKeepsCooldownRecovery(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	owner := seedUser(t, store)
+
+	rec := createPoolChannel(t, store, owner, "resend-status", []channel.KeyChange{{KeyEncrypted: []byte{1}}})
+	_, err := store.DisableChannelKey(ctx, rec.ID, rec.Keys[0].ID, 15*time.Minute,
+		channel.AuditEntry{Action: "channel_key.auto_disable"})
+	require.NoError(t, err)
+
+	// Editing something unrelated still sends status=2.
+	updated, err := store.UpdateChannel(ctx, rec.ID, channel.UpdateParams{
+		Status: ptrInt(channel.StatusDisabled),
+		Name:   ptrString("resend-status-renamed"),
+		Audit:  channel.AuditEntry{ActorUserID: owner, Action: "channel.update"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, channel.DisableReasonKeysExhausted, updated.DisabledReason,
+		"an unchanged status must not cancel cooldown recovery")
+
+	expireCooldown(t, db, rec.ID)
+	_, err = store.ReapExpiredKeys(ctx)
+	require.NoError(t, err)
+
+	after, err := store.GetChannel(ctx, rec.ID)
+	require.NoError(t, err)
+	assert.Equal(t, channel.StatusEnabled, after.Status, "self-healing must survive an unrelated edit")
+}
+
+// A genuine enabled -> disabled transition still marks the reason manual.
+func TestUpdateChannel_DisablingEnabledChannelMarksManual(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	owner := seedUser(t, store)
+
+	rec := createPoolChannel(t, store, owner, "turn-off", []channel.KeyChange{{KeyEncrypted: []byte{1}}})
+	updated, err := store.UpdateChannel(ctx, rec.ID, channel.UpdateParams{
+		Status: ptrInt(channel.StatusDisabled),
+		Audit:  channel.AuditEntry{ActorUserID: owner, Action: "channel.update"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, channel.DisableReasonManual, updated.DisabledReason)
+	assert.Equal(t, channel.StatusDisabled, updated.Status)
 }

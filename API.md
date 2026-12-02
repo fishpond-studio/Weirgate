@@ -709,6 +709,8 @@ admin 添加渠道，渠道进入共享池。
 
 **原因不被覆盖**：`keys_exhausted` 只在渠道**由启用态转为停用态**的那一刻写入。若渠道此前已因 `manual` 或 `auto` 停用，之后再停用（或自动摘除）最后一把可用密钥**不会**改写原因——否则冷却到期就会撤销管理员的手动停用。创建时即 `status=2` 的渠道记为 `manual`。
 
+同理，`PUT` 的 `status` **只在值真正发生变化时**才算重新表态：重发渠道当前已有的 `status=2`（面板表单每次保存都会带上该字段）**不会**把 `keys_exhausted` 改写成 `manual`，因此编辑一个已停用渠道的标签等无关字段不会静默取消它的冷却自愈。只有「启用 → 停用」的跃迁才记为 `manual`。
+
 人工重新启用某个密钥**不会**自动把渠道启用回来（该次回收没有密钥归队，不触发恢复），渠道恢复必须是显式操作。
 
 **创建成功后**：同一事务写 `channels` + `channel_keys` + `abilities` + `audit_logs`；提交后触发缓存重建。
@@ -726,6 +728,7 @@ admin。字段同 POST，但所有字段可选。原单数 `api_key` 字段**已
 - `id` 必须属于该渠道，重复 `id` 报错。
 - 密钥的启用/停用状态**不能**通过本接口修改（避免保存表单时把已摘除的失效密钥误放回池中），必须使用下面的 enable / disable 端点。
 - 若同步后密钥池为空，返回 HTTP 400 `invalid_request`。
+- **同步后收尾检查**：全量同步是「最后一把可用密钥消失」的第三条路径（另两条是自动摘除与人工停用）。若同步后渠道仍处启用态但已无启用密钥（例如删掉启用中的行、只留下已停用的行再保存），同一事务内会连带停用渠道并记 `keys_exhausted`，abilities 一并置 false，避免出现「面板显示启用、请求全部失败」的渠道。
 
 `key_policy` 可单独更新，省略即不改。修改 `models` / `priority` / `weight` 时，同一事务内重建该渠道的 `abilities`。
 
@@ -1466,5 +1469,6 @@ X-RateLimit-Reset: 1762300030
 | 2026-11-30 | 新增 `POST /v1/responses`（OpenAI Responses API）入口契约：字段映射、不支持项与忽略项、非流式响应、SSE 事件映射、`entry_protocol=openai_responses` |
 | 2026-11-30 | canon 新增 `reasoning_effort`：`/v1/chat/completions` 与 `/v1/responses`（`reasoning.effort`）均转发给 OpenAI 兼容上游，Claude / Gemini 上游忽略而不报错 |
 | 2026-11-30 | PR #23 评审修正：Responses id 始终为 `resp_*`（不转发 `chatcmpl-*`）；流式 `message_stop` 按停止原因渲染 `completed` / `incomplete` / `failed`；流式 usage 补报缓存读；`json_schema` 强制要求 `name` 与 `schema`；流式生命周期回显 `instructions` |
+| 2026-12-02 | 独立复核修复：`keys` 全量同步补「无可用密钥则连带停用渠道」的收尾检查；`PUT` 的 `status` 仅在值真正变化时才重设 `disabled_reason`（重发未变值不再取消冷却自愈）；`Pick` 防御分支释放已持有的规则租约；冷却回收改为先锁渠道行再改密钥，与另两条路径锁顺序一致 |
 | 2026-12-02 | 渠道停用原因与冷却自愈：迁移 0007 新增 `channels.disabled_reason`（`manual` / `auto` / `keys_exhausted`，存量停用回填 `manual`）并删除与唯一约束重复的 `idx_channel_keys_channel`；冷却到期回收密钥时，因全灭而停用的渠道连同 abilities 一并恢复并写 `channel.auto_enable` 审计，手动停用与渠道级自动禁用不受影响；`least_used` 并列最小负载改为轮转；视图新增 `disabled_reason` |
 | 2026-12-02 | 渠道密钥池：新增 `channel_keys` 表与迁移 0006（删除 `channels.api_key_enc`，存量单密钥迁为池内第一行）；`POST` / `PUT /api/channels` 请求体的 `api_key` 改为 `keys`（`PUT` 为全量同步，数组顺序即池内顺序）；渠道视图新增 `key_policy` / `keys_enabled`（所有人可见）与 `keys`（仅 owner 或 admin，`hint` 为末 4 位）；新增五种调度策略与密钥级自动摘除（无耗时条件、可选冷却、末位密钥被摘除时连带停用渠道）；新增 `POST /api/channels/:id/keys/:keyId/enable|disable`；三个带外探测接口新增可选 `key_id`；审计新增 `channel_key` 对象类型与三个动作 |
