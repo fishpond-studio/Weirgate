@@ -85,6 +85,7 @@ interface KeyForm {
 
 const MAX_KEYS = 64
 const MAX_KEY_LABEL = 128
+const KEY_STATUS_ENABLED = 1
 const KEY_STATUS_DISABLED = 2
 
 let keyRowSeq = 0
@@ -397,6 +398,19 @@ export function ChannelFormDialog({
   const strategy = KEY_STRATEGIES.find((s) => s.value === keyStrategy) ?? KEY_STRATEGIES[0]
   const keysChanged = !sameKeyForms(initialKeyRows, keyRows)
   const weightedStrategy = WEIGHTED_STRATEGIES.includes(keyStrategy)
+  // Under a weighted strategy a zero-weight enabled key receives nothing as soon
+  // as any other enabled key has a positive weight. Surface it without blocking
+  // the save: zero can be a deliberate "do not route here". Disabled keys are
+  // ignored because they never take part in scheduling.
+  const zeroWeightWarning = (() => {
+    if (!weightedStrategy) return ""
+    const weights = keyRows
+      .filter((row) => row.status === KEY_STATUS_ENABLED)
+      .map((row) => row.weight)
+    return weights.some((w) => w === 0) && weights.some((w) => w > 0)
+      ? "加权策略下权重为 0 的启用密钥不会分配流量；如需其参与调度，请为其设置正权重。"
+      : ""
+  })()
   // The draft probe endpoints still take a singular api_key: use the first
   // filled row, and let channel_id fall back to the stored secret when empty.
   const draftKey = keyRows.find((row) => row.key.trim() !== "")?.key.trim() ?? ""
@@ -590,15 +604,6 @@ export function ChannelFormDialog({
   function keyPolicyProblems(): string[] {
     const policy = parseKeyPolicy()
     const problems: string[] = []
-    // Under a weighted strategy a zero-weight key receives nothing as soon as
-    // any other key has a positive weight. Surface it rather than rewriting the
-    // admin's weights: 0 can be a deliberate "do not route here".
-    if (WEIGHTED_STRATEGIES.includes(policy.strategy)) {
-      const weights = keyRows.map((row) => row.weight)
-      if (weights.some((w) => w === 0) && weights.some((w) => w > 0)) {
-        problems.push("加权策略下权重为 0 的密钥不会分配流量；如需其参与调度，请为其设置正权重")
-      }
-    }
     const { threshold, status_codes: codes, keywords } = policy.auto_disable
     if (!Number.isInteger(threshold) || threshold < 1 || threshold > 1000) {
       problems.push("密钥摘除阈值须为 1–1000 的整数")
@@ -1048,6 +1053,9 @@ export function ChannelFormDialog({
                 )}
               </div>
             ))}
+            {zeroWeightWarning && (
+              <p className="text-xs text-amber-600 dark:text-amber-400">{zeroWeightWarning}</p>
+            )}
           </div>
 
           <div className="space-y-1.5 rounded-md border p-3">
