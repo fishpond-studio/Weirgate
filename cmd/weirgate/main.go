@@ -221,6 +221,7 @@ func run() error {
 		Token:             &httpapi.TokenHandler{Tokens: store},
 		User:              &httpapi.UserHandler{Users: store},
 		Setting:           &httpapi.SettingsHandler{Settings: store, Config: settings},
+		Notify:            &httpapi.NotifySettingsHandler{Settings: store},
 		Audit:             &httpapi.AuditHandler{Audit: store},
 		SessionMiddleware: httpapi.SessionMiddleware(sessions, store),
 		TokenMiddleware:   httpapi.AuthMiddleware(authenticator),
