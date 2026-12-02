@@ -177,6 +177,16 @@ func TestM5UsageEndToEnd(t *testing.T) {
 	}
 	require.Equal(t, int64(4), total, "every request must produce exactly one usage row")
 
+	// The rows must be distinguishable by request id, not merely by timestamp:
+	// the idempotency index is (request_id, created_at), so empty ids would let
+	// two requests in the same microsecond collapse into one row (issue #28).
+	var emptyIDs, distinctIDs int64
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FILTER (WHERE request_id = ''), count(DISTINCT request_id) FROM usage_logs`).
+		Scan(&emptyIDs, &distinctIDs))
+	assert.Zero(t, emptyIDs, "usage rows must carry a request id")
+	assert.EqualValues(t, 4, distinctIDs, "each request needs its own id")
+
 	start := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
 	end := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
 
