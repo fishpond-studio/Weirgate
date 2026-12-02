@@ -1,32 +1,66 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { applyDefaultKeyWeights, defaultKeyWeight } from "./keyFormWeights.ts"
+import { defaultKeyWeight, isWeightedStrategy, resolveKeyWeight } from "./keyFormWeights.ts"
 
-test("weighted strategies give new key rows a positive default weight", () => {
+test("weighted strategies default to a positive weight", () => {
   assert.equal(defaultKeyWeight("weighted_round_robin"), 1)
   assert.equal(defaultKeyWeight("weighted_random"), 1)
   assert.equal(defaultKeyWeight("round_robin"), 0)
-  assert.deepEqual(
-    applyDefaultKeyWeights([{ weight: 0 }], "weighted_round_robin"),
-    [{ weight: 1 }],
-  )
+  assert.equal(defaultKeyWeight("random"), 0)
+  assert.equal(defaultKeyWeight("least_used"), 0)
+  assert.equal(isWeightedStrategy("weighted_random"), true)
+  assert.equal(isWeightedStrategy("least_used"), false)
 })
 
-test("strategy changes preserve explicit zero and stored key weights", () => {
-  const rows = [
-    { weight: 0, weightTouched: true },
-    { id: 12, weight: 0 },
-    { weight: 0, weightTouched: false },
-  ]
-
-  assert.deepEqual(applyDefaultKeyWeights(rows, "weighted_random"), [
-    { weight: 0, weightTouched: true },
-    { id: 12, weight: 0 },
-    { weight: 1, weightTouched: false },
-  ])
+test("a new untouched row gets the weighted default at submit time", () => {
+  assert.equal(resolveKeyWeight({ weight: 0 }, "weighted_round_robin", false), 1)
+  assert.equal(resolveKeyWeight({ weight: 0 }, "weighted_random", false), 1)
 })
 
-test("non-weighted strategies leave draft weights unchanged", () => {
-  const rows = [{ weight: 0, weightTouched: false }]
-  assert.equal(applyDefaultKeyWeights(rows, "round_robin"), rows)
+test("stored rows keep their persisted weight", () => {
+  assert.equal(resolveKeyWeight({ id: 12, weight: 0 }, "weighted_random", false), 0)
+  assert.equal(resolveKeyWeight({ id: 12, weight: 7 }, "weighted_random", false), 7)
+})
+
+test("an explicitly typed weight is never rewritten", () => {
+  // An explicit 0 means "do not route here" and must survive.
+  assert.equal(resolveKeyWeight({ weight: 0 }, "weighted_random", true), 0)
+  assert.equal(resolveKeyWeight({ weight: 5 }, "weighted_random", true), 5)
+  // A non-zero value is the admin's even without the touched flag.
+  assert.equal(resolveKeyWeight({ weight: 3 }, "weighted_random", false), 3)
+})
+
+test("non-weighted strategies submit exactly what the form holds", () => {
+  assert.equal(resolveKeyWeight({ weight: 0 }, "round_robin", false), 0)
+  assert.equal(resolveKeyWeight({ weight: 1 }, "round_robin", false), 1)
+  assert.equal(resolveKeyWeight({ weight: 0 }, "least_used", false), 0)
+})
+
+// Regression for issue #30: switching weighted -> non-weighted must not leave a
+// bumped weight behind. Resolution is pure, so a round trip is an identity.
+test("strategy round trip leaves no residual weight", () => {
+  const row = { weight: 0 }
+  const weighted = resolveKeyWeight(row, "weighted_round_robin", false)
+  assert.equal(weighted, 1, "weighted submit bumps the untouched default")
+
+  // The form state was never mutated, so coming back submits the original 0.
+  assert.equal(resolveKeyWeight(row, "round_robin", false), 0)
+  assert.equal(row.weight, 0, "resolution must not mutate the row")
+})
+
+// The submit boundary and the dirty check must agree: a pool whose resolved
+// weights differ from what was loaded has genuinely changed, and one whose
+// rows are untouched must stay out of the update body.
+test("resolution agrees with the untouched-pool dirty check", () => {
+  // Editing a stored pool: rows carry ids, so resolution is an identity and an
+  // untouched pool stays clean under either strategy.
+  const stored = [{ id: 1, weight: 0 }, { id: 2, weight: 0 }]
+  for (const strategy of ["round_robin", "weighted_round_robin"]) {
+    const resolved = stored.map((r) => resolveKeyWeight(r, strategy, false))
+    assert.deepEqual(resolved, [0, 0], `${strategy}: stored weights are never bumped`)
+  }
+
+  // A new row is the only case resolution changes, and adding a row already
+  // makes the pool dirty by length, so the two signals cannot disagree.
+  assert.equal(resolveKeyWeight({ weight: 0 }, "weighted_round_robin", false), 1)
 })
