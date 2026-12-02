@@ -168,3 +168,58 @@ VALUES ($1, $2, '', $3, 0, 1)`, channelID, k.position, k.enc)
 		`SELECT api_key_enc FROM channels WHERE id = $1`, channelID).Scan(&restored))
 	assert.Equal(t, []byte{0x01}, restored, "the down migration must keep the first key of the pool")
 }
+
+// TestMigration0007_BackfillsManualReasonAndDropsDuplicateIndex covers the
+// provenance column: unknown history must not grant automatic recovery, and the
+// index that duplicated the unique constraint must be gone.
+func TestMigration0007_BackfillsManualReasonAndDropsDuplicateIndex(t *testing.T) {
+	ctx := context.Background()
+	db := newTestSchemaDB(t)
+	require.NoError(t, Migrate(ctx, db, withoutMigration(t,
+		"0007_channel_disabled_reason.up.sql", "0007_channel_disabled_reason.down.sql")))
+
+	var ownerID int64
+	require.NoError(t, db.QueryRowContext(ctx, `
+INSERT INTO users (oidc_issuer, oidc_subject, email, name, role, status)
+VALUES ('http://idp.example.com', 'm7', 'm7@example.com', 'm7', 1, 1) RETURNING id`).Scan(&ownerID))
+
+	for _, c := range []struct {
+		name   string
+		status int
+	}{{"m7-up", 1}, {"m7-down", 2}} {
+		_, err := db.ExecContext(ctx, `
+INSERT INTO channels (owner_id, name, type, base_url, models, status)
+VALUES ($1, $2, 'openai', 'https://up.example.com/v1', ARRAY['m'], $3)`, ownerID, c.name, c.status)
+		require.NoError(t, err)
+	}
+
+	up, err := fs.ReadFile(migrations.FS(), "0007_channel_disabled_reason.up.sql")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, string(up))
+	require.NoError(t, err)
+
+	var upReason, downReason *string
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT disabled_reason FROM channels WHERE name = 'm7-up'`).Scan(&upReason))
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT disabled_reason FROM channels WHERE name = 'm7-down'`).Scan(&downReason))
+	assert.Nil(t, upReason, "an enabled channel carries no reason")
+	require.NotNil(t, downReason)
+	assert.Equal(t, "manual", *downReason, "unknown provenance must not grant automatic recovery")
+
+	var dupIndex int
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FROM pg_indexes WHERE tablename = 'channel_keys' AND indexname = 'idx_channel_keys_channel'`).Scan(&dupIndex))
+	assert.Zero(t, dupIndex, "the index duplicated the unique constraint")
+
+	// The CHECK must reject a reason outside the allowlist.
+	_, err = db.ExecContext(ctx, `UPDATE channels SET disabled_reason = 'whatever' WHERE name = 'm7-up'`)
+	assert.Error(t, err)
+
+	down, err := fs.ReadFile(migrations.FS(), "0007_channel_disabled_reason.down.sql")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, string(down))
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, string(up))
+	require.NoError(t, err, "0007 must be re-appliable after a rollback")
+}

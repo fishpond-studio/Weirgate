@@ -23,13 +23,15 @@ type Record struct {
 	Priority     int64
 	Weight       int
 	Status       int
-	AutoDisable  AutoDisable
-	KeyPolicy    KeyPolicy
-	ProxyURLEnc  []byte // encrypted proxy URL; nil means direct
-	QuotaConfig  QuotaConfig
-	QuotaKeyEnc  []byte // encrypted custom quota credential; nil means unset
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
+	// DisabledReason is empty while the channel is enabled; see DisableReason*.
+	DisabledReason string
+	AutoDisable    AutoDisable
+	KeyPolicy      KeyPolicy
+	ProxyURLEnc    []byte // encrypted proxy URL; nil means direct
+	QuotaConfig    QuotaConfig
+	QuotaKeyEnc    []byte // encrypted custom quota credential; nil means unset
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 // KeyRecord is one stored upstream API key of a channel.

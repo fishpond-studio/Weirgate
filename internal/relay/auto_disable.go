@@ -11,7 +11,7 @@ import (
 
 // ChannelDisabler persists an auto-disable decision with an audit entry.
 type ChannelDisabler interface {
-	DisableChannel(ctx context.Context, id int64, audit channel.AuditEntry) (*channel.Record, error)
+	DisableChannel(ctx context.Context, id int64, reason string, audit channel.AuditEntry) (*channel.Record, error)
 	// DisableChannelKey takes one key out of rotation. It reports whether the
 	// channel went down with it because no usable key was left.
 	DisableChannelKey(ctx context.Context, channelID, keyID int64, cooldown time.Duration, audit channel.AuditEntry) (bool, error)
@@ -139,7 +139,7 @@ func (r *Relay) noteAutoDisable(ch *channel.Channel, statusCode int, endReason S
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, err := r.disabler.DisableChannel(ctx, ch.ID, channel.AuditEntry{
+		_, err := r.disabler.DisableChannel(ctx, ch.ID, channel.DisableReasonAuto, channel.AuditEntry{
 			Action: "channel.auto_disable",
 		})
 		if err != nil {

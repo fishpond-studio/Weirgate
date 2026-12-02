@@ -169,15 +169,42 @@ func TestKeyPicker_LeastUsedFollowsInFlightCount(t *testing.T) {
 	assert.Equal(t, 0, p.InFlight(ch.ID, 1))
 }
 
-func TestKeyPicker_LeastUsedBreaksTiesByWeight(t *testing.T) {
+func TestKeyPicker_LeastUsedRotatesWhenIdle(t *testing.T) {
 	t.Parallel()
 	p := NewKeyPicker()
-	ch := pool(KeyStrategyLeastUsed, 1, 50)
+	ch := pool(KeyStrategyLeastUsed, 0, 0, 0)
 	rng := rand.New(rand.NewSource(1))
 
-	key, ok := p.Pick(ch, rng)
-	require.True(t, ok)
-	assert.Equal(t, int64(2), key.ID, "equal load must prefer the heavier key")
+	// Sequential traffic: every attempt finishes before the next starts, so the
+	// whole pool sits at zero load. A fixed tie-break would send all of it to
+	// the first key and silently defeat the strategy.
+	counts := map[int64]int{}
+	for i := 0; i < 30; i++ {
+		key, ok := p.Pick(ch, rng)
+		require.True(t, ok)
+		counts[key.ID]++
+		p.Acquire(ch.ID, key.ID)
+		p.Release(ch.ID, key.ID)
+	}
+	assert.Equal(t, map[int64]int{1: 10, 2: 10, 3: 10}, counts)
+}
+
+func TestKeyPicker_LeastUsedTieBreaksByWeightProportionally(t *testing.T) {
+	t.Parallel()
+	p := NewKeyPicker()
+	ch := pool(KeyStrategyLeastUsed, 1, 9)
+	rng := rand.New(rand.NewSource(1))
+
+	counts := map[int64]int{}
+	for i := 0; i < 100; i++ {
+		key, ok := p.Pick(ch, rng)
+		require.True(t, ok)
+		counts[key.ID]++
+		p.Acquire(ch.ID, key.ID)
+		p.Release(ch.ID, key.ID)
+	}
+	assert.Equal(t, 10, counts[1], "weight still shapes the tie, proportionally")
+	assert.Equal(t, 90, counts[2])
 }
 
 func TestKeyPicker_CursorSurvivesPoolChanges(t *testing.T) {

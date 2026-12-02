@@ -155,7 +155,7 @@ func TestDisableChannel_SoftDeletes(t *testing.T) {
 
 	rec := createTestChannel(t, store, owner, "to-disable", []string{"gpt-4o"})
 
-	updated, err := store.DisableChannel(ctx, rec.ID, channel.AuditEntry{
+	updated, err := store.DisableChannel(ctx, rec.ID, channel.DisableReasonManual, channel.AuditEntry{
 		ActorUserID: owner, Action: "channel.delete",
 	})
 	require.NoError(t, err)

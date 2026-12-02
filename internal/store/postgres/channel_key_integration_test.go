@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"database/sql"
+	"strconv"
 	"testing"
 	"time"
 
@@ -393,4 +395,166 @@ func TestListChannelKeys_GroupsByChannel(t *testing.T) {
 	assert.Len(t, grouped[a.ID], 2)
 	assert.Len(t, grouped[b.ID], 1)
 	assert.Equal(t, []byte{3}, grouped[b.ID][0].KeyEncrypted)
+}
+
+// expireCooldown moves a key's cooldown into the past so the next reap sees it.
+func expireCooldown(t *testing.T, db *sql.DB, channelID int64) {
+	t.Helper()
+	_, err := db.ExecContext(context.Background(),
+		`UPDATE channel_keys SET disabled_until = now() - interval '1 second' WHERE channel_id = $1`, channelID)
+	require.NoError(t, err)
+}
+
+func enabledAbilityCount(t *testing.T, db *sql.DB, channelID int64) int {
+	t.Helper()
+	var n int
+	require.NoError(t, db.QueryRowContext(context.Background(),
+		`SELECT count(*) FROM abilities WHERE channel_id = $1 AND enabled`, channelID).Scan(&n))
+	return n
+}
+
+func TestReapExpiredKeys_RestoresExhaustedChannel(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	owner := seedUser(t, store)
+
+	rec := createPoolChannel(t, store, owner, "revive", []channel.KeyChange{{KeyEncrypted: []byte{1}}})
+	down, err := store.DisableChannelKey(ctx, rec.ID, rec.Keys[0].ID, 15*time.Minute,
+		channel.AuditEntry{Action: "channel_key.auto_disable"})
+	require.NoError(t, err)
+	require.True(t, down)
+
+	expireCooldown(t, db, rec.ID)
+	reaped, err := store.ReapExpiredKeys(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), reaped)
+
+	after, err := store.GetChannel(ctx, rec.ID)
+	require.NoError(t, err)
+	assert.Equal(t, channel.StatusEnabled, after.Status,
+		"a channel that went down only because its pool ran dry must come back with its keys")
+	assert.Empty(t, after.DisabledReason)
+	assert.Equal(t, 1, enabledAbilityCount(t, db, rec.ID), "abilities must be routable again")
+
+	var audits int
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FROM audit_logs WHERE action = 'channel.auto_enable' AND object_id = $1`,
+		strconv.FormatInt(rec.ID, 10)).Scan(&audits))
+	assert.Equal(t, 1, audits)
+}
+
+func TestReapExpiredKeys_LeavesManualDisableAlone(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	owner := seedUser(t, store)
+
+	rec := createPoolChannel(t, store, owner, "manual-off", []channel.KeyChange{{KeyEncrypted: []byte{1}}})
+	_, err := store.DisableChannelKey(ctx, rec.ID, rec.Keys[0].ID, 15*time.Minute,
+		channel.AuditEntry{Action: "channel_key.auto_disable"})
+	require.NoError(t, err)
+
+	// The admin turns the channel off by hand while its pool happens to be dry.
+	_, err = store.UpdateChannel(ctx, rec.ID, channel.UpdateParams{
+		Status: ptrInt(channel.StatusDisabled),
+		Audit:  channel.AuditEntry{ActorUserID: owner, Action: "channel.update"},
+	})
+	require.NoError(t, err)
+
+	expireCooldown(t, db, rec.ID)
+	_, err = store.ReapExpiredKeys(ctx)
+	require.NoError(t, err)
+
+	after, err := store.GetChannel(ctx, rec.ID)
+	require.NoError(t, err)
+	key, ok := after.KeyByID(rec.Keys[0].ID)
+	require.True(t, ok)
+	assert.Equal(t, channel.StatusEnabled, key.Status, "the key itself still returns to the pool")
+	assert.Equal(t, channel.StatusDisabled, after.Status,
+		"an admin-disabled channel must never resurrect itself")
+	assert.Equal(t, channel.DisableReasonManual, after.DisabledReason)
+	assert.Zero(t, enabledAbilityCount(t, db, rec.ID))
+}
+
+func TestReapExpiredKeys_LeavesChannelAutoDisableAlone(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	owner := seedUser(t, store)
+
+	rec := createPoolChannel(t, store, owner, "auto-off", []channel.KeyChange{{KeyEncrypted: []byte{1}}})
+	_, err := store.DisableChannelKey(ctx, rec.ID, rec.Keys[0].ID, 15*time.Minute,
+		channel.AuditEntry{Action: "channel_key.auto_disable"})
+	require.NoError(t, err)
+
+	// The channel-level policy then takes it down for its own reason.
+	_, err = store.DisableChannel(ctx, rec.ID, channel.DisableReasonAuto,
+		channel.AuditEntry{Action: "channel.auto_disable"})
+	require.NoError(t, err)
+
+	expireCooldown(t, db, rec.ID)
+	_, err = store.ReapExpiredKeys(ctx)
+	require.NoError(t, err)
+
+	after, err := store.GetChannel(ctx, rec.ID)
+	require.NoError(t, err)
+	assert.Equal(t, channel.StatusDisabled, after.Status,
+		"channel-level auto-disable keeps its manual-recovery semantics")
+	assert.Equal(t, channel.DisableReasonAuto, after.DisabledReason)
+}
+
+func TestReapExpiredKeys_ManualKeyEnableDoesNotRestoreChannel(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	owner := seedUser(t, store)
+
+	rec := createPoolChannel(t, store, owner, "manual-key", []channel.KeyChange{{KeyEncrypted: []byte{1}}})
+	_, err := store.DisableChannelKey(ctx, rec.ID, rec.Keys[0].ID, 15*time.Minute,
+		channel.AuditEntry{Action: "channel_key.auto_disable"})
+	require.NoError(t, err)
+
+	_, err = store.SetChannelKeyStatus(ctx, rec.ID, rec.Keys[0].ID, channel.StatusEnabled,
+		channel.AuditEntry{ActorUserID: owner, Action: "channel_key.enable"})
+	require.NoError(t, err)
+
+	// Nothing left to reap, so the channel must stay as the admin left it.
+	reaped, err := store.ReapExpiredKeys(ctx)
+	require.NoError(t, err)
+	assert.Zero(t, reaped)
+
+	after, err := store.GetChannel(ctx, rec.ID)
+	require.NoError(t, err)
+	assert.Equal(t, channel.StatusDisabled, after.Status,
+		"re-enabling a key by hand is not a channel recovery")
+}
+
+func TestReapExpiredKeys_HealthyChannelUntouched(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	owner := seedUser(t, store)
+
+	rec := createPoolChannel(t, store, owner, "healthy", []channel.KeyChange{
+		{KeyEncrypted: []byte{1}}, {KeyEncrypted: []byte{2}},
+	})
+	down, err := store.DisableChannelKey(ctx, rec.ID, rec.Keys[0].ID, 15*time.Minute,
+		channel.AuditEntry{Action: "channel_key.auto_disable"})
+	require.NoError(t, err)
+	require.False(t, down, "one key of two leaves the channel up")
+
+	expireCooldown(t, db, rec.ID)
+	reaped, err := store.ReapExpiredKeys(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), reaped)
+
+	after, err := store.GetChannel(ctx, rec.ID)
+	require.NoError(t, err)
+	assert.Equal(t, channel.StatusEnabled, after.Status)
+
+	var audits int
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FROM audit_logs WHERE action = 'channel.auto_enable'`).Scan(&audits))
+	assert.Zero(t, audits, "a channel that never went down needs no restoration entry")
 }

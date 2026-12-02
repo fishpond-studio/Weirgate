@@ -65,7 +65,7 @@ type recordingDisabler struct {
 	disable         func()
 }
 
-func (d *recordingDisabler) DisableChannel(_ context.Context, id int64, audit channel.AuditEntry) (*channel.Record, error) {
+func (d *recordingDisabler) DisableChannel(_ context.Context, id int64, _ string, audit channel.AuditEntry) (*channel.Record, error) {
 	d.mu.Lock()
 	d.ids = append(d.ids, id)
 	d.audits = append(d.audits, audit)

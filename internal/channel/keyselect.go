@@ -129,26 +129,36 @@ func (p *KeyPicker) pickWeightedRoundRobin(channelID int64, usable []Key) (Key, 
 	return usable[len(usable)-1], true
 }
 
-// pickLeastUsed takes the key with the fewest outstanding attempts, breaking
-// ties toward the heavier key and then the earlier one so the choice is
-// deterministic and weight still matters in this mode.
+// pickLeastUsed takes the key with the fewest outstanding attempts.
+//
+// Keys tied at the minimum load rotate instead of falling back to pool order:
+// an idle pool has every key at zero, so a fixed tie-break would send all
+// sequential traffic to the first key and silently defeat the strategy. Weight
+// still shapes the tie, proportionally, when it is set.
 func (p *KeyPicker) pickLeastUsed(channelID int64, usable []Key) Key {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	byKey := p.inflight[channelID]
-
-	best := 0
-	bestLoad := byKey[usable[0].ID]
+	minLoad := byKey[usable[0].ID]
 	for i := 1; i < len(usable); i++ {
-		load := byKey[usable[i].ID]
-		switch {
-		case load < bestLoad:
-			best, bestLoad = i, load
-		case load == bestLoad && usable[i].Weight > usable[best].Weight:
-			best = i
+		if load := byKey[usable[i].ID]; load < minLoad {
+			minLoad = load
 		}
 	}
-	return usable[best]
+	tied := make([]Key, 0, len(usable))
+	for _, k := range usable {
+		if byKey[k.ID] == minLoad {
+			tied = append(tied, k)
+		}
+	}
+	p.mu.Unlock()
+
+	if len(tied) == 1 {
+		return tied[0]
+	}
+	if k, ok := p.pickWeightedRoundRobin(channelID, tied); ok {
+		return k
+	}
+	return p.pickRoundRobin(channelID, tied)
 }
 
 // pickWeightedRandom samples an index proportionally to weight.

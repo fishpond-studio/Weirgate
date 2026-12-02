@@ -591,6 +591,7 @@ GET /api/channels?type=openai&model=gpt-4o&status=1&mine=1&page=1&page_size=50
 |---|---|
 | `name` / `type` / `models` / `priority` / `weight` / `status` / `health` / `base_url` / `model_mapping` / `quota_config` / `quota_key_configured` / `quota` | ✅ |
 | `key_policy` / `keys_enabled` | ✅（所有可见该渠道的用户均返回） |
+| `disabled_reason` | ✅（仅渠道停用时返回，取值 `manual` / `auto` / `keys_exhausted`；启用时**字段缺失**） |
 | `keys` | ✅（权限门 `canEditChannel` 与 `base_url` / `model_mapping` 一致；本节接口要求 admin，故实际仅 admin 可见。无权限时**字段缺失**，不是空数组） |
 | `keys[].key` / `api_key` / `quota_key` | ❌（永远不返回；`keys[].hint` 仅为末 4 位，`quota_key_configured` 仅表示是否已保存独立额度凭据） |
 
@@ -679,7 +680,7 @@ admin 添加渠道，渠道进入共享池。
 | `weighted_round_robin` | 加权轮询 | 按 `weight` 比例精确分配（游标在权重轴上推进，不是概率近似）；全部权重为 0 时退化为普通轮询 |
 | `random` | 随机 | 每次独立等概率抽取；无共享游标，多副本部署天然均衡 |
 | `weighted_random` | 加权随机 | 按 `weight` 概率抽取；全部权重为 0 时等概率 |
-| `least_used` | 最少并发 | 选在途请求数最少的密钥；并发数相同时优先权重高者，再按池内顺序。在途计数是**进程内**的，多副本部署时每个副本各自均衡 |
+| `least_used` | 最少并发 | 选在途请求数最少的密钥；**并列最小负载的密钥之间轮转**（权重非零时按权重比例轮转），不是固定取池内第一把——否则空闲池会把串行流量全部压给第一把密钥。在途计数是**进程内**的，多副本部署时每个副本各自均衡 |
 
 调度只在该渠道**启用中的密钥**之间进行；被自动摘除或人工停用的密钥不参与。轮询游标与在途计数都是进程内状态，重启后从零开始。`key_policy` 其余字段范围：`auto_disable.threshold` `[1, 1000]`；`auto_disable.status_codes` ≤50 项、每项 100–599；`auto_disable.keywords` ≤50 项、每项 1–128 非空白字符；`cooldown_minutes` `[0, 10080]`（7 天）。
 
@@ -692,9 +693,21 @@ admin 添加渠道，渠道进入共享池。
 
 两层的失败计数都按「连续」计：一次成功、一次不匹配条件的失败、一次触发、以及进程重启，都会清零。客户端主动断开（`end_reason=client_gone`，含传输层 499）**既不计入也不清零**任何一层的连续失败计数。密钥级默认状态码为 `[401, 403]`（凭据失效的典型信号），渠道级默认为空数组（不配置就不触发）。
 
-摘除后 `disabled_at` 记时间；`cooldown_minutes > 0` 时写 `disabled_until = 摘除时刻 + 冷却时长`，到期后由缓存重建循环（默认 30 秒一次）自动放回池中，因此**实际恢复时刻可能比 `disabled_until` 晚最多一个重建周期**。`cooldown_minutes = 0` 时 `disabled_until` 为 `null`，表示只能人工恢复。
+摘除后 `disabled_at` 记时间；`cooldown_minutes > 0` 时写 `disabled_until = 摘除时刻 + 冷却时长`，到期后由缓存重建循环（默认 30 秒一次）自动放回池中，因此**实际恢复时刻可能比 `disabled_until` 晚最多一个重建周期**；若该渠道是因全灭而停用，同一次回收会一并恢复渠道（见下方「全灭与恢复」）。回收是尽力而为的维护动作，其失败只记日志，不会阻塞路由缓存刷新。`cooldown_minutes = 0` 时 `disabled_until` 为 `null`，表示只能人工恢复。
 
-**特殊规则**：当一个渠道的最后一个可用密钥被摘除时，整个渠道会被连带停用（`status` 置 2、abilities 置 false），并额外写一条 `channel.auto_disable` 审计。人工重新启用某个密钥**不会**自动把渠道启用回来，渠道恢复必须是显式操作。
+**特殊规则（全灭与恢复）**：当一个渠道的最后一个可用密钥被摘除时（自动摘除或人工停用皆然），整个渠道会被连带停用（`status` 置 2、abilities 置 false），并额外写一条渠道审计。
+
+渠道停用时会记录 `disabled_reason`，取值三种，**只有 `keys_exhausted` 允许自动恢复**：
+
+| `disabled_reason` | 含义 | 冷却到期是否自动启用渠道 |
+| --- | --- | --- |
+| `keys_exhausted` | 仅因密钥池全灭而停用 | **是**——密钥归队的同一次回收里，渠道与 abilities 一并恢复，写 `channel.auto_enable` 审计 |
+| `manual` | 管理员手动停用（`PUT` 置 `status=2` 或 `DELETE`） | 否 |
+| `auto` | 渠道级自动禁用命中 | 否（沿用手动恢复语义） |
+
+因此「整池失效 + 配置了冷却」的渠道可以自愈，而管理员手动关掉的渠道永远不会自己开回来。原因显式落库而非按状态推断：管理员可能在一个密钥恰好全部禁用的渠道上手动停用，推断会误开。迁移 0007 把存量停用渠道回填为 `manual`（来源不明时不授予自动恢复）。
+
+人工重新启用某个密钥**不会**自动把渠道启用回来（该次回收没有密钥归队，不触发恢复），渠道恢复必须是显式操作。
 
 **创建成功后**：同一事务写 `channels` + `channel_keys` + `abilities` + `audit_logs`；提交后触发缓存重建。
 
@@ -1317,7 +1330,7 @@ GET /api/audit-logs?actor_user_id=1&object_type=channel&object_id=1&start=...&en
 
 返回管理操作记录（谁、何时、对什么、改前改后）。`before` / `after` 中的 `api_key` 等敏感字段已脱敏。
 
-`object_type` 取值含 `channel` 与 `channel_key`（后者的 `object_id` 为密钥 ID）。密钥级动作清单：`channel_key.auto_disable`（连续失败自动摘除，actor 为系统/NULL）、`channel_key.enable`、`channel_key.disable`（人工启停）；其 `before` / `after` 只有 `label`、`weight`、`status`、`disabled_at`、`disabled_until`，**绝不含密钥明文或密文**。渠道（`object_type=channel`）的审计视图另外新增 `key_policy`（策略名）、`key_auto_disable`（布尔）、`keys_total`、`keys_enabled` 四个字段。
+`object_type` 取值含 `channel` 与 `channel_key`（后者的 `object_id` 为密钥 ID）。密钥级动作清单：`channel_key.auto_disable`（连续失败自动摘除，actor 为系统/NULL）、`channel_key.enable`、`channel_key.disable`（人工启停）；渠道级另有 `channel.auto_enable`（冷却到期使全灭渠道自愈，actor 为系统/NULL）；其 `before` / `after` 只有 `label`、`weight`、`status`、`disabled_at`、`disabled_until`，**绝不含密钥明文或密文**。渠道（`object_type=channel`）的审计视图另外新增 `key_policy`（策略名）、`key_auto_disable`（布尔）、`keys_total`、`keys_enabled` 四个字段。
 
 ### 5.8 健康检查与指标
 
@@ -1451,4 +1464,5 @@ X-RateLimit-Reset: 1762300030
 | 2026-11-30 | 新增 `POST /v1/responses`（OpenAI Responses API）入口契约：字段映射、不支持项与忽略项、非流式响应、SSE 事件映射、`entry_protocol=openai_responses` |
 | 2026-11-30 | canon 新增 `reasoning_effort`：`/v1/chat/completions` 与 `/v1/responses`（`reasoning.effort`）均转发给 OpenAI 兼容上游，Claude / Gemini 上游忽略而不报错 |
 | 2026-11-30 | PR #23 评审修正：Responses id 始终为 `resp_*`（不转发 `chatcmpl-*`）；流式 `message_stop` 按停止原因渲染 `completed` / `incomplete` / `failed`；流式 usage 补报缓存读；`json_schema` 强制要求 `name` 与 `schema`；流式生命周期回显 `instructions` |
+| 2026-12-02 | 渠道停用原因与冷却自愈：迁移 0007 新增 `channels.disabled_reason`（`manual` / `auto` / `keys_exhausted`，存量停用回填 `manual`）并删除与唯一约束重复的 `idx_channel_keys_channel`；冷却到期回收密钥时，因全灭而停用的渠道连同 abilities 一并恢复并写 `channel.auto_enable` 审计，手动停用与渠道级自动禁用不受影响；`least_used` 并列最小负载改为轮转；视图新增 `disabled_reason` |
 | 2026-12-02 | 渠道密钥池：新增 `channel_keys` 表与迁移 0006（删除 `channels.api_key_enc`，存量单密钥迁为池内第一行）；`POST` / `PUT /api/channels` 请求体的 `api_key` 改为 `keys`（`PUT` 为全量同步，数组顺序即池内顺序）；渠道视图新增 `key_policy` / `keys_enabled`（所有人可见）与 `keys`（仅 owner 或 admin，`hint` 为末 4 位）；新增五种调度策略与密钥级自动摘除（无耗时条件、可选冷却、末位密钥被摘除时连带停用渠道）；新增 `POST /api/channels/:id/keys/:keyId/enable|disable`；三个带外探测接口新增可选 `key_id`；审计新增 `channel_key` 对象类型与三个动作 |

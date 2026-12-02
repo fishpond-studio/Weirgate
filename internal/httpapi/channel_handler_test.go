@@ -90,7 +90,7 @@ func (f *fakeChannels) UpdateChannel(_ context.Context, id int64, p channel.Upda
 	return rec, nil
 }
 
-func (f *fakeChannels) DisableChannel(_ context.Context, id int64, _ channel.AuditEntry) (*channel.Record, error) {
+func (f *fakeChannels) DisableChannel(_ context.Context, id int64, _ string, _ channel.AuditEntry) (*channel.Record, error) {
 	rec, ok := f.records[id]
 	if !ok {
 		return nil, channel.ErrNotFound

@@ -122,6 +122,13 @@ func (s *Store) UpdateChannel(ctx context.Context, id int64, p channel.UpdatePar
 	}
 	if p.Status != nil {
 		current.Status = *p.Status
+		// An admin flipping the switch owns the reason from here on: enabling
+		// clears it, disabling marks it manual so no cooldown can undo it.
+		if *p.Status == channel.StatusEnabled {
+			current.DisabledReason = ""
+		} else {
+			current.DisabledReason = channel.DisableReasonManual
+		}
 	}
 	if p.AutoDisable != nil {
 		current.AutoDisable = normalizeAutoDisable(*p.AutoDisable)
@@ -160,7 +167,8 @@ UPDATE channels SET
   auto_disable_status_codes = $12, auto_disable_keywords = $13,
   key_policy = $14, key_auto_disable_enabled = $15, key_auto_disable_threshold = $16,
   key_auto_disable_status_codes = $17, key_auto_disable_keywords = $18, key_cooldown_minutes = $19,
-  proxy_url_enc = $20, quota_config = $21, quota_key_enc = $22, updated_at = now()
+  proxy_url_enc = $20, quota_config = $21, quota_key_enc = $22,
+  disabled_reason = $23, updated_at = now()
 WHERE id = $1`,
 		id, current.Name, current.BaseURL, current.Models, mapping,
 		current.Priority, current.Weight, current.Status,
@@ -168,7 +176,7 @@ WHERE id = $1`,
 		current.AutoDisable.StatusCodes, current.AutoDisable.Keywords,
 		current.KeyPolicy.Strategy, current.KeyPolicy.AutoDisable.Enabled, current.KeyPolicy.AutoDisable.Threshold,
 		current.KeyPolicy.AutoDisable.StatusCodes, current.KeyPolicy.AutoDisable.Keywords, current.KeyPolicy.CooldownMinutes,
-		current.ProxyURLEnc, quotaConfig, current.QuotaKeyEnc)
+		current.ProxyURLEnc, quotaConfig, current.QuotaKeyEnc, nullText(current.DisabledReason))
 	if err != nil {
 		return nil, translateChannelErr(err)
 	}
@@ -205,7 +213,10 @@ WHERE id = $1`,
 }
 
 // DisableChannel soft-deletes a channel and disables its abilities.
-func (s *Store) DisableChannel(ctx context.Context, id int64, audit channel.AuditEntry) (*channel.Record, error) {
+//
+// reason records why it went down (see channel.DisableReason*); only
+// keys_exhausted lets a later cooldown bring the channel back.
+func (s *Store) DisableChannel(ctx context.Context, id int64, reason string, audit channel.AuditEntry) (*channel.Record, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("begin disable channel: %w", err)
@@ -219,7 +230,8 @@ func (s *Store) DisableChannel(ctx context.Context, id int64, audit channel.Audi
 	before := auditChannelView(*current)
 
 	_, err = tx.ExecContext(ctx, `
-UPDATE channels SET status = $2, updated_at = now() WHERE id = $1`, id, channel.StatusDisabled)
+UPDATE channels SET status = $2, disabled_reason = $3, updated_at = now() WHERE id = $1`,
+		id, channel.StatusDisabled, reason)
 	if err != nil {
 		return nil, fmt.Errorf("disable channel: %w", err)
 	}
@@ -229,6 +241,7 @@ UPDATE channels SET status = $2, updated_at = now() WHERE id = $1`, id, channel.
 	}
 
 	current.Status = channel.StatusDisabled
+	current.DisabledReason = reason
 
 	audit.ObjectType = "channel"
 	audit.ObjectID = fmt.Sprint(id)
@@ -327,6 +340,7 @@ SELECT c.id, c.owner_id, COALESCE(u.name, ''), c.name, c.type, c.base_url,
        c.key_policy, c.key_auto_disable_enabled, c.key_auto_disable_threshold,
        array_to_json(c.key_auto_disable_status_codes)::text, array_to_json(c.key_auto_disable_keywords)::text,
        c.key_cooldown_minutes,
+       c.disabled_reason,
        c.proxy_url_enc, c.quota_config, c.quota_key_enc
 FROM channels c
 LEFT JOIN users u ON u.id = c.owner_id`
@@ -385,6 +399,7 @@ func scanChannelRow(row scanner) (*channel.Record, error) {
 	var mapping []byte
 	var codesJSON, keywordsJSON, quotaConfig []byte
 	var keyCodesJSON, keyKeywordsJSON []byte
+	var disabledReason sql.NullString
 
 	err := row.Scan(&rec.ID, &rec.OwnerID, &rec.OwnerName, &rec.Name, &rec.Type, &rec.BaseURL,
 		&modelsJSON, &mapping, &rec.Priority, &rec.Weight, &rec.Status,
@@ -393,10 +408,11 @@ func scanChannelRow(row scanner) (*channel.Record, error) {
 		&codesJSON, &keywordsJSON,
 		&rec.KeyPolicy.Strategy, &rec.KeyPolicy.AutoDisable.Enabled, &rec.KeyPolicy.AutoDisable.Threshold,
 		&keyCodesJSON, &keyKeywordsJSON, &rec.KeyPolicy.CooldownMinutes,
-		&rec.ProxyURLEnc, &quotaConfig, &rec.QuotaKeyEnc)
+		&disabledReason, &rec.ProxyURLEnc, &quotaConfig, &rec.QuotaKeyEnc)
 	if err != nil {
 		return nil, fmt.Errorf("scan channel: %w", err)
 	}
+	rec.DisabledReason = disabledReason.String
 	if err := json.Unmarshal(modelsJSON, &rec.Models); err != nil {
 		return nil, fmt.Errorf("decode models: %w", err)
 	}
@@ -524,6 +540,15 @@ func nullJSON(v any, encoded []byte) any {
 		return nil
 	}
 	return encoded
+}
+
+// nullText maps the empty string to SQL NULL, which the disabled_reason CHECK
+// requires for "no reason" (an empty string is not one of the allowed values).
+func nullText(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
 }
 
 func marshalMapping(m map[string]string) ([]byte, error) {

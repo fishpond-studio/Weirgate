@@ -70,9 +70,12 @@ func (m *Manager) Age() time.Duration {
 // Rebuild loads routing data and swaps the snapshot atomically.
 func (m *Manager) Rebuild(ctx context.Context) error {
 	// Cooldown expiry is settled in the database so the snapshot, the panel and
-	// the audit trail all agree on which keys are back in rotation.
+	// the audit trail all agree on which keys are back in rotation. It is
+	// best-effort maintenance: a failure here must not stop routing data from
+	// refreshing, or a channel edit would not take effect until the write
+	// succeeds.
 	if reaped, err := m.store.ReapExpiredKeys(ctx); err != nil {
-		return m.fail(err)
+		m.logger.Error("channel key cooldown reap failed", "err", err)
 	} else if reaped > 0 {
 		m.logger.Info("channel keys returned to rotation after cooldown", "count", reaped)
 	}

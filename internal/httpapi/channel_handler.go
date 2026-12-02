@@ -23,7 +23,7 @@ import (
 type ChannelRepository interface {
 	CreateChannel(ctx context.Context, p channel.CreateParams) (*channel.Record, error)
 	UpdateChannel(ctx context.Context, id int64, p channel.UpdateParams) (*channel.Record, error)
-	DisableChannel(ctx context.Context, id int64, audit channel.AuditEntry) (*channel.Record, error)
+	DisableChannel(ctx context.Context, id int64, reason string, audit channel.AuditEntry) (*channel.Record, error)
 	GetChannel(ctx context.Context, id int64) (*channel.Record, error)
 	ListRecords(ctx context.Context, f channel.Filter) ([]*channel.Record, int64, error)
 	SetChannelKeyStatus(ctx context.Context, channelID, keyID int64, status int, audit channel.AuditEntry) (*channel.Record, error)
@@ -105,6 +105,7 @@ type channelView struct {
 	Priority           int64                 `json:"priority"`
 	Weight             int                   `json:"weight"`
 	Status             int                   `json:"status"`
+	DisabledReason     string                `json:"disabled_reason,omitempty"`
 	Health             string                `json:"health"`
 	CreatedAt          string                `json:"created_at"`
 	UpdatedAt          string                `json:"updated_at"`
@@ -152,6 +153,7 @@ func (h *ChannelHandler) newChannelView(rec *channel.Record, viewer *auth.User) 
 		Priority:           rec.Priority,
 		Weight:             rec.Weight,
 		Status:             rec.Status,
+		DisabledReason:     rec.DisabledReason,
 		Health:             "unknown",
 		CreatedAt:          rec.CreatedAt.UTC().Format(time.RFC3339),
 		UpdatedAt:          rec.UpdatedAt.UTC().Format(time.RFC3339),
@@ -584,7 +586,7 @@ func (h *ChannelHandler) remove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rec, err := h.Channels.DisableChannel(r.Context(), id, auditEntry(r, viewer, "channel.delete"))
+	rec, err := h.Channels.DisableChannel(r.Context(), id, channel.DisableReasonManual, auditEntry(r, viewer, "channel.delete"))
 	if errors.Is(err, channel.ErrNotFound) {
 		writeAdminError(w, http.StatusNotFound, "not_found", "channel not found")
 		return

@@ -33,6 +33,18 @@ const (
 	StatusDisabled = 2
 )
 
+// Why a channel is disabled, stored in channels.disabled_reason.
+//
+// Only DisableReasonKeysExhausted grants automatic recovery: when a cooldown
+// returns a key to the pool, a channel that went down solely because its pool
+// ran dry comes back with it. A channel an admin disabled by hand, or one the
+// channel-level auto-disable policy took down, stays down until an admin acts.
+const (
+	DisableReasonManual        = "manual"
+	DisableReasonAuto          = "auto"
+	DisableReasonKeysExhausted = "keys_exhausted"
+)
+
 // RuleType enumerates the supported rule kinds.
 type RuleType string
 

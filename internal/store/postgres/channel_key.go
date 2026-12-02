@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -101,22 +102,89 @@ func (s *Store) ListChannelKeys(ctx context.Context) (map[int64][]channel.KeyRec
 }
 
 // ReapExpiredKeys returns auto-disabled keys whose cooldown has elapsed to the
-// pool. The relay never resurrects a key in memory, so the database stays the
+// pool, and brings back any channel that went down only because its pool ran
+// dry. The relay never resurrects a key in memory, so the database stays the
 // single source of truth for what is in rotation.
+//
+// Only channels touched by this reap are considered, and only those whose
+// recorded reason is keys_exhausted: a channel an admin disabled by hand, or one
+// the channel-level policy took down, must never come back on its own. A key an
+// admin re-enabled by hand does not trigger this either, which keeps manual
+// channel recovery an explicit action.
 func (s *Store) ReapExpiredKeys(ctx context.Context) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `
-UPDATE channel_keys
-SET status = $1, disabled_at = NULL, disabled_until = NULL, updated_at = now()
-WHERE status = $2 AND disabled_until IS NOT NULL AND disabled_until <= now()`,
-		channel.StatusEnabled, channel.StatusDisabled)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin reap channel keys: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// One aggregated row instead of a cursor: the transaction has to be free for
+	// the channel restoration below, and TEXT[] cannot be scanned straight into
+	// []int64 through database/sql, so the ids come back as JSON like elsewhere
+	// in this package.
+	var reaped int64
+	var idsJSON []byte
+	err = tx.QueryRowContext(ctx, `
+WITH reaped AS (
+  UPDATE channel_keys
+  SET status = $1, disabled_at = NULL, disabled_until = NULL, updated_at = now()
+  WHERE status = $2 AND disabled_until IS NOT NULL AND disabled_until <= now()
+  RETURNING channel_id
+)
+SELECT count(*), COALESCE(array_to_json(array_agg(DISTINCT channel_id)), '[]')::text FROM reaped`,
+		channel.StatusEnabled, channel.StatusDisabled).Scan(&reaped, &idsJSON)
 	if err != nil {
 		return 0, fmt.Errorf("reap expired channel keys: %w", err)
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("count reaped channel keys: %w", err)
+	var touched []int64
+	if err := json.Unmarshal(idsJSON, &touched); err != nil {
+		return 0, fmt.Errorf("decode reaped channel ids: %w", err)
 	}
-	return n, nil
+
+	for _, id := range touched {
+		if err := s.restoreExhaustedChannel(ctx, tx, id); err != nil {
+			return 0, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit reap channel keys: %w", err)
+	}
+	return reaped, nil
+}
+
+// restoreExhaustedChannel re-enables a channel whose pool just recovered, along
+// with its abilities, and records the transition.
+func (s *Store) restoreExhaustedChannel(ctx context.Context, tx *sql.Tx, channelID int64) error {
+	current, err := loadChannelForUpdate(ctx, tx, channelID)
+	if err != nil {
+		return err
+	}
+	if current.Status != channel.StatusDisabled || current.DisabledReason != channel.DisableReasonKeysExhausted {
+		return nil
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE channels SET status = $2, disabled_reason = NULL, updated_at = now() WHERE id = $1`,
+		channelID, channel.StatusEnabled); err != nil {
+		return fmt.Errorf("restore exhausted channel: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE abilities SET enabled = true WHERE channel_id = $1`, channelID); err != nil {
+		return fmt.Errorf("restore abilities: %w", err)
+	}
+
+	updated, err := loadChannelForUpdate(ctx, tx, channelID)
+	if err != nil {
+		return err
+	}
+	return insertAudit(ctx, tx, channel.AuditEntry{
+		Action:     "channel.auto_enable",
+		ObjectType: "channel",
+		ObjectID:   fmt.Sprint(channelID),
+		Before:     auditChannelView(*current),
+		After:      auditChannelView(*updated),
+	})
 }
 
 // syncChannelKeys makes the stored pool match changes exactly.
@@ -237,8 +305,8 @@ WHERE id = $1 AND channel_id = $2`,
 	channelDisabled := remaining == 0
 	if channelDisabled {
 		if _, err := tx.ExecContext(ctx,
-			`UPDATE channels SET status = $2, updated_at = now() WHERE id = $1`,
-			channelID, channel.StatusDisabled); err != nil {
+			`UPDATE channels SET status = $2, disabled_reason = $3, updated_at = now() WHERE id = $1`,
+			channelID, channel.StatusDisabled, channel.DisableReasonKeysExhausted); err != nil {
 			return false, fmt.Errorf("disable exhausted channel: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx,
@@ -338,8 +406,8 @@ WHERE id = $1 AND channel_id = $2`,
 		channelDisabled = remaining == 0
 		if channelDisabled {
 			if _, err := tx.ExecContext(ctx,
-				`UPDATE channels SET status = $2, updated_at = now() WHERE id = $1`,
-				channelID, channel.StatusDisabled); err != nil {
+				`UPDATE channels SET status = $2, disabled_reason = $3, updated_at = now() WHERE id = $1`,
+				channelID, channel.StatusDisabled, channel.DisableReasonKeysExhausted); err != nil {
 				return nil, fmt.Errorf("disable exhausted channel: %w", err)
 			}
 			if _, err := tx.ExecContext(ctx,

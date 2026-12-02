@@ -45,7 +45,7 @@ func TestMigrate_IsIdempotent(t *testing.T) {
 	var count int
 	require.NoError(t, db.QueryRowContext(ctx,
 		`SELECT count(*) FROM schema_migrations`).Scan(&count))
-	assert.Equal(t, 6, count, "only the six up migrations should be recorded")
+	assert.Equal(t, 7, count, "only the seven up migrations should be recorded")
 }
 
 func TestUpsertOIDCUser(t *testing.T) {
