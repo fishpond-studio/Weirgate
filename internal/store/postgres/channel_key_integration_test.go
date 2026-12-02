@@ -336,6 +336,30 @@ func TestSetChannelKeyStatus_DoesNotReenableChannel(t *testing.T) {
 	assert.Nil(t, key.DisabledAt)
 	assert.Equal(t, channel.StatusDisabled, updated.Status,
 		"channel recovery stays an explicit admin action")
+	var enabledAbilities int
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FROM abilities WHERE channel_id = $1 AND enabled`, rec.ID).Scan(&enabledAbilities))
+	assert.Zero(t, enabledAbilities, "enabling a key must not re-enable the channel abilities")
+}
+
+func TestSetChannelKeyStatus_DisablingLastKeyDisablesChannelAndAbilities(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	owner := seedUser(t, store)
+	rec := createPoolChannel(t, store, owner, "manual-last-key", []channel.KeyChange{
+		{Label: "only", KeyEncrypted: []byte{1}},
+	})
+
+	updated, err := store.SetChannelKeyStatus(ctx, rec.ID, rec.Keys[0].ID, channel.StatusDisabled,
+		channel.AuditEntry{ActorUserID: owner, Action: "channel_key.disable"})
+	require.NoError(t, err)
+	assert.Equal(t, channel.StatusDisabled, updated.Status)
+
+	var enabledAbilities int
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FROM abilities WHERE channel_id = $1 AND enabled`, rec.ID).Scan(&enabledAbilities))
+	assert.Zero(t, enabledAbilities, "an exhausted channel must stop being scheduled")
 }
 
 func TestSetChannelKeyStatus_UnknownKey(t *testing.T) {

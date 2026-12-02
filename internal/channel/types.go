@@ -135,7 +135,7 @@ func (p KeyPolicy) Normalize() KeyPolicy {
 		p.AutoDisable.Threshold = 3
 	}
 	if p.AutoDisable.StatusCodes == nil {
-		p.AutoDisable.StatusCodes = []int{}
+		p.AutoDisable.StatusCodes = []int{401, 403}
 	}
 	if p.AutoDisable.Keywords == nil {
 		p.AutoDisable.Keywords = []string{}

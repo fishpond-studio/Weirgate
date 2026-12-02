@@ -1,6 +1,7 @@
 package channel
 
 import (
+	"encoding/json"
 	"math/rand"
 	"testing"
 
@@ -208,7 +209,17 @@ func TestKeyPolicy_NormalizeFillsDefaults(t *testing.T) {
 	assert.Equal(t, 3, KeyPolicy{}.Normalize().AutoDisable.Threshold)
 	assert.Equal(t, KeyStrategyRoundRobin, KeyPolicy{Strategy: "nonsense"}.Normalize().Strategy)
 	assert.Equal(t, 0, KeyPolicy{CooldownMinutes: -5}.Normalize().CooldownMinutes)
-	assert.Equal(t, []int{}, KeyPolicy{}.Normalize().AutoDisable.StatusCodes)
+	assert.Equal(t, []int{401, 403}, KeyPolicy{}.Normalize().AutoDisable.StatusCodes)
+}
+
+func TestKeyPolicy_NormalizeStatusCodeDefaultPreservesExplicitEmpty(t *testing.T) {
+	var omitted, empty KeyPolicy
+	require.NoError(t, json.Unmarshal([]byte(`{"auto_disable":{}}`), &omitted))
+	require.NoError(t, json.Unmarshal([]byte(`{"auto_disable":{"status_codes":[]}}`), &empty))
+
+	assert.Equal(t, []int{401, 403}, omitted.Normalize().AutoDisable.StatusCodes)
+	assert.Empty(t, empty.Normalize().AutoDisable.StatusCodes,
+		"an explicitly empty status list disables status-code matching")
 }
 
 func TestValidKeyStrategy(t *testing.T) {

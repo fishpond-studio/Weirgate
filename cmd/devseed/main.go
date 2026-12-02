@@ -70,11 +70,34 @@ RETURNING id`, userID).Scan(&channelID)
 		panic(err)
 	}
 
-	_, err = db.ExecContext(ctx, `
-INSERT INTO channel_keys (channel_id, position, label, key_enc, weight, status)
-VALUES ($1, 0, '', $2, 0, 1)
-ON CONFLICT (channel_id, position) DO UPDATE SET key_enc = EXCLUDED.key_enc, updated_at = now()`, channelID, encKey)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
+		panic(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var lockedChannelID int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM channels WHERE id = $1 FOR UPDATE`, channelID).Scan(&lockedChannelID); err != nil {
+		panic(err)
+	}
+	res, err := tx.ExecContext(ctx, `
+UPDATE channel_keys SET key_enc = $3, updated_at = now()
+WHERE channel_id = $1 AND position = $2`, channelID, 0, encKey)
+	if err != nil {
+		panic(err)
+	}
+	updated, err := res.RowsAffected()
+	if err != nil {
+		panic(err)
+	}
+	if updated == 0 {
+		if _, err := tx.ExecContext(ctx, `
+INSERT INTO channel_keys (channel_id, position, label, key_enc, weight, status)
+VALUES ($1, 0, '', $2, 0, 1)`, channelID, encKey); err != nil {
+			panic(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		panic(err)
 	}
 

@@ -327,6 +327,28 @@ WHERE id = $1 AND channel_id = $2`,
 		return nil, channel.ErrKeyNotFound
 	}
 
+	channelDisabled := false
+	if status == channel.StatusDisabled {
+		var remaining int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT count(*) FROM channel_keys WHERE channel_id = $1 AND status = $2`,
+			channelID, channel.StatusEnabled).Scan(&remaining); err != nil {
+			return nil, fmt.Errorf("count usable channel keys: %w", err)
+		}
+		channelDisabled = remaining == 0
+		if channelDisabled {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE channels SET status = $2, updated_at = now() WHERE id = $1`,
+				channelID, channel.StatusDisabled); err != nil {
+				return nil, fmt.Errorf("disable exhausted channel: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE abilities SET enabled = false WHERE channel_id = $1`, channelID); err != nil {
+				return nil, fmt.Errorf("disable abilities: %w", err)
+			}
+		}
+	}
+
 	updated, err := loadChannelForUpdate(ctx, tx, channelID)
 	if err != nil {
 		return nil, err
@@ -338,6 +360,17 @@ WHERE id = $1 AND channel_id = $2`,
 	audit.After = auditKeyView(afterKey(*updated, keyID))
 	if err := insertAudit(ctx, tx, audit); err != nil {
 		return nil, err
+	}
+	if channelDisabled {
+		channelAudit := audit
+		channelAudit.Action = "channel.disable"
+		channelAudit.ObjectType = "channel"
+		channelAudit.ObjectID = fmt.Sprint(channelID)
+		channelAudit.Before = auditChannelView(*current)
+		channelAudit.After = auditChannelView(*updated)
+		if err := insertAudit(ctx, tx, channelAudit); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit set channel key status: %w", err)
