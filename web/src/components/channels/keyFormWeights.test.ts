@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import test from "node:test"
+import { fileURLToPath } from "node:url"
 import { defaultKeyWeight, isWeightedStrategy, resolveKeyWeight } from "./keyFormWeights.ts"
 
 test("weighted strategies default to a positive weight", () => {
@@ -80,19 +82,25 @@ test("typing an explicit zero into a bumped row still submits zero", () => {
   assert.equal(resolveKeyWeight(typed, "weighted_round_robin", true), 0)
 })
 
-test("display and submit agree across a strategy round trip", () => {
-  // Whatever the box shows is what gets submitted, under either strategy.
-  const cases = [
-    { row: { weight: 0 }, touched: false },
-    { row: { weight: 0 }, touched: true },
-    { row: { weight: 5 }, touched: true },
-    { row: { id: 3, weight: 0 }, touched: false },
-  ]
-  for (const strategy of ["weighted_round_robin", "weighted_random", "round_robin", "least_used"]) {
-    for (const { row, touched } of cases) {
-      const displayed = resolveKeyWeight(row, strategy, touched)
-      const submitted = resolveKeyWeight(row, strategy, touched)
-      assert.equal(displayed, submitted, `${strategy}: display must equal submit`)
-    }
-  }
+// The bug this guards was not in resolveKeyWeight — that was always correct —
+// but in the component rendering the raw row.weight while the submit boundary
+// resolved it. A pure-function test cannot catch that, so assert on the actual
+// source: the weight input must render the resolved value. Reverting the input
+// to `row.weight` (the original regression) fails this. A full render test needs
+// jsdom/testing-library, which the web workspace deliberately does not add
+// (see #37); this is the dependency-free equivalent.
+test("the weight input renders the resolved weight, not the raw row value", () => {
+  const source = readFileSync(
+    fileURLToPath(new URL("./ChannelFormDialog.tsx", import.meta.url)),
+    "utf8",
+  )
+  // Anchor to the key-weight field so another <Input type="number"> cannot be
+  // matched by accident.
+  const inputBlock = /权重（0–1000）[\s\S]*?value=\{([^}]*)\}/.exec(source)
+  assert.ok(inputBlock, "the key weight field must exist")
+  assert.match(
+    inputBlock[1],
+    /resolveKeyWeight\(/,
+    "the weight input must render resolveKeyWeight(...), so display matches submit",
+  )
 })
