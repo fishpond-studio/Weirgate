@@ -13,10 +13,15 @@ import (
 type Store interface {
 	// ListChannels returns every channel, including disabled ones.
 	ListChannels(ctx context.Context) ([]*Channel, error)
+	// ListChannelKeys returns stored keys grouped by channel ID, in pool order.
+	ListChannelKeys(ctx context.Context) (map[int64][]KeyRecord, error)
 	// ListEnabledAbilities returns channel ID -> enabled public model names.
 	ListEnabledAbilities(ctx context.Context) (map[int64][]string, error)
 	// ListEnabledRules returns enabled rules grouped by channel ID.
 	ListEnabledRules(ctx context.Context) (map[int64][]Rule, error)
+	// ReapExpiredKeys re-enables auto-disabled keys whose cooldown has elapsed
+	// and reports how many it restored.
+	ReapExpiredKeys(ctx context.Context) (int64, error)
 }
 
 // Decrypter decrypts a stored channel key.
@@ -64,7 +69,20 @@ func (m *Manager) Age() time.Duration {
 
 // Rebuild loads routing data and swaps the snapshot atomically.
 func (m *Manager) Rebuild(ctx context.Context) error {
+	// Cooldown expiry is settled in the database so the snapshot, the panel and
+	// the audit trail all agree on which keys are back in rotation.
+	if reaped, err := m.store.ReapExpiredKeys(ctx); err != nil {
+		return m.fail(err)
+	} else if reaped > 0 {
+		m.logger.Info("channel keys returned to rotation after cooldown", "count", reaped)
+	}
+
 	channels, err := m.store.ListChannels(ctx)
+	if err != nil {
+		return m.fail(err)
+	}
+
+	storedKeys, err := m.store.ListChannelKeys(ctx)
 	if err != nil {
 		return m.fail(err)
 	}
@@ -79,18 +97,16 @@ func (m *Manager) Rebuild(ctx context.Context) error {
 		return m.fail(err)
 	}
 
-	// Only channels that are enabled and decryptable can be routed to.
+	// Only channels that are enabled and hold at least one decryptable key can
+	// be routed to.
 	routable := make([]*Channel, 0, len(channels))
 	for _, ch := range channels {
 		if ch.Status != StatusEnabled {
 			continue
 		}
-		key, err := m.cipher.Decrypt(ch.KeyEncrypted)
-		if err != nil {
-			m.logger.Error("decrypt channel key failed", "channel_id", ch.ID, "err", err)
+		if !m.decryptKeys(ch, storedKeys[ch.ID]) {
 			continue
 		}
-		ch.APIKey = key
 		if len(ch.ProxyURLEnc) > 0 {
 			proxyURL, err := m.cipher.Decrypt(ch.ProxyURLEnc)
 			if err != nil {
@@ -109,6 +125,37 @@ func (m *Manager) Rebuild(ctx context.Context) error {
 	m.lastErr = nil
 	m.mu.Unlock()
 	return nil
+}
+
+// decryptKeys fills in the plaintext secrets of ch.Keys and reports whether any
+// key survived.
+//
+// A key that fails to decrypt is dropped rather than taking the whole channel
+// down: the remaining keys still serve traffic, and the panel keeps showing the
+// broken one so an admin can replace it.
+func (m *Manager) decryptKeys(ch *Channel, stored []KeyRecord) bool {
+	byID := make(map[int64][]byte, len(stored))
+	for _, k := range stored {
+		byID[k.ID] = k.KeyEncrypted
+	}
+
+	kept := ch.Keys[:0]
+	for _, k := range ch.Keys {
+		enc, ok := byID[k.ID]
+		if !ok {
+			m.logger.Error("channel key vanished from the store", "channel_id", ch.ID, "key_id", k.ID)
+			continue
+		}
+		secret, err := m.cipher.Decrypt(enc)
+		if err != nil {
+			m.logger.Error("decrypt channel key failed", "channel_id", ch.ID, "key_id", k.ID, "err", err)
+			continue
+		}
+		k.Secret = secret
+		kept = append(kept, k)
+	}
+	ch.Keys = kept
+	return len(kept) > 0
 }
 
 // LastError returns the error from the most recent failed rebuild, if any.

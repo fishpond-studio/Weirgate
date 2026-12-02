@@ -19,6 +19,7 @@ type refreshChannelQuotasRequest struct {
 
 type testChannelQuotaRequest struct {
 	ChannelID   int64               `json:"channel_id"`
+	KeyID       int64               `json:"key_id"`
 	BaseURL     string              `json:"base_url"`
 	APIKey      string              `json:"api_key"`
 	ProxyURL    string              `json:"proxy_url"`
@@ -79,7 +80,7 @@ func (h *ChannelHandler) refreshQuota(w http.ResponseWriter, r *http.Request) {
 		writeAdminOK(w, channelquota.Unsupported())
 		return
 	}
-	ch, failure := h.resolveQuotaChannel(rec)
+	ch, failure := h.resolveQuotaChannel(rec, 0)
 	if failure != nil {
 		writeAdminOK(w, *failure)
 		return
@@ -134,7 +135,7 @@ func (h *ChannelHandler) refreshQuotas(w http.ResponseWriter, r *http.Request) {
 			preparedByID[id] = prepared{failure: &snapshot}
 			continue
 		}
-		ch, failure := h.resolveQuotaChannel(rec)
+		ch, failure := h.resolveQuotaChannel(rec, 0)
 		preparedByID[id] = prepared{channel: ch, failure: failure}
 	}
 
@@ -229,6 +230,12 @@ func (h *ChannelHandler) testQuota(w http.ResponseWriter, r *http.Request) {
 			writeAdminError(w, http.StatusNotFound, "not_found", "channel not found")
 			return
 		}
+		if req.KeyID != 0 {
+			if _, ok := rec.KeyByID(req.KeyID); !ok {
+				writeAdminError(w, http.StatusBadRequest, "invalid_request", "key_id does not belong to this channel")
+				return
+			}
+		}
 		copyRecord := *rec
 		copyRecord.QuotaConfig = config
 		hasStoredKey = len(rec.QuotaKeyEnc) > 0
@@ -236,7 +243,7 @@ func (h *ChannelHandler) testQuota(w http.ResponseWriter, r *http.Request) {
 			copyRecord.BaseURL = req.BaseURL
 		}
 		if req.APIKey != "" {
-			copyRecord.KeyEncrypted = nil
+			copyRecord.Keys = nil
 		}
 		if req.QuotaKey != "" {
 			copyRecord.QuotaKeyEnc = nil
@@ -245,7 +252,7 @@ func (h *ChannelHandler) testQuota(w http.ResponseWriter, r *http.Request) {
 			copyRecord.ProxyURLEnc = nil
 		}
 		var failure *channelquota.Snapshot
-		ch, failure = h.resolveQuotaChannel(&copyRecord)
+		ch, failure = h.resolveQuotaChannel(&copyRecord, req.KeyID)
 		if failure != nil {
 			writeAdminOK(w, *failure)
 			return
@@ -262,7 +269,7 @@ func (h *ChannelHandler) testQuota(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.APIKey != "" {
-		ch.APIKey = req.APIKey
+		ch.Keys = []channel.Key{{Secret: req.APIKey, Status: channel.StatusEnabled}}
 	}
 	if req.QuotaKey != "" {
 		ch.QuotaKey = req.QuotaKey
@@ -287,25 +294,27 @@ func (h *ChannelHandler) testQuota(w http.ResponseWriter, r *http.Request) {
 	writeAdminOK(w, h.Quota.Probe(ctx, ch))
 }
 
-func (h *ChannelHandler) resolveQuotaChannel(rec *channel.Record) (*channel.Channel, *channelquota.Snapshot) {
+func (h *ChannelHandler) resolveQuotaChannel(rec *channel.Record, keyID int64) (*channel.Channel, *channelquota.Snapshot) {
 	ch := rec.AsChannel()
+	// keyID is validated against the untouched record, so a miss here only
+	// means an explicit api_key replaced the stored pool.
+	key, _ := probeKey(rec, keyID)
 	needsAPIKey := quotaNeedsChannelKey(ch.QuotaConfig)
 	needsQuotaKey := quotaNeedsQuotaKey(ch.QuotaConfig)
-	needsDecrypt := (needsAPIKey && len(rec.KeyEncrypted) > 0) ||
+	needsDecrypt := (needsAPIKey && len(key.KeyEncrypted) > 0) ||
 		(needsQuotaKey && len(rec.QuotaKeyEnc) > 0) || len(rec.ProxyURLEnc) > 0
 	if needsDecrypt && h.Decrypter == nil {
 		snapshot := channelquota.Failure("configuration_error", "渠道凭据解密服务未配置")
 		return nil, &snapshot
 	}
-	if needsAPIKey && len(rec.KeyEncrypted) > 0 {
-		apiKey, err := h.Decrypter.Decrypt(rec.KeyEncrypted)
+	if needsAPIKey && len(key.KeyEncrypted) > 0 {
+		apiKey, err := h.Decrypter.Decrypt(key.KeyEncrypted)
 		if err != nil {
 			snapshot := channelquota.Failure("configuration_error", "渠道 API Key 解密失败")
 			return nil, &snapshot
 		}
-		ch.APIKey = apiKey
+		ch.Keys = []channel.Key{{ID: key.ID, Secret: apiKey, Status: channel.StatusEnabled}}
 	}
-	ch.KeyEncrypted = nil
 	if needsQuotaKey {
 		if len(rec.QuotaKeyEnc) > 0 {
 			quotaKey, err := h.Decrypter.Decrypt(rec.QuotaKeyEnc)

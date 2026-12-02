@@ -117,7 +117,7 @@ func TestTransientTest_ProbesUnsavedConfig(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.True(t, gjson.Get(rec.Body.String(), "data.ok").Bool())
 	require.NotNil(t, tester.lastChannel)
-	assert.Equal(t, "sk-test-12345678", tester.lastChannel.APIKey)
+	assert.Equal(t, "sk-test-12345678", tester.lastChannel.PrimaryKey())
 	assert.Equal(t, channel.ProtocolOpenAI, tester.lastChannel.Type)
 
 	rec = probeRequest(t, router, sid, csrf, "/api/channels/test",
@@ -177,7 +177,7 @@ func TestFetchModels_ResolvesStoredProxyAndKey(t *testing.T) {
 	proxyEnc, _ := roundTripCipher{}.Encrypt(proxySrv.URL)
 	rec, err := store.CreateChannel(context.Background(), channel.CreateParams{
 		OwnerID: 1, Name: "stored-proxy", Type: "openai", BaseURL: "http://up.example.com/v1",
-		KeyEncrypted: keyEnc, Models: []string{"m"},
+		Keys: []channel.KeyChange{{KeyEncrypted: keyEnc}}, Models: []string{"m"},
 		Status: channel.StatusEnabled, ProxyURLEnc: proxyEnc,
 	})
 	require.NoError(t, err)
@@ -207,7 +207,7 @@ func TestChannelConnectivityTest_ResolvesStoredProxy(t *testing.T) {
 	require.NoError(t, err)
 	rec, err := store.CreateChannel(context.Background(), channel.CreateParams{
 		OwnerID: 1, Name: "stored-proxy", Type: "openai", BaseURL: "http://up.example.com/v1",
-		KeyEncrypted: keyEnc, Models: []string{"m"},
+		Keys: []channel.KeyChange{{KeyEncrypted: keyEnc}}, Models: []string{"m"},
 		Status: channel.StatusEnabled, ProxyURLEnc: proxyEnc,
 	})
 	require.NoError(t, err)
@@ -218,7 +218,7 @@ func TestChannelConnectivityTest_ResolvesStoredProxy(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
 	require.NotNil(t, tester.lastChannel)
-	assert.Equal(t, "sk-stored-12345678", tester.lastChannel.APIKey)
+	assert.Equal(t, "sk-stored-12345678", tester.lastChannel.PrimaryKey())
 	assert.Equal(t, "http://proxy.example.com:8080", tester.lastChannel.ProxyURL,
 		"connectivity tests must route through the saved proxy")
 }

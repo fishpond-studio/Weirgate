@@ -62,10 +62,18 @@ RETURNING id`, userID, hash).Scan(&tokenID)
 
 	var channelID int64
 	err = db.QueryRowContext(ctx, `
-INSERT INTO channels (owner_id, name, type, base_url, api_key_enc, models)
-VALUES ($1, 'dev-openai', 'openai', 'https://api.openai.com/v1', $2, ARRAY['gpt-4o','gpt-4o-mini'])
-ON CONFLICT (name) DO UPDATE SET api_key_enc = EXCLUDED.api_key_enc, updated_at = now()
-RETURNING id`, userID, encKey).Scan(&channelID)
+INSERT INTO channels (owner_id, name, type, base_url, models)
+VALUES ($1, 'dev-openai', 'openai', 'https://api.openai.com/v1', ARRAY['gpt-4o','gpt-4o-mini'])
+ON CONFLICT (name) DO UPDATE SET updated_at = now()
+RETURNING id`, userID).Scan(&channelID)
+	if err != nil {
+		panic(err)
+	}
+
+	_, err = db.ExecContext(ctx, `
+INSERT INTO channel_keys (channel_id, position, label, key_enc, weight, status)
+VALUES ($1, 0, '', $2, 0, 1)
+ON CONFLICT (channel_id, position) DO UPDATE SET key_enc = EXCLUDED.key_enc, updated_at = now()`, channelID, encKey)
 	if err != nil {
 		panic(err)
 	}

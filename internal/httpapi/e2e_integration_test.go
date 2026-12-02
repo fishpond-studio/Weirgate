@@ -137,14 +137,14 @@ func TestM3EndToEndWithPostgres(t *testing.T) {
 
 	_, err = store.CreateChannel(ctx, channel.CreateParams{
 		OwnerID: user.ID, Name: "e2e-oa", Type: "openai", BaseURL: oaSrv.URL + "/v1",
-		KeyEncrypted: encKey, Models: []string{"oa-model"}, Priority: 10, Status: channel.StatusEnabled,
+		Keys: []channel.KeyChange{{KeyEncrypted: encKey}}, Models: []string{"oa-model"}, Priority: 10, Status: channel.StatusEnabled,
 		Audit: channel.AuditEntry{ActorUserID: user.ID, Action: "channel.create"},
 	})
 	require.NoError(t, err)
 
 	clRec, err := store.CreateChannel(ctx, channel.CreateParams{
 		OwnerID: user.ID, Name: "e2e-cl", Type: "claude", BaseURL: clSrv.URL + "/v1",
-		KeyEncrypted: encKey, Models: []string{"cl-model"},
+		Keys: []channel.KeyChange{{KeyEncrypted: encKey}}, Models: []string{"cl-model"},
 		ModelMapping: map[string]string{"cl-model": "claude-sonnet-4-6"}, Priority: 10, Status: channel.StatusEnabled,
 		Audit: channel.AuditEntry{ActorUserID: user.ID, Action: "channel.create"},
 	})
@@ -152,7 +152,7 @@ func TestM3EndToEndWithPostgres(t *testing.T) {
 
 	_, err = store.CreateChannel(ctx, channel.CreateParams{
 		OwnerID: user.ID, Name: "e2e-gem", Type: "gemini", BaseURL: gemSrv.URL + "/v1beta",
-		KeyEncrypted: encKey, Models: []string{"gem-model", "gem-embed"},
+		Keys: []channel.KeyChange{{KeyEncrypted: encKey}}, Models: []string{"gem-model", "gem-embed"},
 		ModelMapping: map[string]string{"gem-model": "gemini-2.5-pro", "gem-embed": "text-embedding-004"}, Priority: 10, Status: channel.StatusEnabled,
 		Audit: channel.AuditEntry{ActorUserID: user.ID, Action: "channel.create"},
 	})

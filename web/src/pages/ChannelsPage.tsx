@@ -26,6 +26,9 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/DropdownMenu"
 import { Input } from "@/components/ui/Input"
@@ -47,12 +50,45 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/Table"
-import { deleteChannel, listChannels, refreshChannelQuotas } from "@/lib/api/channels"
-import type { Channel } from "@/lib/api/types"
+import {
+  deleteChannel,
+  disableChannelKey,
+  enableChannelKey,
+  listChannels,
+  refreshChannelQuotas,
+} from "@/lib/api/channels"
+import type { Channel, ChannelKey } from "@/lib/api/types"
 import { errorMessage, formatDateTime } from "@/lib/utils"
 
 const PAGE_SIZE = 20
 const ALL = "all"
+// Channels and keys share the same status encoding: 1 enabled, 2 disabled.
+const STATUS_DISABLED = 2
+
+// Keys are only visible to the channel owner and admins; the count of enabled
+// keys is returned to everyone, so the pool summary degrades to that number.
+function keyPoolText(channel: Channel): string {
+  return channel.keys ? `${channel.keys_enabled}/${channel.keys.length}` : `启用 ${channel.keys_enabled}`
+}
+
+function disabledKeysOf(channel: Channel): ChannelKey[] {
+  return (channel.keys ?? []).filter((key) => key.status === STATUS_DISABLED)
+}
+
+// A key is identified by its label plus the last 4 chars of the secret; the
+// full secret is never returned by the API.
+function keyLabel(key: ChannelKey, index: number): string {
+  const label = key.label.trim() || `密钥 ${index + 1}`
+  return key.hint ? `${label} ····${key.hint}` : label
+}
+
+interface KeyStatusVariables {
+  id: number
+  keyId: number
+  enable: boolean
+  /** Channel status before the change, to tell whether the pool ran dry. */
+  channelStatus: number
+}
 
 export function ChannelsPage() {
   const queryClient = useQueryClient()
@@ -88,6 +124,28 @@ export function ChannelsPage() {
       void queryClient.invalidateQueries({ queryKey: ["channels"] })
       toast.success("渠道已删除")
       setDeleteTarget(null)
+    },
+    onError: (err) => toast.error(errorMessage(err)),
+  })
+
+  // Manual key recovery: an auto-disabled key is put back into rotation here,
+  // never by saving the channel form. Taking the last usable key out disables
+  // the whole channel, which the returned view tells us about.
+  const keyStatus = useMutation({
+    mutationFn: ({ id, keyId, enable }: KeyStatusVariables) =>
+      enable ? enableChannelKey(id, keyId) : disableChannelKey(id, keyId),
+    onSuccess: (updated, variables) => {
+      void queryClient.invalidateQueries({ queryKey: ["channels"] })
+      if (!variables.enable && variables.channelStatus === 1 && updated.status === STATUS_DISABLED) {
+        toast.success("密钥已摘除；池内已无可用密钥，渠道一并停用")
+        return
+      }
+      if (variables.enable && updated.status === STATUS_DISABLED) {
+        // Re-enabling a key never re-enables a channel that ran out of keys.
+        toast.success("密钥已启用；渠道仍处于停用状态，需单独重新启用")
+        return
+      }
+      toast.success(variables.enable ? "密钥已启用" : "密钥已摘除")
     },
     onError: (err) => toast.error(errorMessage(err)),
   })
@@ -250,6 +308,7 @@ export function ChannelsPage() {
                     <TableHead>模型</TableHead>
                     <TableHead>优先级</TableHead>
                     <TableHead>权重</TableHead>
+                    <TableHead>密钥</TableHead>
                     <TableHead>状态</TableHead>
                     <TableHead>健康</TableHead>
                     <TableHead>额度</TableHead>
@@ -272,6 +331,16 @@ export function ChannelsPage() {
                       </TableCell>
                       <TableCell>{ch.priority}</TableCell>
                       <TableCell>{ch.weight}</TableCell>
+                      <TableCell>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="text-xs text-muted-foreground">{keyPoolText(ch)}</span>
+                          {disabledKeysOf(ch).length > 0 && (
+                            <Badge variant="outline" className="border-destructive/40 text-destructive">
+                              {disabledKeysOf(ch).length} 个密钥已摘除
+                            </Badge>
+                          )}
+                        </div>
+                      </TableCell>
                       <TableCell>
                         <Badge variant={ch.status === 1 ? "secondary" : "outline"}>
                           {ch.status === 1 ? "启用" : "停用"}
@@ -299,6 +368,34 @@ export function ChannelsPage() {
                               <DropdownMenuItem onClick={() => setFormTarget({ channel: ch })}>
                                 编辑
                               </DropdownMenuItem>
+                              {(ch.keys?.length ?? 0) > 0 && (
+                                <DropdownMenuSub>
+                                  <DropdownMenuSubTrigger>密钥启停</DropdownMenuSubTrigger>
+                                  <DropdownMenuSubContent className="max-h-72 overflow-y-auto">
+                                    {(ch.keys ?? []).map((key, index) => {
+                                      const enable = key.status === STATUS_DISABLED
+                                      return (
+                                        <DropdownMenuItem
+                                          key={key.id}
+                                          disabled={keyStatus.isPending}
+                                          onClick={() =>
+                                            keyStatus.mutate({
+                                              id: ch.id,
+                                              keyId: key.id,
+                                              enable,
+                                              channelStatus: ch.status,
+                                            })
+                                          }
+                                        >
+                                          <span className="truncate">
+                                            {enable ? "启用" : "摘除"} {keyLabel(key, index)}
+                                          </span>
+                                        </DropdownMenuItem>
+                                      )
+                                    })}
+                                  </DropdownMenuSubContent>
+                                </DropdownMenuSub>
+                              )}
                               <DropdownMenuItem onClick={() => setRulesTarget(ch)}>
                                 调度规则
                               </DropdownMenuItem>

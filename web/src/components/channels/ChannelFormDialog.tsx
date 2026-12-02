@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { Braces, Plus, RefreshCw, Trash2, WandSparkles } from "lucide-react"
+import { ArrowDown, ArrowUp, Braces, Plus, RefreshCw, Trash2, WandSparkles } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/Button"
 import {
@@ -34,8 +34,12 @@ import {
 } from "@/lib/api/channels"
 import type {
   Channel,
+  ChannelKey,
+  ChannelKeyInput,
   ChannelTestResult,
   ChannelType,
+  KeyPolicy,
+  KeyStrategy,
   QuotaAuthSource,
   QuotaConfig,
   QuotaConfigItem,
@@ -48,7 +52,7 @@ import {
   QUOTA_SCRIPT_TEMPLATES,
   quotaScriptProblems,
 } from "@/lib/quotaScript"
-import { cn, errorMessage } from "@/lib/utils"
+import { cn, errorMessage, formatDateTime } from "@/lib/utils"
 
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const QUOTA_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
@@ -62,6 +66,101 @@ const FORBIDDEN_QUOTA_HEADERS = new Set([
   "transfer-encoding",
   "connection",
 ])
+
+interface KeyForm {
+  /** Local identity for list rendering; never submitted. */
+  uid: number
+  /** Stored key id; absent marks a row that inserts a new key on save. */
+  id?: number
+  label: string
+  /** Empty on an existing row means "keep the stored secret". */
+  key: string
+  weight: number
+  /** Last 4 chars of the stored secret, for telling rows apart. */
+  hint: string
+  /** 1 enabled / 2 disabled; display only, the form never submits it. */
+  status: number
+  disabled_until: string | null
+}
+
+const MAX_KEYS = 64
+const MAX_KEY_LABEL = 128
+const KEY_STATUS_DISABLED = 2
+
+let keyRowSeq = 0
+
+function nextKeyRowUid(): number {
+  keyRowSeq += 1
+  return keyRowSeq
+}
+
+function emptyKeyForm(): KeyForm {
+  return {
+    uid: nextKeyRowUid(),
+    label: "",
+    key: "",
+    weight: 0,
+    hint: "",
+    status: 1,
+    disabled_until: null,
+  }
+}
+
+function keyFormsOf(stored: ChannelKey[] | undefined): KeyForm[] {
+  return stored?.length
+    ? stored.map((k) => ({
+        uid: nextKeyRowUid(),
+        id: k.id,
+        label: k.label,
+        key: "",
+        weight: k.weight,
+        hint: k.hint,
+        status: k.status,
+        disabled_until: k.disabled_until,
+      }))
+    : [emptyKeyForm()]
+}
+
+// Structural comparison against the snapshot the form was initialized with, so
+// an untouched pool is omitted from the update body instead of being rewritten.
+// Display-only fields (hint, status) are deliberately ignored.
+function sameKeyForms(a: KeyForm[], b: KeyForm[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((row, index) => {
+      const other = b[index]
+      return (
+        row.id === other.id &&
+        row.label === other.label &&
+        row.key === other.key &&
+        row.weight === other.weight
+      )
+    })
+  )
+}
+
+function keyInputsOf(rows: KeyForm[]): ChannelKeyInput[] {
+  return rows.map((row) => ({
+    ...(row.id !== undefined ? { id: row.id } : {}),
+    label: row.label.trim(),
+    key: row.key.trim(),
+    weight: row.weight,
+  }))
+}
+
+/** Fills policy defaults; the key-level status codes differ from the channel-level ones. */
+function defaultKeyPolicy(policy: KeyPolicy | undefined): KeyPolicy {
+  return {
+    strategy: policy?.strategy ?? "round_robin",
+    auto_disable: {
+      enabled: policy?.auto_disable?.enabled ?? false,
+      threshold: policy?.auto_disable?.threshold ?? 3,
+      status_codes: policy?.auto_disable?.status_codes ?? [401, 403],
+      keywords: policy?.auto_disable?.keywords ?? [],
+    },
+    cooldown_minutes: policy?.cooldown_minutes ?? 0,
+  }
+}
 
 interface QuotaItemForm {
   key: string
@@ -173,6 +272,16 @@ const PROTOCOLS: { value: ChannelType; label: string; desc: string; urlHint: str
   },
 ]
 
+const KEY_STRATEGIES: { value: KeyStrategy; label: string; desc: string }[] = [
+  { value: "round_robin", label: "轮询", desc: "按列表顺序依次分发请求" },
+  { value: "weighted_round_robin", label: "加权轮询", desc: "按权重比例轮转，权重越高分到的请求越多" },
+  { value: "random", label: "随机", desc: "在可用密钥中随机选择" },
+  { value: "weighted_random", label: "加权随机", desc: "按权重比例随机选择" },
+  { value: "least_used", label: "最少并发", desc: "优先选择在途请求最少的密钥" },
+]
+
+const WEIGHTED_STRATEGIES: KeyStrategy[] = ["weighted_round_robin", "weighted_random"]
+
 function parseModels(text: string): string[] {
   return [...new Set(text.split(/[\n,]/).map((s) => s.trim()).filter(Boolean))]
 }
@@ -213,7 +322,10 @@ export function ChannelFormDialog({
   const [name, setName] = useState(channel?.name ?? "")
   const [type, setType] = useState<ChannelType>(channel?.type ?? "openai")
   const [baseURL, setBaseURL] = useState(channel?.base_url ?? "")
-  const [apiKey, setAPIKey] = useState("")
+  // Key pool: one row per upstream key, in rotation order. When editing, rows
+  // start with an empty secret, which means "keep the stored one".
+  const [keyRows, setKeyRows] = useState<KeyForm[]>(() => keyFormsOf(channel?.keys))
+  const [initialKeyRows] = useState<KeyForm[]>(() => keyFormsOf(channel?.keys))
   const [modelsText, setModelsText] = useState(channel?.models.join("\n") ?? "")
   const [mappingText, setMappingText] = useState(mappingToText(channel?.model_mapping))
   const [priority, setPriority] = useState(String(channel?.priority ?? 0))
@@ -227,6 +339,14 @@ export function ChannelFormDialog({
   const [adLatency, setAdLatency] = useState(String(ad?.latency_seconds ?? 0))
   const [adCodes, setAdCodes] = useState((ad?.status_codes ?? []).join(", "))
   const [adKeywords, setAdKeywords] = useState((ad?.keywords ?? []).join("\n"))
+
+  const kp = defaultKeyPolicy(channel?.key_policy)
+  const [keyStrategy, setKeyStrategy] = useState<KeyStrategy>(kp.strategy)
+  const [keyAdEnabled, setKeyAdEnabled] = useState(kp.auto_disable.enabled)
+  const [keyAdThreshold, setKeyAdThreshold] = useState(String(kp.auto_disable.threshold))
+  const [keyAdCodes, setKeyAdCodes] = useState(kp.auto_disable.status_codes.join(", "))
+  const [keyAdKeywords, setKeyAdKeywords] = useState(kp.auto_disable.keywords.join("\n"))
+  const [keyCooldown, setKeyCooldown] = useState(String(kp.cooldown_minutes))
 
   const [proxyEnabled, setProxyEnabled] = useState(channel?.proxy_configured ?? false)
   const [proxyText, setProxyText] = useState("")
@@ -274,13 +394,26 @@ export function ChannelFormDialog({
 
   const models = parseModels(modelsText)
   const protocol = PROTOCOLS.find((p) => p.value === type) ?? PROTOCOLS[0]
+  const strategy = KEY_STRATEGIES.find((s) => s.value === keyStrategy) ?? KEY_STRATEGIES[0]
+  const keysChanged = !sameKeyForms(initialKeyRows, keyRows)
+  const weightedStrategy = WEIGHTED_STRATEGIES.includes(keyStrategy)
+  // The draft probe endpoints still take a singular api_key: use the first
+  // filled row, and let channel_id fall back to the stored secret when empty.
+  const draftKey = keyRows.find((row) => row.key.trim() !== "")?.key.trim() ?? ""
+  // An enabled key policy without any condition never fires; channels created
+  // before this feature store an empty list, so surface that instead of hiding it.
+  const keyPolicyDraft = parseKeyPolicy()
+  const keyAdIdle =
+    keyAdEnabled &&
+    keyPolicyDraft.auto_disable.status_codes.length === 0 &&
+    keyPolicyDraft.auto_disable.keywords.length === 0
 
   const fetchModels = useMutation({
     mutationFn: () =>
       fetchUpstreamModels({
         type,
         base_url: baseURL.trim(),
-        api_key: apiKey,
+        api_key: draftKey,
         ...(editing ? { channel_id: channel.id } : {}),
         ...(proxyEnabled && proxyText.trim() !== "" ? { proxy_url: proxyText.trim() } : {}),
       }),
@@ -300,7 +433,7 @@ export function ChannelFormDialog({
       testTransientChannel({
         type,
         base_url: baseURL.trim(),
-        api_key: apiKey,
+        api_key: draftKey,
         model: testModel,
         ...(editing ? { channel_id: channel.id } : {}),
         ...(proxyEnabled && proxyText.trim() !== "" ? { proxy_url: proxyText.trim() } : {}),
@@ -320,7 +453,7 @@ export function ChannelFormDialog({
       testChannelQuota({
         ...(editing ? { channel_id: channel.id } : {}),
         base_url: baseURL.trim(),
-        ...(apiKey !== "" ? { api_key: apiKey } : {}),
+        ...(draftKey !== "" ? { api_key: draftKey } : {}),
         ...(proxyEnabled && proxyText.trim() !== "" ? { proxy_url: proxyText.trim() } : {}),
         ...(quotaEnabled && quotaKey !== "" ? { quota_key: quotaKey } : {}),
         quota_config: buildQuotaConfig(),
@@ -334,6 +467,35 @@ export function ChannelFormDialog({
       setQuotaTestError(errorMessage(err))
     },
   })
+
+  function updateKeyRow(index: number, patch: Partial<KeyForm>) {
+    setKeyRows((current) =>
+      current.map((row, rowIndex) => (rowIndex === index ? { ...row, ...patch } : row)),
+    )
+  }
+
+  function addKeyRow() {
+    setKeyRows((current) => (current.length >= MAX_KEYS ? current : [...current, emptyKeyForm()]))
+  }
+
+  // The pool must never be empty: a channel without a key cannot be scheduled.
+  function removeKeyRow(index: number) {
+    setKeyRows((current) =>
+      current.length <= 1 ? current : current.filter((_, rowIndex) => rowIndex !== index),
+    )
+  }
+
+  // Row order is the round-robin order, so moving a row reorders the pool.
+  function moveKeyRow(index: number, offset: number) {
+    setKeyRows((current) => {
+      const target = index + offset
+      if (target < 0 || target >= current.length) return current
+      const next = [...current]
+      const [row] = next.splice(index, 1)
+      next.splice(target, 0, row)
+      return next
+    })
+  }
 
   function toggleModel(id: string) {
     const current = parseModels(modelsText)
@@ -360,6 +522,84 @@ export function ChannelFormDialog({
       status_codes: codes,
       keywords,
     }
+  }
+
+  function parseKeyPolicy(): KeyPolicy {
+    const codes = keyAdCodes
+      .split(/[,，\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map(Number)
+    const keywords = keyAdKeywords
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean)
+    return {
+      strategy: keyStrategy,
+      auto_disable: {
+        enabled: keyAdEnabled,
+        threshold: Number(keyAdThreshold),
+        status_codes: codes,
+        keywords,
+      },
+      cooldown_minutes: Number(keyCooldown),
+    }
+  }
+
+  // Key problems only matter for what is actually submitted: an untouched pool
+  // is left out of the update body, so there is nothing to validate.
+  function keyProblems(): string[] {
+    if (editing && !keysChanged) return []
+    const problems: string[] = []
+    if (keyRows.length === 0 || keyRows.length > MAX_KEYS) {
+      problems.push(`密钥数量须为 1–${MAX_KEYS} 个`)
+    }
+    const seen = new Set<string>()
+    for (const [index, row] of keyRows.entries()) {
+      const at = `第 ${index + 1} 个密钥`
+      const secret = row.key.trim()
+      if (secret === "") {
+        // A stored row keeps its secret; a new row without one cannot be created.
+        if (row.id === undefined) problems.push(`${at}须填写密钥，至少 8 个字符`)
+      } else if (secret.length < 8 || secret.length > 4096 || /[\r\n]/.test(secret)) {
+        problems.push(`${at}须为 8–4096 字符且不能包含换行`)
+      } else if (seen.has(secret)) {
+        problems.push(`${at}与列表中的其他密钥重复`)
+      } else {
+        seen.add(secret)
+      }
+      const label = row.label.trim()
+      if (label.length > MAX_KEY_LABEL) {
+        problems.push(`${at}的标签不能超过 ${MAX_KEY_LABEL} 字符`)
+      }
+      if (/[\r\n]/.test(row.label)) problems.push(`${at}的标签不能包含换行`)
+      if (!Number.isInteger(row.weight) || row.weight < 0 || row.weight > 1000) {
+        problems.push(`${at}的权重须为 0–1000 的整数`)
+      }
+    }
+    return problems
+  }
+
+  function keyPolicyProblems(): string[] {
+    const policy = parseKeyPolicy()
+    const problems: string[] = []
+    const { threshold, status_codes: codes, keywords } = policy.auto_disable
+    if (!Number.isInteger(threshold) || threshold < 1 || threshold > 1000) {
+      problems.push("密钥摘除阈值须为 1–1000 的整数")
+    }
+    if (codes.length > 50) problems.push("密钥摘除状态码最多 50 个")
+    if (codes.some((c) => !Number.isInteger(c) || c < 100 || c > 599)) {
+      problems.push("密钥摘除状态码须为 100–599 的整数")
+    }
+    if (keywords.length > 50) problems.push("密钥摘除关键字最多 50 条")
+    if (keywords.some((k) => k.length > 128)) {
+      problems.push("密钥摘除关键字单条不能超过 128 字符")
+    }
+    const cooldown = policy.cooldown_minutes
+    if (!Number.isInteger(cooldown) || cooldown < 0 || cooldown > 10080) {
+      problems.push("密钥冷却时长须为 0–10080 分钟的整数")
+    }
+    return problems
   }
 
   function buildQuotaConfig(): QuotaConfig {
@@ -530,6 +770,7 @@ export function ChannelFormDialog({
         weight: Number(weight),
         status: enabled ? 1 : 2,
         auto_disable: parseAutoDisable(),
+        key_policy: parseKeyPolicy(),
         quota_config: buildQuotaConfig(),
         ...(quotaEnabled && quotaKey !== "" ? { quota_key: quotaKey } : {}),
         ...(proxyRemove
@@ -543,10 +784,11 @@ export function ChannelFormDialog({
       if (editing) {
         return updateChannel(channel.id, {
           ...common,
-          ...(apiKey !== "" ? { api_key: apiKey } : {}),
+          // keys is a full sync, so an untouched pool is left out entirely.
+          ...(keysChanged ? { keys: keyInputsOf(keyRows) } : {}),
         })
       }
-      return createChannel({ ...common, type, api_key: apiKey })
+      return createChannel({ ...common, type, keys: keyInputsOf(keyRows) })
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["channels"] })
@@ -564,8 +806,8 @@ export function ChannelFormDialog({
     if (!/^https?:\/\/.+/.test(baseURL.trim())) {
       problems.push("Base URL 须以 http:// 或 https:// 开头")
     }
-    if (!editing && apiKey.length < 8) problems.push("API Key 至少 8 个字符")
-    if (editing && apiKey !== "" && apiKey.length < 8) problems.push("API Key 至少 8 个字符")
+    problems.push(...keyProblems())
+    problems.push(...keyPolicyProblems())
     const parsed = parseModels(modelsText)
     if (parsed.length === 0) problems.push("模型列表不能为空")
     if (parsed.some((m) => m.length > 255)) problems.push("单个模型名不能超过 255 字符")
@@ -575,21 +817,21 @@ export function ChannelFormDialog({
       problems.push(errorMessage(err))
     }
     const w = Number(weight)
-    if (!Number.isInteger(w) || w < 0 || w > 1000) problems.push("权重须为 0–1000 的整数")
+    if (!Number.isInteger(w) || w < 0 || w > 1000) problems.push("渠道权重须为 0–1000 的整数")
     const p = Number(priority)
     if (!Number.isInteger(p) || p < 0) problems.push("优先级须为非负整数")
     const auto = parseAutoDisable()
     if (!Number.isInteger(auto.threshold) || auto.threshold < 1 || auto.threshold > 1000) {
-      problems.push("自动禁用阈值须为 1–1000 的整数")
+      problems.push("渠道自动禁用阈值须为 1–1000 的整数")
     }
     if (Number.isNaN(auto.latency_seconds) || auto.latency_seconds < 0 || auto.latency_seconds > 3600) {
       problems.push("耗时阈值须为 0–3600 秒（0 表示不检查）")
     }
     if (auto.status_codes.some((c) => !Number.isInteger(c) || c < 100 || c > 599)) {
-      problems.push("状态码须为 100–599 的整数")
+      problems.push("渠道自动禁用状态码须为 100–599 的整数")
     }
     if (auto.keywords.some((k) => k.length > 128)) {
-      problems.push("关键字单条不能超过 128 字符")
+      problems.push("渠道自动禁用关键字单条不能超过 128 字符")
     }
     if (
       proxyEnabled &&
@@ -620,7 +862,7 @@ export function ChannelFormDialog({
         <DialogHeader>
           <DialogTitle>{editing ? `编辑渠道 · ${channel.name}` : "新建渠道"}</DialogTitle>
           <DialogDescription>
-            {editing ? "API Key 留空表示保持不变。" : "配置上游协议、地址与可用模型。"}
+            {editing ? "密钥留空表示保持原有密钥不变。" : "配置上游协议、地址与可用模型。"}
           </DialogDescription>
         </DialogHeader>
         <form
@@ -677,15 +919,143 @@ export function ChannelFormDialog({
               需包含版本前缀（如 /v1），网关将在此基础上拼接接口路径。
             </p>
           </div>
-          <div className="space-y-1.5">
-            <Label>API Key</Label>
-            <Input
-              type="password"
-              autoComplete="new-password"
-              placeholder={editing ? "留空保持不变" : "上游密钥"}
-              value={apiKey}
-              onChange={(e) => setAPIKey(e.target.value)}
-            />
+          <div className="space-y-3 rounded-md border p-3">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <Label>密钥</Label>
+                <p className="text-xs text-muted-foreground">
+                  一个渠道可挂载多个上游密钥，请求按调度策略在密钥池中分配；列表顺序即轮询顺序。
+                </p>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={keyRows.length >= MAX_KEYS}
+                onClick={addKeyRow}
+              >
+                <Plus />
+                添加
+              </Button>
+            </div>
+            {editing && (
+              <p className="text-xs text-muted-foreground">
+                密钥留空表示保持原有密钥不变；移除某一行即在保存时删除该密钥，保存后密钥池至少保留一个密钥。
+              </p>
+            )}
+            {keyRows.map((row, index) => (
+              <div key={row.uid} className="space-y-3 rounded-md border bg-muted/20 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs font-medium">密钥 {index + 1}</p>
+                  <div className="flex items-center gap-0.5">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      aria-label={`上移密钥 ${index + 1}`}
+                      disabled={index === 0}
+                      onClick={() => moveKeyRow(index, -1)}
+                    >
+                      <ArrowUp />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      aria-label={`下移密钥 ${index + 1}`}
+                      disabled={index === keyRows.length - 1}
+                      onClick={() => moveKeyRow(index, 1)}
+                    >
+                      <ArrowDown />
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      aria-label={`删除密钥 ${index + 1}`}
+                      disabled={keyRows.length <= 1}
+                      onClick={() => removeKeyRow(index)}
+                    >
+                      <Trash2 />
+                    </Button>
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-xs">上游密钥</Label>
+                  <Input
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder={row.id === undefined ? "至少 8 个字符" : "留空保持不变"}
+                    value={row.key}
+                    onChange={(e) => updateKeyRow(index, { key: e.target.value })}
+                  />
+                  {row.hint !== "" && (
+                    <p className="text-xs text-muted-foreground">已保存 ····{row.hint}</p>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">标签（可选）</Label>
+                    <Input
+                      placeholder="主账号"
+                      value={row.label}
+                      onChange={(e) => updateKeyRow(index, { label: e.target.value })}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">权重（0–1000）</Label>
+                    <Input
+                      type="number"
+                      min="0"
+                      max="1000"
+                      value={row.weight}
+                      onChange={(e) => {
+                        const next = Number(e.target.value)
+                        updateKeyRow(index, { weight: Number.isFinite(next) ? next : 0 })
+                      }}
+                    />
+                    {weightedStrategy && (
+                      <p className="text-xs text-muted-foreground">权重为 0 时按等权处理。</p>
+                    )}
+                  </div>
+                </div>
+                {row.status === KEY_STATUS_DISABLED && (
+                  <p className="text-xs text-destructive">
+                    该密钥已被摘除，
+                    {row.disabled_until
+                      ? `冷却至 ${formatDateTime(row.disabled_until)} 后自动恢复`
+                      : "需在渠道列表中手动启用"}
+                    ；保存表单不会改变其状态。
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+
+          <div className="space-y-1.5 rounded-md border p-3">
+            <Label>密钥调度</Label>
+            <p className="text-xs text-muted-foreground">
+              请求在密钥池内的分配方式；已摘除的密钥不参与调度。
+            </p>
+            <Select
+              value={keyStrategy}
+              onValueChange={(v) => setKeyStrategy(v as KeyStrategy)}
+            >
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {KEY_STRATEGIES.map((s) => (
+                  <SelectItem key={s.value} value={s.value}>
+                    {s.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <p className="text-xs text-muted-foreground">
+              {strategy.desc}
+              {weightedStrategy ? "；权重为 0 的密钥按等权处理。" : "。"}
+            </p>
           </div>
 
           <div className="space-y-1.5">
@@ -704,7 +1074,7 @@ export function ChannelFormDialog({
             </div>
             {editing && (
               <p className="text-xs text-muted-foreground">
-                编辑态获取模型与测活使用已保存的密钥/代理，无需重新填写。
+                编辑态获取模型与测活优先使用新填写的密钥，未填写时回退到已保存的密钥（取池中第一个可用密钥）与代理。
               </p>
             )}
             <Textarea
@@ -740,6 +1110,9 @@ export function ChannelFormDialog({
           {!editing && (
             <div className="space-y-1.5 rounded-md border p-3">
               <Label>创建前测活（可选）</Label>
+              <p className="text-xs text-muted-foreground">
+                使用密钥池中第一个已填写的密钥发起一次真实请求。
+              </p>
               <div className="flex items-center gap-2">
                 <Select
                   value={testModel}
@@ -768,7 +1141,7 @@ export function ChannelFormDialog({
                   disabled={
                     probe.isPending ||
                     testModel === "" ||
-                    apiKey.length < 8 ||
+                    draftKey.length < 8 ||
                     !/^https?:\/\/.+/.test(baseURL.trim())
                   }
                   onClick={() => probe.mutate()}
@@ -872,9 +1245,9 @@ export function ChannelFormDialog({
           <div className="space-y-3 rounded-md border p-3">
             <div className="flex items-center justify-between">
               <div>
-                <Label>自动禁用</Label>
+                <Label>渠道自动禁用</Label>
                 <p className="text-xs text-muted-foreground">
-                  连续命中条件 N 次后停用渠道，需手动重新启用
+                  连续命中条件 N 次后停用整个渠道，池内所有密钥一并停止服务，需手动重新启用。
                 </p>
               </div>
               <Switch checked={adEnabled} onCheckedChange={setAdEnabled} />
@@ -919,6 +1292,68 @@ export function ChannelFormDialog({
                     onChange={(e) => setAdKeywords(e.target.value)}
                   />
                 </div>
+              </div>
+            )}
+          </div>
+          <div className="space-y-3 rounded-md border p-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <Label>密钥自动摘除</Label>
+                <p className="text-xs text-muted-foreground">
+                  连续命中条件 N 次后仅将该密钥移出密钥池，其余密钥继续提供服务；与渠道自动禁用相互独立，池中密钥全部摘除时渠道停用。
+                </p>
+              </div>
+              <Switch checked={keyAdEnabled} onCheckedChange={setKeyAdEnabled} />
+            </div>
+            {keyAdEnabled && (
+              <div className="space-y-3">
+                {keyAdIdle && (
+                  <p className="text-xs text-destructive">
+                    尚未配置状态码或错误关键字，自动摘除不会触发。
+                  </p>
+                )}
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">连续失败次数</Label>
+                    <Input
+                      type="number"
+                      value={keyAdThreshold}
+                      onChange={(e) => setKeyAdThreshold(e.target.value)}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-xs">冷却时长（分钟，0 为需人工启用）</Label>
+                    <Input
+                      type="number"
+                      min="0"
+                      max="10080"
+                      value={keyCooldown}
+                      onChange={(e) => setKeyCooldown(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-xs">状态码（逗号分隔，如 401, 403）</Label>
+                  <Input
+                    placeholder="401, 403"
+                    value={keyAdCodes}
+                    onChange={(e) => setKeyAdCodes(e.target.value)}
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <Label className="text-xs">
+                    错误关键字（每行一条，不区分大小写，命中即计入）
+                  </Label>
+                  <Textarea
+                    rows={2}
+                    placeholder={"invalid_api_key\ninsufficient_quota"}
+                    value={keyAdKeywords}
+                    onChange={(e) => setKeyAdKeywords(e.target.value)}
+                  />
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  被摘除的密钥在冷却期满后自动恢复；冷却时长为 0 时须在渠道列表中手动启用。
+                </p>
               </div>
             )}
           </div>
@@ -1017,7 +1452,7 @@ export function ChannelFormDialog({
                       )}
                       {QUOTA_SCRIPT_TEMPLATES.find((entry) => entry.id === quotaTemplate)?.category === "official" && (
                         <p className="text-xs text-muted-foreground">
-                          官方模板固定请求官方额度域名，只复用当前渠道 API Key，不使用 OAuth 或浏览器 Cookie。
+                          官方模板固定请求官方额度域名，只复用当前渠道密钥，不使用 OAuth 或浏览器 Cookie。
                         </p>
                       )}
                     </div>
@@ -1034,7 +1469,7 @@ export function ChannelFormDialog({
                         <SelectTrigger><SelectValue /></SelectTrigger>
                         <SelectContent>
                           <SelectItem value="none">无鉴权</SelectItem>
-                          <SelectItem value="channel_key">复用渠道 API Key（{"{{apiKey}}" }）</SelectItem>
+                          <SelectItem value="channel_key">复用渠道密钥（{"{{apiKey}}" }）</SelectItem>
                           <SelectItem value="custom_key">独立加密 Key（{"{{quotaKey}}" }）</SelectItem>
                         </SelectContent>
                       </Select>
@@ -1136,7 +1571,7 @@ export function ChannelFormDialog({
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="none">无鉴权</SelectItem>
-                        <SelectItem value="channel_key">复用渠道 API Key</SelectItem>
+                        <SelectItem value="channel_key">复用渠道密钥</SelectItem>
                         <SelectItem value="custom_key">独立加密 Key</SelectItem>
                       </SelectContent>
                     </Select>

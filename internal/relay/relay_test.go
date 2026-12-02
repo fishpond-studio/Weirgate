@@ -154,17 +154,17 @@ func TestNonStreamCrossProtocolMatrix(t *testing.T) {
 	cache := buildTestCache(
 		&channel.Channel{
 			ID: 1, Name: "oa", Type: channel.ProtocolOpenAI, BaseURL: oaSrv.URL + "/v1",
-			APIKey: "oa-secret-key-1234567890", Models: []string{"gpt-4o"},
+			Keys: testKeys("oa-secret-key-1234567890"), Models: []string{"gpt-4o"},
 			ModelMapping: map[string]string{"gpt-4o": "gpt-4o-2024-08-06"}, Priority: 10, Status: 1,
 		},
 		&channel.Channel{
 			ID: 2, Name: "cl", Type: channel.ProtocolClaude, BaseURL: clSrv.URL + "/v1",
-			APIKey: "cl-secret-key-1234567890", Models: []string{"claude-alias"},
+			Keys: testKeys("cl-secret-key-1234567890"), Models: []string{"claude-alias"},
 			ModelMapping: map[string]string{"claude-alias": "claude-sonnet-4-6"}, Priority: 10, Status: 1,
 		},
 		&channel.Channel{
 			ID: 3, Name: "gem", Type: channel.ProtocolGemini, BaseURL: gemSrv.URL + "/v1beta",
-			APIKey: "gem-secret-key-1234567890", Models: []string{"gemini-alias"},
+			Keys: testKeys("gem-secret-key-1234567890"), Models: []string{"gemini-alias"},
 			ModelMapping: map[string]string{"gemini-alias": "gemini-2.5-pro"}, Priority: 10, Status: 1,
 		},
 	)
@@ -283,12 +283,12 @@ func TestEmbeddingsOpenAIAndGeminiAndSkipClaude(t *testing.T) {
 		// Priority 10 Claude channel cannot serve embeddings and must be skipped!
 		&channel.Channel{
 			ID: 1, Name: "cl-no-emb", Type: channel.ProtocolClaude, BaseURL: "https://unused.invalid/v1",
-			APIKey: "k", Models: []string{"emb-model", "claude-only"}, Priority: 10, Status: 1,
+			Keys: testKeys("k"), Models: []string{"emb-model", "claude-only"}, Priority: 10, Status: 1,
 		},
 		// Priority 5 Gemini channel serves embeddings!
 		&channel.Channel{
 			ID: 2, Name: "gem-emb", Type: channel.ProtocolGemini, BaseURL: gemEmbSrv.URL + "/v1beta",
-			APIKey: "gem-k", Models: []string{"emb-model"},
+			Keys: testKeys("gem-k"), Models: []string{"emb-model"},
 			ModelMapping: map[string]string{"emb-model": "text-embedding-004"}, Priority: 5, Status: 1,
 		},
 	)
@@ -422,14 +422,14 @@ func TestStreamScenarios_AllEndReasonsHugeChunkAndCrossProtocol(t *testing.T) {
 	t.Cleanup(idleSrv.Close)
 
 	cache := buildTestCache(
-		&channel.Channel{ID: 1, Type: channel.ProtocolOpenAI, BaseURL: oaStreamSrv.URL + "/v1", APIKey: "k", Models: []string{"oa-stream"}, Status: 1},
-		&channel.Channel{ID: 2, Type: channel.ProtocolOpenAI, BaseURL: incompleteSrv.URL + "/v1", APIKey: "k", Models: []string{"inc-stream"}, Status: 1},
-		&channel.Channel{ID: 3, Type: channel.ProtocolGemini, BaseURL: gemStreamSrv.URL + "/v1beta", APIKey: "k", Models: []string{"gem-stream"}, Status: 1},
-		&channel.Channel{ID: 4, Type: channel.ProtocolOpenAI, BaseURL: errStreamSrv.URL + "/v1", APIKey: "k", Models: []string{"err-stream"}, Status: 1},
-		&channel.Channel{ID: 5, Type: channel.ProtocolOpenAI, BaseURL: clientGoneSrv.URL + "/v1", APIKey: "k", Models: []string{"gone-stream"}, Status: 1},
-		&channel.Channel{ID: 6, Type: channel.ProtocolOpenAI, BaseURL: hugeSrv.URL + "/v1", APIKey: "k", Models: []string{"huge-stream"}, Status: 1},
-		&channel.Channel{ID: 7, Type: channel.ProtocolOpenAI, BaseURL: idleSrv.URL + "/v1", APIKey: "k", Models: []string{"idle-stream"}, Priority: 10, Status: 1},
-		&channel.Channel{ID: 8, Type: channel.ProtocolOpenAI, BaseURL: oaStreamSrv.URL + "/v1", APIKey: "k", Models: []string{"idle-stream"}, Priority: 5, Status: 1},
+		&channel.Channel{ID: 1, Type: channel.ProtocolOpenAI, BaseURL: oaStreamSrv.URL + "/v1", Keys: testKeys("k"), Models: []string{"oa-stream"}, Status: 1},
+		&channel.Channel{ID: 2, Type: channel.ProtocolOpenAI, BaseURL: incompleteSrv.URL + "/v1", Keys: testKeys("k"), Models: []string{"inc-stream"}, Status: 1},
+		&channel.Channel{ID: 3, Type: channel.ProtocolGemini, BaseURL: gemStreamSrv.URL + "/v1beta", Keys: testKeys("k"), Models: []string{"gem-stream"}, Status: 1},
+		&channel.Channel{ID: 4, Type: channel.ProtocolOpenAI, BaseURL: errStreamSrv.URL + "/v1", Keys: testKeys("k"), Models: []string{"err-stream"}, Status: 1},
+		&channel.Channel{ID: 5, Type: channel.ProtocolOpenAI, BaseURL: clientGoneSrv.URL + "/v1", Keys: testKeys("k"), Models: []string{"gone-stream"}, Status: 1},
+		&channel.Channel{ID: 6, Type: channel.ProtocolOpenAI, BaseURL: hugeSrv.URL + "/v1", Keys: testKeys("k"), Models: []string{"huge-stream"}, Status: 1},
+		&channel.Channel{ID: 7, Type: channel.ProtocolOpenAI, BaseURL: idleSrv.URL + "/v1", Keys: testKeys("k"), Models: []string{"idle-stream"}, Priority: 10, Status: 1},
+		&channel.Channel{ID: 8, Type: channel.ProtocolOpenAI, BaseURL: oaStreamSrv.URL + "/v1", Keys: testKeys("k"), Models: []string{"idle-stream"}, Priority: 5, Status: 1},
 	)
 
 	settings := config.DefaultSettings()
@@ -602,16 +602,16 @@ func TestRetryDegradationUpstream5xxRedactionAndRules(t *testing.T) {
 
 	cache := buildTestCache(
 		// Tier 0 (priority 20): skipped by rule -> must NOT burn retry budget!
-		&channel.Channel{ID: 1, Type: channel.ProtocolOpenAI, BaseURL: bad500.URL + "/v1", APIKey: "k", Models: []string{"m-retry"}, Priority: 20, Status: 1},
+		&channel.Channel{ID: 1, Type: channel.ProtocolOpenAI, BaseURL: bad500.URL + "/v1", Keys: testKeys("k"), Models: []string{"m-retry"}, Priority: 20, Status: 1},
 		// Tier 1 (priority 10): fails with 500 -> burns 1 retry, degrades to Tier 2!
-		&channel.Channel{ID: 2, Type: channel.ProtocolOpenAI, BaseURL: bad500.URL + "/v1", APIKey: "k", Models: []string{"m-retry", "m-all-500"}, Priority: 10, Status: 1},
+		&channel.Channel{ID: 2, Type: channel.ProtocolOpenAI, BaseURL: bad500.URL + "/v1", Keys: testKeys("k"), Models: []string{"m-retry", "m-all-500"}, Priority: 10, Status: 1},
 		// Tier 2 (priority 5): succeeds!
-		&channel.Channel{ID: 3, Type: channel.ProtocolOpenAI, BaseURL: good200.URL + "/v1", APIKey: "k", Models: []string{"m-retry"}, Priority: 5, Status: 1},
+		&channel.Channel{ID: 3, Type: channel.ProtocolOpenAI, BaseURL: good200.URL + "/v1", Keys: testKeys("k"), Models: []string{"m-retry"}, Priority: 5, Status: 1},
 		// 400 channel: must not retry Tier 2!
-		&channel.Channel{ID: 4, Type: channel.ProtocolOpenAI, BaseURL: bad400.URL + "/v1", APIKey: "k", Models: []string{"m-400"}, Priority: 10, Status: 1},
-		&channel.Channel{ID: 5, Type: channel.ProtocolOpenAI, BaseURL: good200.URL + "/v1", APIKey: "k", Models: []string{"m-400"}, Priority: 5, Status: 1},
+		&channel.Channel{ID: 4, Type: channel.ProtocolOpenAI, BaseURL: bad400.URL + "/v1", Keys: testKeys("k"), Models: []string{"m-400"}, Priority: 10, Status: 1},
+		&channel.Channel{ID: 5, Type: channel.ProtocolOpenAI, BaseURL: good200.URL + "/v1", Keys: testKeys("k"), Models: []string{"m-400"}, Priority: 5, Status: 1},
 		// Reject-only model
-		&channel.Channel{ID: 6, Type: channel.ProtocolOpenAI, BaseURL: good200.URL + "/v1", APIKey: "k", Models: []string{"m-reject"}, Priority: 10, Status: 1},
+		&channel.Channel{ID: 6, Type: channel.ProtocolOpenAI, BaseURL: good200.URL + "/v1", Keys: testKeys("k"), Models: []string{"m-reject"}, Priority: 10, Status: 1},
 	)
 
 	settings := config.DefaultSettings()
@@ -732,9 +732,9 @@ func TestClaudePassthroughStreamTimeoutRetryAndErrorPaths(t *testing.T) {
 	t.Cleanup(oaEmbSrv.Close)
 
 	cache := buildTestCache(
-		&channel.Channel{ID: 1, Type: channel.ProtocolOpenAI, BaseURL: slowSrv.URL + "/v1", APIKey: "k", Models: []string{"cl-fast"}, Priority: 10, Status: 1},
-		&channel.Channel{ID: 2, Type: channel.ProtocolClaude, BaseURL: clStreamSrv.URL + "/v1", APIKey: "k", Models: []string{"cl-fast"}, Priority: 5, Status: 1},
-		&channel.Channel{ID: 3, Type: channel.ProtocolOpenAI, BaseURL: oaEmbSrv.URL + "/v1", APIKey: "k", Models: []string{"oa-emb"}, Priority: 10, Status: 1},
+		&channel.Channel{ID: 1, Type: channel.ProtocolOpenAI, BaseURL: slowSrv.URL + "/v1", Keys: testKeys("k"), Models: []string{"cl-fast"}, Priority: 10, Status: 1},
+		&channel.Channel{ID: 2, Type: channel.ProtocolClaude, BaseURL: clStreamSrv.URL + "/v1", Keys: testKeys("k"), Models: []string{"cl-fast"}, Priority: 5, Status: 1},
+		&channel.Channel{ID: 3, Type: channel.ProtocolOpenAI, BaseURL: oaEmbSrv.URL + "/v1", Keys: testKeys("k"), Models: []string{"oa-emb"}, Priority: 10, Status: 1},
 	)
 
 	settings := config.DefaultSettings()
@@ -775,7 +775,7 @@ func TestClaudePassthroughStreamTimeoutRetryAndErrorPaths(t *testing.T) {
 	}`))
 	// Put only Claude channel in cache for seed test
 	clOnlyCache := buildTestCache(
-		&channel.Channel{ID: 2, Type: channel.ProtocolClaude, BaseURL: clStreamSrv.URL + "/v1", APIKey: "k", Models: []string{"cl-fast"}, Priority: 5, Status: 1},
+		&channel.Channel{ID: 2, Type: channel.ProtocolClaude, BaseURL: clStreamSrv.URL + "/v1", Keys: testKeys("k"), Models: []string{"cl-fast"}, Priority: 5, Status: 1},
 	)
 	rlyClOnly := New(Config{Cache: func() *channel.Cache { return clOnlyCache }})
 	rlyClOnly.ServeOpenAIChat(badSeedW, badSeedReq, CallerMeta{RequestID: "seed-400"})
@@ -804,7 +804,7 @@ func TestClaudePassthroughStreamTimeoutRetryAndErrorPaths(t *testing.T) {
 	assert.Contains(t, hw.Body.String(), "context too long")
 
 	// TestChannel failure branch
-	failCh := &channel.Channel{ID: 1, Type: channel.ProtocolOpenAI, BaseURL: slowSrv.URL + "/v1", APIKey: "k", Models: []string{"cl-fast"}}
+	failCh := &channel.Channel{ID: 1, Type: channel.ProtocolOpenAI, BaseURL: slowSrv.URL + "/v1", Keys: testKeys("k"), Models: []string{"cl-fast"}}
 	failRes := rly.TestChannel(context.Background(), failCh, "", "")
 	assert.False(t, failRes.OK)
 	assert.NotNil(t, failRes.Error)
@@ -900,7 +900,7 @@ func TestRound2_OutputBudgetSharedByAdmissionAndForwarding(t *testing.T) {
 
 	ch := &channel.Channel{
 		ID: 900, Type: channel.ProtocolClaude, BaseURL: srv.URL + "/v1",
-		APIKey: "k", Models: []string{"claude-alias"},
+		Keys: testKeys("k"), Models: []string{"claude-alias"},
 		ModelMapping: map[string]string{"claude-alias": "claude-sonnet-4-6"},
 		Priority:     10, Status: 1,
 	}
@@ -976,7 +976,7 @@ func TestRound3_OutputBudgetReachesAllUpstreams(t *testing.T) {
 				base = srv.URL + "/v1beta"
 			}
 			ch := &channel.Channel{
-				ID: 950, Type: tc.typ, BaseURL: base, APIKey: "k",
+				ID: 950, Type: tc.typ, BaseURL: base, Keys: testKeys("k"),
 				Models: tc.models, Priority: 10, Status: 1,
 			}
 			cache := buildTestCache(ch)

@@ -21,20 +21,29 @@ import (
 type fakeChannels struct {
 	records   map[int64]*channel.Record
 	nextID    int64
+	nextKeyID int64
 	createErr error
 }
 
 func newFakeChannels() *fakeChannels {
-	return &fakeChannels{records: map[int64]*channel.Record{}, nextID: 1}
+	return &fakeChannels{records: map[int64]*channel.Record{}, nextID: 1, nextKeyID: 1}
 }
 
 func (f *fakeChannels) CreateChannel(_ context.Context, p channel.CreateParams) (*channel.Record, error) {
 	if f.createErr != nil {
 		return nil, f.createErr
 	}
+	keys := make([]channel.KeyRecord, 0, len(p.Keys))
+	for i, k := range p.Keys {
+		keys = append(keys, channel.KeyRecord{
+			ID: f.nextKeyID, Position: i, Label: k.Label, KeyEncrypted: k.KeyEncrypted,
+			Weight: k.Weight, Status: channel.StatusEnabled,
+		})
+		f.nextKeyID++
+	}
 	rec := &channel.Record{
 		ID: f.nextID, OwnerID: p.OwnerID, OwnerName: "owner", Name: p.Name, Type: p.Type,
-		BaseURL: p.BaseURL, KeyEncrypted: p.KeyEncrypted, Models: p.Models, ModelMapping: p.ModelMapping,
+		BaseURL: p.BaseURL, Keys: keys, KeyPolicy: p.KeyPolicy, Models: p.Models, ModelMapping: p.ModelMapping,
 		Priority: p.Priority, Weight: p.Weight, Status: p.Status, AutoDisable: p.AutoDisable, ProxyURLEnc: p.ProxyURLEnc,
 		QuotaConfig: p.QuotaConfig, QuotaKeyEnc: p.QuotaKeyEnc,
 		CreatedAt: time.Now(), UpdatedAt: time.Now(),
@@ -87,6 +96,20 @@ func (f *fakeChannels) DisableChannel(_ context.Context, id int64, _ channel.Aud
 	}
 	rec.Status = channel.StatusDisabled
 	return rec, nil
+}
+
+func (f *fakeChannels) SetChannelKeyStatus(_ context.Context, channelID, keyID int64, status int, _ channel.AuditEntry) (*channel.Record, error) {
+	rec, ok := f.records[channelID]
+	if !ok {
+		return nil, channel.ErrNotFound
+	}
+	for i := range rec.Keys {
+		if rec.Keys[i].ID == keyID {
+			rec.Keys[i].Status = status
+			return rec, nil
+		}
+	}
+	return nil, channel.ErrKeyNotFound
 }
 
 func (f *fakeChannels) GetChannel(_ context.Context, id int64) (*channel.Record, error) {
@@ -185,14 +208,14 @@ func TestChannelCreate_ValidatesInput(t *testing.T) {
 		name string
 		body string
 	}{
-		{"bad name", `{"name":"bad name!","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"]}`},
-		{"bad type", `{"name":"ok","type":"anthropic","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"]}`},
-		{"bad url", `{"name":"ok","type":"openai","base_url":"ftp://u.example.com","api_key":"sk-12345678","models":["m"]}`},
-		{"short key", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-1","models":["m"]}`},
-		{"no models", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":[]}`},
-		{"mapping value blank", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"],"model_mapping":{"other":"  "}}`},
-		{"weight out of range", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"],"weight":1001}`},
-		{"bad status", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"],"status":9}`},
+		{"bad name", `{"name":"bad name!","type":"openai","base_url":"https://u.example.com/v1","keys":[{"key":"sk-12345678"}],"models":["m"]}`},
+		{"bad type", `{"name":"ok","type":"anthropic","base_url":"https://u.example.com/v1","keys":[{"key":"sk-12345678"}],"models":["m"]}`},
+		{"bad url", `{"name":"ok","type":"openai","base_url":"ftp://u.example.com","keys":[{"key":"sk-12345678"}],"models":["m"]}`},
+		{"short key", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","keys":[{"key":"sk-1"}],"models":["m"]}`},
+		{"no models", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","keys":[{"key":"sk-12345678"}],"models":[]}`},
+		{"mapping value blank", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","keys":[{"key":"sk-12345678"}],"models":["m"],"model_mapping":{"other":"  "}}`},
+		{"weight out of range", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","keys":[{"key":"sk-12345678"}],"models":["m"],"weight":1001}`},
+		{"bad status", `{"name":"ok","type":"openai","base_url":"https://u.example.com/v1","keys":[{"key":"sk-12345678"}],"models":["m"],"status":9}`},
 	}
 
 	for _, tt := range tests {
@@ -212,7 +235,7 @@ func TestChannelCreate_SuccessNotifiesCache(t *testing.T) {
 	h, store, notifier, sessions := newChannelHandlerFixture(t)
 	router, sid, csrf := adminRouter(t, h, sessions)
 
-	body := `{"name":"primary","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["gpt-4o"]}`
+	body := `{"name":"primary","type":"openai","base_url":"https://u.example.com/v1","keys":[{"key":"sk-12345678"}],"models":["gpt-4o"]}`
 	req := httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewReader([]byte(body)))
 	req.Header.Set("Content-Type", "application/json")
 	withSession(req, sid, csrf)
@@ -232,7 +255,7 @@ func TestChannelList_ForbiddenForNormalUser(t *testing.T) {
 	h, store, _, sessions := newChannelHandlerFixture(t)
 	_, err := store.CreateChannel(context.Background(), channel.CreateParams{
 		OwnerID: 1, Name: "owned-by-admin", Type: "openai", BaseURL: "https://secret-upstream.example.com/v1",
-		KeyEncrypted: []byte("x"), Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
+		Keys: []channel.KeyChange{{KeyEncrypted: []byte("x")}}, Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
 		ModelMapping: map[string]string{"gpt-4o": "upstream-model"},
 	})
 	require.NoError(t, err)
@@ -253,7 +276,7 @@ func TestChannelList_OwnerSeesDetails(t *testing.T) {
 	h, store, _, sessions := newChannelHandlerFixture(t)
 	_, err := store.CreateChannel(context.Background(), channel.CreateParams{
 		OwnerID: 1, Name: "mine", Type: "openai", BaseURL: "https://up.example.com/v1",
-		KeyEncrypted: []byte("x"), Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
+		Keys: []channel.KeyChange{{KeyEncrypted: []byte("x")}}, Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
 	})
 	require.NoError(t, err)
 
@@ -270,7 +293,7 @@ func TestChannelUpdate_ForbiddenForNonOwner(t *testing.T) {
 	h, store, _, sessions := newChannelHandlerFixture(t)
 	rec, err := store.CreateChannel(context.Background(), channel.CreateParams{
 		OwnerID: 1, Name: "admin-owned", Type: "openai", BaseURL: "https://up.example.com/v1",
-		KeyEncrypted: []byte("x"), Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
+		Keys: []channel.KeyChange{{KeyEncrypted: []byte("x")}}, Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
 	})
 	require.NoError(t, err)
 
@@ -289,7 +312,7 @@ func TestChannelUpdate_AdminAllowed(t *testing.T) {
 	h, store, notifier, sessions := newChannelHandlerFixture(t)
 	created, err := store.CreateChannel(context.Background(), channel.CreateParams{
 		OwnerID: 5, Name: "other-owner", Type: "openai", BaseURL: "https://up.example.com/v1",
-		KeyEncrypted: []byte("x"), Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
+		Keys: []channel.KeyChange{{KeyEncrypted: []byte("x")}}, Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
 	})
 	require.NoError(t, err)
 
@@ -309,7 +332,7 @@ func TestChannelDelete_SoftDeletes(t *testing.T) {
 	h, store, notifier, sessions := newChannelHandlerFixture(t)
 	created, err := store.CreateChannel(context.Background(), channel.CreateParams{
 		OwnerID: 1, Name: "del", Type: "openai", BaseURL: "https://up.example.com/v1",
-		KeyEncrypted: []byte("x"), Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
+		Keys: []channel.KeyChange{{KeyEncrypted: []byte("x")}}, Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
 	})
 	require.NoError(t, err)
 
@@ -339,7 +362,7 @@ func TestChannelCreate_NameTaken(t *testing.T) {
 	store.createErr = channel.ErrNameTaken
 
 	router, sid, csrf := adminRouter(t, h, sessions)
-	body := `{"name":"dup","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["gpt-4o"]}`
+	body := `{"name":"dup","type":"openai","base_url":"https://u.example.com/v1","keys":[{"key":"sk-12345678"}],"models":["gpt-4o"]}`
 	req := withSession(httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewReader([]byte(body))), sid, csrf)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
@@ -356,7 +379,7 @@ func TestChannelCustomQuota_CreateAndUpdateCredential(t *testing.T) {
 		"name":"custom-quota",
 		"type":"openai",
 		"base_url":"https://api.openai.com/v1",
-		"api_key":"sk-12345678",
+		"keys":[{"key":"sk-12345678"}],
 		"models":["gpt-4o"],
 		"quota_config":{
 			"enabled":true,
@@ -406,8 +429,8 @@ func TestChannelCustomQuota_RejectsMissingKeyAndInvalidConfig(t *testing.T) {
 	h, _, _, sessions := newChannelHandlerFixture(t)
 	router, sid, csrf := adminRouter(t, h, sessions)
 	for _, body := range []string{
-		`{"name":"missing-key","type":"openai","base_url":"https://up.example.com/v1","api_key":"sk-12345678","models":["m"],"quota_config":{"enabled":true,"url":"https://quota.example.com","auth_source":"custom_key","items":[{"key":"balance","label":"余额","unit":"CNY","remaining_path":"/data/balance"}]}}`,
-		`{"name":"bad-pointer","type":"openai","base_url":"https://up.example.com/v1","api_key":"sk-12345678","models":["m"],"quota_config":{"enabled":true,"url":"https://quota.example.com","items":[{"key":"balance","label":"余额","unit":"CNY","remaining_path":"data/balance"}]}}`,
+		`{"name":"missing-key","type":"openai","base_url":"https://up.example.com/v1","keys":[{"key":"sk-12345678"}],"models":["m"],"quota_config":{"enabled":true,"url":"https://quota.example.com","auth_source":"custom_key","items":[{"key":"balance","label":"余额","unit":"CNY","remaining_path":"/data/balance"}]}}`,
+		`{"name":"bad-pointer","type":"openai","base_url":"https://up.example.com/v1","keys":[{"key":"sk-12345678"}],"models":["m"],"quota_config":{"enabled":true,"url":"https://quota.example.com","items":[{"key":"balance","label":"余额","unit":"CNY","remaining_path":"data/balance"}]}}`,
 	} {
 		response := httptest.NewRecorder()
 		request := httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewBufferString(body))
@@ -437,7 +460,7 @@ func TestChannelAutoDisable_ValidationAndView(t *testing.T) {
 	h, _, _, sessions := newChannelHandlerFixture(t)
 	router, sid, csrf := adminRouter(t, h, sessions)
 
-	base := `{"name":"ad-channel","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"]`
+	base := `{"name":"ad-channel","type":"openai","base_url":"https://u.example.com/v1","keys":[{"key":"sk-12345678"}],"models":["m"]`
 	bad := []string{
 		base + `,"auto_disable":{"enabled":true,"threshold":0}}`,
 		base + `,"auto_disable":{"enabled":true,"threshold":3,"latency_seconds":-1}}`,
@@ -470,7 +493,7 @@ func TestChannelProxy_ValidationAndNeverReturned(t *testing.T) {
 	h, _, _, sessions := newChannelHandlerFixture(t)
 	router, sid, csrf := adminRouter(t, h, sessions)
 
-	base := `{"name":"proxy-channel","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678","models":["m"]`
+	base := `{"name":"proxy-channel","type":"openai","base_url":"https://u.example.com/v1","keys":[{"key":"sk-12345678"}],"models":["m"]`
 	for _, bad := range []string{
 		base + `,"proxy_url":"ftp://127.0.0.1:21"}`,
 		base + `,"proxy_url":"socks5://"}`,
@@ -501,7 +524,7 @@ func TestChannelCreate_MappingAliasOutsideModels(t *testing.T) {
 	h, _, _, sessions := newChannelHandlerFixture(t)
 	router, sid, csrf := adminRouter(t, h, sessions)
 
-	body := `{"name":"alias-channel","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678",` +
+	body := `{"name":"alias-channel","type":"openai","base_url":"https://u.example.com/v1","keys":[{"key":"sk-12345678"}],` +
 		`"models":["autoclaw-cn/zai_glm-x-preview"],` +
 		`"model_mapping":{"autoclaw-cn/zai_glm-5.4":"autoclaw-cn/zai_glm-x-preview"}}`
 	req := withSession(httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewReader([]byte(body))), sid, csrf)
@@ -510,7 +533,7 @@ func TestChannelCreate_MappingAliasOutsideModels(t *testing.T) {
 	router.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 
-	blank := `{"name":"alias-blank","type":"openai","base_url":"https://u.example.com/v1","api_key":"sk-12345678",` +
+	blank := `{"name":"alias-blank","type":"openai","base_url":"https://u.example.com/v1","keys":[{"key":"sk-12345678"}],` +
 		`"models":["m"],"model_mapping":{"alias":"  "}}`
 	req = withSession(httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewReader([]byte(blank))), sid, csrf)
 	req.Header.Set("Content-Type", "application/json")

@@ -20,6 +20,7 @@ type fetchModelsRequest struct {
 	APIKey    string `json:"api_key"`
 	ProxyURL  string `json:"proxy_url"`
 	ChannelID int64  `json:"channel_id"`
+	KeyID     int64  `json:"key_id"`
 }
 
 // probeNoRedirect never follows redirects: net/http copies the initial
@@ -49,7 +50,7 @@ func (h *ChannelHandler) fetchModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.resolveStoredProbeSecrets(r, req.ChannelID, &req.ProxyURL, &req.APIKey); err != nil {
+	if err := h.resolveStoredProbeSecrets(r, req.ChannelID, req.KeyID, &req.ProxyURL, &req.APIKey); err != nil {
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
@@ -114,7 +115,7 @@ func (h *ChannelHandler) fetchModels(w http.ResponseWriter, r *http.Request) {
 
 // resolveStoredProbeSecrets fills empty proxy/key from a saved channel so
 // edit-mode probes work without echoing secrets back to the form.
-func (h *ChannelHandler) resolveStoredProbeSecrets(r *http.Request, channelID int64, proxyURL, apiKey *string) error {
+func (h *ChannelHandler) resolveStoredProbeSecrets(r *http.Request, channelID, keyID int64, proxyURL, apiKey *string) error {
 	if channelID <= 0 || (*proxyURL != "" && *apiKey != "") {
 		return nil
 	}
@@ -136,13 +137,26 @@ func (h *ChannelHandler) resolveStoredProbeSecrets(r *http.Request, channelID in
 		if h.Decrypter == nil {
 			return errors.New("channel decrypter is not configured")
 		}
-		dec, err := h.Decrypter.Decrypt(rec.KeyEncrypted)
+		key, ok := probeKey(rec, keyID)
+		if !ok {
+			return errors.New("key_id does not belong to this channel")
+		}
+		dec, err := h.Decrypter.Decrypt(key.KeyEncrypted)
 		if err != nil {
 			return errors.New("failed to decrypt stored API key")
 		}
 		*apiKey = dec
 	}
 	return nil
+}
+
+// probeKey is the stored key a channel-scoped probe uses: the one keyID names,
+// or the channel's primary key when the caller did not pick one.
+func probeKey(rec *channel.Record, keyID int64) (channel.KeyRecord, bool) {
+	if keyID != 0 {
+		return rec.KeyByID(keyID)
+	}
+	return rec.PrimaryKeyRecord()
 }
 
 // parseModelCatalog extracts model IDs from the three upstream shapes.
@@ -194,6 +208,7 @@ type transientTestRequest struct {
 	Prompt    string `json:"prompt"`
 	ProxyURL  string `json:"proxy_url"`
 	ChannelID int64  `json:"channel_id"`
+	KeyID     int64  `json:"key_id"`
 }
 
 // testTransient probes an unsaved channel configuration so the create form
@@ -212,7 +227,7 @@ func (h *ChannelHandler) testTransient(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if err := h.resolveStoredProbeSecrets(r, req.ChannelID, &req.ProxyURL, &req.APIKey); err != nil {
+	if err := h.resolveStoredProbeSecrets(r, req.ChannelID, req.KeyID, &req.ProxyURL, &req.APIKey); err != nil {
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
@@ -236,7 +251,7 @@ func (h *ChannelHandler) testTransient(w http.ResponseWriter, r *http.Request) {
 	ch := &channel.Channel{
 		Type:     channel.Protocol(req.Type),
 		BaseURL:  req.BaseURL,
-		APIKey:   req.APIKey,
+		Keys:     []channel.Key{{Secret: req.APIKey, Status: channel.StatusEnabled}},
 		Models:   []string{req.Model},
 		Status:   channel.StatusEnabled,
 		ProxyURL: req.ProxyURL,

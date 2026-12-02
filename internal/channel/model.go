@@ -71,14 +71,14 @@ type Channel struct {
 	Name         string
 	Type         Protocol
 	BaseURL      string
-	KeyEncrypted []byte            // stored ciphertext, cleared after decryption
-	APIKey       string            // decrypted
+	Keys         []Key             // pool of upstream keys, Secret decrypted
 	Models       []string          // routable model names; ModelMapping resolves them upstream
 	ModelMapping map[string]string // public name -> upstream name
 	Priority     int64
 	Weight       int
 	Status       int
 	AutoDisable  AutoDisable
+	KeyPolicy    KeyPolicy
 	ProxyURLEnc  []byte // stored ciphertext
 	ProxyURL     string // decrypted; empty means direct
 	QuotaConfig  QuotaConfig
@@ -98,6 +98,54 @@ func (c *Channel) UpstreamModel(publicModel string) string {
 		return mapped
 	}
 	return publicModel
+}
+
+// UsableKeys returns the keys eligible for routing, in pool order.
+func (c *Channel) UsableKeys() []Key {
+	out := make([]Key, 0, len(c.Keys))
+	for _, k := range c.Keys {
+		if k.Status == StatusEnabled && k.Secret != "" {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// HasUsableKey reports whether the channel can serve a request right now.
+func (c *Channel) HasUsableKey() bool {
+	for i := range c.Keys {
+		if c.Keys[i].Status == StatusEnabled && c.Keys[i].Secret != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// PrimaryKey returns the secret used by channel-scoped operations that act on
+// the upstream account rather than on a routed request: connectivity tests,
+// model fetching and quota probes. Routing selects per attempt instead.
+func (c *Channel) PrimaryKey() string {
+	for i := range c.Keys {
+		if c.Keys[i].Status == StatusEnabled && c.Keys[i].Secret != "" {
+			return c.Keys[i].Secret
+		}
+	}
+	for i := range c.Keys {
+		if c.Keys[i].Secret != "" {
+			return c.Keys[i].Secret
+		}
+	}
+	return ""
+}
+
+// KeyByID finds a decrypted key of this channel.
+func (c *Channel) KeyByID(id int64) (Key, bool) {
+	for i := range c.Keys {
+		if c.Keys[i].ID == id {
+			return c.Keys[i], true
+		}
+	}
+	return Key{}, false
 }
 
 // Errors returned by the selector.

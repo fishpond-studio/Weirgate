@@ -15,6 +15,56 @@ export interface Me {
 export type ChannelType = "openai" | "claude" | "gemini"
 export type ChannelHealth = "ok" | "degraded" | "down" | "unknown"
 
+/** How a channel spreads requests over its key pool. */
+export type KeyStrategy =
+  | "round_robin"
+  | "weighted_round_robin"
+  | "random"
+  | "weighted_random"
+  | "least_used"
+
+export interface KeyAutoDisable {
+  enabled: boolean
+  threshold: number
+  status_codes: number[]
+  keywords: string[]
+}
+
+export interface KeyPolicy {
+  strategy: KeyStrategy
+  auto_disable: KeyAutoDisable
+  /** 0 means an auto-disabled key stays out of rotation until it is re-enabled by hand. */
+  cooldown_minutes: number
+}
+
+/** One stored upstream key. The secret is never returned, only its last 4 chars as `hint`. */
+export interface ChannelKey {
+  id: number
+  label: string
+  hint: string
+  weight: number
+  /** 1 enabled / 2 disabled (out of rotation). */
+  status: number
+  disabled_at: string | null
+  disabled_until: string | null
+  created_at: string
+  updated_at: string
+}
+
+/**
+ * One entry of a key-pool sync. On create every entry inserts a new key; on
+ * update an entry with `id` updates that stored key (`key: ""` keeps the stored
+ * secret), an entry without `id` inserts, and any stored key missing from the
+ * list is deleted. Status is deliberately absent: it is changed through the
+ * dedicated enable/disable endpoints only.
+ */
+export interface ChannelKeyInput {
+  id?: number
+  label: string
+  key: string
+  weight: number
+}
+
 export interface Channel {
   id: number
   owner_id: number
@@ -31,7 +81,11 @@ export interface Channel {
   can_edit: boolean
   base_url?: string
   model_mapping?: Record<string, string>
+  /** Owner/admin only, like base_url and model_mapping; absent otherwise. */
+  keys?: ChannelKey[]
+  keys_enabled: number
   auto_disable: AutoDisableConfig
+  key_policy: KeyPolicy
   proxy_configured: boolean
   quota_config: QuotaConfig
   quota_key_configured: boolean
@@ -124,13 +178,15 @@ export interface ChannelCreate {
   name: string
   type: ChannelType
   base_url: string
-  api_key: string
+  /** At least one key; the array order is the round-robin order. */
+  keys: ChannelKeyInput[]
   models: string[]
   model_mapping?: Record<string, string>
   priority?: number
   weight?: number
   status?: number
   auto_disable?: AutoDisableConfig
+  key_policy?: KeyPolicy
   proxy_url?: string
   quota_config?: QuotaConfig
   quota_key?: string
@@ -139,13 +195,15 @@ export interface ChannelCreate {
 export interface ChannelUpdate {
   name?: string
   base_url?: string
-  api_key?: string
+  /** Omit to leave the pool untouched; a present array is a full sync. */
+  keys?: ChannelKeyInput[]
   models?: string[]
   model_mapping?: Record<string, string>
   priority?: number
   weight?: number
   status?: number
   auto_disable?: AutoDisableConfig
+  key_policy?: KeyPolicy
   proxy_url?: string
   quota_config?: QuotaConfig
   quota_key?: string

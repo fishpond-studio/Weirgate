@@ -100,7 +100,7 @@ func TestM5UsageEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	chRec, err := store.CreateChannel(ctx, channel.CreateParams{
 		OwnerID: alice.ID, Name: "m5-oa", Type: "openai", BaseURL: upstream.URL + "/v1",
-		KeyEncrypted: encKey, Models: []string{"ok-model", "fail-model"}, Priority: 10, Status: channel.StatusEnabled,
+		Keys: []channel.KeyChange{{KeyEncrypted: encKey}}, Models: []string{"ok-model", "fail-model"}, Priority: 10, Status: channel.StatusEnabled,
 		Audit: channel.AuditEntry{ActorUserID: alice.ID, Action: "channel.create"},
 	})
 	require.NoError(t, err)

@@ -129,7 +129,7 @@ func TestRuleHandlerCRUDAndPermissions(t *testing.T) {
 	chStore := newFakeChannels()
 	chRec, err := chStore.CreateChannel(context.Background(), channel.CreateParams{
 		OwnerID: 1, Name: "c1", Type: "openai", BaseURL: "https://u.example.com/v1",
-		KeyEncrypted: []byte("k"), Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
+		Keys: []channel.KeyChange{{KeyEncrypted: []byte("k")}}, Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
 	})
 	require.NoError(t, err)
 

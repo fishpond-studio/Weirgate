@@ -30,7 +30,8 @@ func quotaFixture(t *testing.T, protocol channel.Protocol, handler http.HandlerF
 	service := NewService()
 	service.client = func(*channel.Channel) (httpDoer, error) { return client, nil }
 	ch := &channel.Channel{
-		ID: 1, Type: protocol, BaseURL: server.URL + "/v1", APIKey: "sk-quota-secret",
+		ID: 1, Type: protocol, BaseURL: server.URL + "/v1",
+		Keys:   []channel.Key{{ID: 1, Secret: "sk-quota-secret", Status: channel.StatusEnabled}},
 		Models: []string{"public-model"}, ModelMapping: map[string]string{"public-model": "upstream-model"},
 	}
 	return service, ch, &calls
@@ -216,7 +217,8 @@ func TestConfiguredProxyIsReused(t *testing.T) {
 	}))
 	defer proxy.Close()
 	service := NewService()
-	ch := &channel.Channel{ID: 1, Type: channel.ProtocolOpenAI, BaseURL: "http://upstream.invalid/v1", APIKey: "sk-quota-secret", ProxyURL: proxy.URL}
+	ch := &channel.Channel{ID: 1, Type: channel.ProtocolOpenAI, BaseURL: "http://upstream.invalid/v1",
+		Keys: []channel.Key{{ID: 1, Secret: "sk-quota-secret", Status: channel.StatusEnabled}}, ProxyURL: proxy.URL}
 	snapshot := service.ForceRefresh(context.Background(), ch)
 	require.Equal(t, StateOK, snapshot.State, snapshot.Error)
 	assert.Equal(t, int32(1), calls.Load(), "the configured proxy is reused")
