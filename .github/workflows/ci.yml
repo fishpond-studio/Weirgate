@@ -25,7 +25,9 @@ jobs:
         run: make web
 
       # Type checking is not execution: without this step the panel's tests
-      # compile but never run, so a regression in them goes unnoticed.
+      # compile but never run, so a regression in them goes unnoticed. The
+      # runner also fails when no test file matches, because `node --test`
+      # exits 0 on an empty glob and would otherwise reintroduce the no-op.
       - name: Test frontend
         run: npm test
         working-directory: web
