@@ -670,3 +670,27 @@ func TestFetchModels_ExplicitAPIKeyStillValidatesKeyID(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	assert.Contains(t, gjson.GetBytes(rec.Body.Bytes(), "error.message").String(), "key_id does not belong to this channel")
 }
+
+// Normalize repairs an unknown strategy, so validation must look at the raw
+// value or a typo would be accepted and silently stored as round_robin.
+func TestChannelUpdate_UnknownStrategyIsRejected(t *testing.T) {
+	h, store, _, sessions := newChannelHandlerFixture(t)
+	created, err := store.CreateChannel(context.Background(), channel.CreateParams{
+		OwnerID: 1, Name: "bad-strategy", Type: "openai", BaseURL: "https://up.example.com/v1",
+		Keys: []channel.KeyChange{{KeyEncrypted: []byte("x")}}, Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
+	})
+	require.NoError(t, err)
+
+	router, sid, csrf := adminRouter(t, h, sessions)
+	for _, body := range []string{
+		`{"key_policy":{"strategy":"typo"}}`,
+		`{"key_policy":{"strategy":"round_robin","cooldown_minutes":-1}}`,
+		`{"key_policy":{"strategy":"round_robin","auto_disable":{"threshold":-5}}}`,
+	} {
+		req := withSession(httptest.NewRequest(http.MethodPut, "/api/channels/"+itoa64(created.ID),
+			bytes.NewReader([]byte(body))), sid, csrf)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "body %s must be rejected, got %s", body, rec.Body.String())
+	}
+}

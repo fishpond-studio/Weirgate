@@ -590,6 +590,15 @@ export function ChannelFormDialog({
   function keyPolicyProblems(): string[] {
     const policy = parseKeyPolicy()
     const problems: string[] = []
+    // Under a weighted strategy a zero-weight key receives nothing as soon as
+    // any other key has a positive weight. Surface it rather than rewriting the
+    // admin's weights: 0 can be a deliberate "do not route here".
+    if (WEIGHTED_STRATEGIES.includes(policy.strategy)) {
+      const weights = keyRows.map((row) => row.weight)
+      if (weights.some((w) => w === 0) && weights.some((w) => w > 0)) {
+        problems.push("加权策略下权重为 0 的密钥不会分配流量；如需其参与调度，请为其设置正权重")
+      }
+    }
     const { threshold, status_codes: codes, keywords } = policy.auto_disable
     if (!Number.isInteger(threshold) || threshold < 1 || threshold > 1000) {
       problems.push("密钥摘除阈值须为 1–1000 的整数")

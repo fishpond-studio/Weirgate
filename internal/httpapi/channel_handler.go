@@ -768,7 +768,7 @@ func validateCreate(req createChannelRequest) error {
 		return err
 	}
 	if req.KeyPolicy != nil {
-		if err := validateKeyPolicy(req.KeyPolicy.Normalize()); err != nil {
+		if err := validateKeyPolicy(*req.KeyPolicy); err != nil {
 			return err
 		}
 	}
@@ -894,13 +894,24 @@ func validateKeys(keys []channelKeyInput, current *channel.Record) error {
 	return nil
 }
 
-func validateKeyPolicy(p channel.KeyPolicy) error {
-	if !channel.ValidKeyStrategy(p.Strategy) {
+// validateKeyPolicy checks the raw request value.
+//
+// Normalize fills in the documented defaults, but it also silently replaces an
+// unknown strategy and clamps out-of-range numbers, so validating the
+// normalized copy would accept both. Zero is treated as "omitted" for the
+// fields that have a non-zero default; a negative or over-range number is an
+// explicit mistake and must be rejected rather than repaired.
+func validateKeyPolicy(raw channel.KeyPolicy) error {
+	if raw.Strategy != "" && !channel.ValidKeyStrategy(raw.Strategy) {
 		return errors.New("key_policy.strategy must be round_robin, weighted_round_robin, random, weighted_random or least_used")
 	}
-	if p.AutoDisable.Threshold < 1 || p.AutoDisable.Threshold > 1000 {
+	if raw.AutoDisable.Threshold < 0 || raw.AutoDisable.Threshold > 1000 {
 		return errors.New("key_policy.auto_disable.threshold must be between 1 and 1000")
 	}
+	if raw.CooldownMinutes < 0 || raw.CooldownMinutes > 10080 {
+		return errors.New("key_policy.cooldown_minutes must be between 0 and 10080")
+	}
+	p := raw.Normalize()
 	if len(p.AutoDisable.StatusCodes) > 50 {
 		return errors.New("key_policy.auto_disable.status_codes accepts at most 50 entries")
 	}
@@ -916,9 +927,6 @@ func validateKeyPolicy(p channel.KeyPolicy) error {
 		if strings.TrimSpace(kw) == "" || utf8.RuneCountInString(kw) > 128 {
 			return errors.New("key_policy.auto_disable.keywords entries must be 1-128 non-blank characters")
 		}
-	}
-	if p.CooldownMinutes < 0 || p.CooldownMinutes > 10080 {
-		return errors.New("key_policy.cooldown_minutes must be between 0 and 10080")
 	}
 	return nil
 }
@@ -959,7 +967,7 @@ func validateUpdate(req updateChannelRequest, current *channel.Record) error {
 		}
 	}
 	if req.KeyPolicy != nil {
-		if err := validateKeyPolicy(req.KeyPolicy.Normalize()); err != nil {
+		if err := validateKeyPolicy(*req.KeyPolicy); err != nil {
 			return err
 		}
 	}
