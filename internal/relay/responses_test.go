@@ -27,7 +27,7 @@ func newResponsesTestRelay(t *testing.T, upstream http.HandlerFunc) (*Relay, *ch
 		Name:         "oa-main",
 		Type:         channel.ProtocolOpenAI,
 		BaseURL:      srv.URL + "/v1",
-		APIKey:       "sk-upstream",
+		Keys:         testKeys("sk-upstream"),
 		Models:       []string{"gpt-4o"},
 		ModelMapping: map[string]string{"gpt-4o": "gpt-4o-2024-08-06"},
 		Priority:     10,
@@ -237,7 +237,7 @@ func TestServeOpenAIResponses_RecordsEntryProtocol(t *testing.T) {
 
 	ch := &channel.Channel{
 		ID: 7, OwnerID: 1, Name: "oa", Type: channel.ProtocolOpenAI,
-		BaseURL: srv.URL + "/v1", APIKey: "k", Models: []string{"gpt-4o"},
+		BaseURL: srv.URL + "/v1", Keys: testKeys("k"), Models: []string{"gpt-4o"},
 		Priority: 10, Status: channel.StatusEnabled,
 	}
 	cache := channel.Build([]*channel.Channel{ch}, map[int64][]string{7: ch.Models}, time.Now())

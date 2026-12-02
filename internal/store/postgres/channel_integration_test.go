@@ -27,7 +27,7 @@ func createTestChannel(t *testing.T, store *Store, ownerID int64, name string, m
 		Name:         name,
 		Type:         "openai",
 		BaseURL:      "https://up.example.com/v1",
-		KeyEncrypted: []byte{1, 2, 3},
+		Keys:         []channel.KeyChange{{KeyEncrypted: []byte{1, 2, 3}}},
 		Models:       models,
 		ModelMapping: map[string]string{"gpt-4o": "gpt-4o-2024-08-06"},
 		Priority:     10,
@@ -88,7 +88,7 @@ func TestCreateChannel_DuplicateNameRejected(t *testing.T) {
 
 	_, err := store.CreateChannel(context.Background(), channel.CreateParams{
 		OwnerID: owner, Name: "dup", Type: "openai",
-		BaseURL: "https://up.example.com/v1", KeyEncrypted: []byte{1},
+		BaseURL: "https://up.example.com/v1", Keys: []channel.KeyChange{{KeyEncrypted: []byte{1}}},
 		Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
 	})
 	require.ErrorIs(t, err, channel.ErrNameTaken)
@@ -133,7 +133,7 @@ func TestUpdateChannel_KeepsKeyWhenEmpty(t *testing.T) {
 	owner := seedUser(t, store)
 
 	rec := createTestChannel(t, store, owner, "keepkey", []string{"gpt-4o"})
-	originalKey := append([]byte(nil), rec.KeyEncrypted...)
+	originalKey := append([]byte(nil), rec.PrimaryKeyEncrypted()...)
 
 	_, err := store.UpdateChannel(ctx, rec.ID, channel.UpdateParams{
 		Name:  ptrString("keepkey-renamed"),
@@ -143,7 +143,7 @@ func TestUpdateChannel_KeepsKeyWhenEmpty(t *testing.T) {
 
 	var key []byte
 	require.NoError(t, db.QueryRowContext(ctx,
-		`SELECT api_key_enc FROM channels WHERE id = $1`, rec.ID).Scan(&key))
+		`SELECT key_enc FROM channel_keys WHERE channel_id = $1`, rec.ID).Scan(&key))
 	assert.Equal(t, originalKey, key, "an update without a new key must keep the stored key")
 }
 
@@ -155,7 +155,7 @@ func TestDisableChannel_SoftDeletes(t *testing.T) {
 
 	rec := createTestChannel(t, store, owner, "to-disable", []string{"gpt-4o"})
 
-	updated, err := store.DisableChannel(ctx, rec.ID, channel.AuditEntry{
+	updated, err := store.DisableChannel(ctx, rec.ID, channel.DisableReasonManual, channel.AuditEntry{
 		ActorUserID: owner, Action: "channel.delete",
 	})
 	require.NoError(t, err)
@@ -280,7 +280,7 @@ func TestChannelAutoDisable_RoundTrip(t *testing.T) {
 	}
 	rec, err := store.CreateChannel(ctx, channel.CreateParams{
 		OwnerID: owner, Name: "ad-roundtrip", Type: "openai", BaseURL: "https://up.example.com/v1",
-		KeyEncrypted: []byte{1}, Models: []string{"m"}, Status: channel.StatusEnabled,
+		Keys: []channel.KeyChange{{KeyEncrypted: []byte{1}}}, Models: []string{"m"}, Status: channel.StatusEnabled,
 		AutoDisable: ad,
 		Audit:       channel.AuditEntry{ActorUserID: owner, Action: "channel.create"},
 	})
@@ -315,7 +315,7 @@ func TestChannelProxy_RoundTripAndClear(t *testing.T) {
 
 	rec, err := store.CreateChannel(ctx, channel.CreateParams{
 		OwnerID: owner, Name: "proxy-rt", Type: "openai", BaseURL: "https://up.example.com/v1",
-		KeyEncrypted: []byte{1}, Models: []string{"m"}, Status: channel.StatusEnabled,
+		Keys: []channel.KeyChange{{KeyEncrypted: []byte{1}}}, Models: []string{"m"}, Status: channel.StatusEnabled,
 		ProxyURLEnc: []byte{9, 9, 9},
 		Audit:       channel.AuditEntry{ActorUserID: owner, Action: "channel.create"},
 	})

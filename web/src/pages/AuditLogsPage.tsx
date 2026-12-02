@@ -39,6 +39,7 @@ const ALL = "all"
 
 const OBJECT_TYPES: { value: string; label: string }[] = [
   { value: "channel", label: "渠道" },
+  { value: "channel_key", label: "渠道密钥" },
   { value: "rule", label: "规则" },
   { value: "token", label: "令牌" },
   { value: "user", label: "用户" },

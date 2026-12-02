@@ -189,7 +189,7 @@ func scriptTry(vm *goja.Runtime, fn func()) (err error) {
 func substituteQuotaVariables(script string, ch *channel.Channel) string {
 	values := map[string]string{
 		"baseUrl":  ch.BaseURL,
-		"apiKey":   ch.APIKey,
+		"apiKey":   ch.PrimaryKey(),
 		"quotaKey": ch.QuotaKey,
 	}
 	var scriptBuilder strings.Builder

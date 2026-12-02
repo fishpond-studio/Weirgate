@@ -47,6 +47,9 @@ type Config struct {
 	Recorder   UsageRecorder
 	HTTPClient *http.Client
 	Logger     *slog.Logger
+	// Keys spreads attempts over a channel's key pool. Nil means a fresh
+	// picker, so rotation starts empty rather than being disabled.
+	Keys *channel.KeyPicker
 	// Disabler and NotifyCache enable the per-channel auto-disable policy;
 	// leaving Disabler nil turns the feature off.
 	Disabler    ChannelDisabler
@@ -62,9 +65,11 @@ type Relay struct {
 	recorder     UsageRecorder
 	httpClient   *http.Client
 	logger       *slog.Logger
+	keys         *channel.KeyPicker
 	disabler     ChannelDisabler
 	notifyCache  func()
 	autoDisable  autoDisableTracker
+	keyDisable   keyDisableTracker
 	proxyMu      sync.Mutex
 	proxyClients map[string]*http.Client
 }
@@ -103,6 +108,11 @@ func New(cfg Config) *Relay {
 		settingsFn = func() *config.Settings { return &def }
 	}
 
+	keys := cfg.Keys
+	if keys == nil {
+		keys = channel.NewKeyPicker()
+	}
+
 	r := &Relay{
 		cache:       cfg.Cache,
 		settings:    settingsFn,
@@ -110,6 +120,7 @@ func New(cfg Config) *Relay {
 		rules:       rules,
 		recorder:    recorder,
 		logger:      logger,
+		keys:        keys,
 		disabler:    cfg.Disabler,
 		notifyCache: cfg.NotifyCache,
 	}
@@ -474,6 +485,8 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 		attempt := &AttemptState{
 			Index:         upstreamAttempts,
 			Channel:       pick.Channel,
+			KeyID:         pick.Key.ID,
+			APIKey:        pick.Key.Secret,
 			Priority:      pick.Channel.Priority,
 			UpstreamModel: pick.Channel.UpstreamModel(resolvedModel),
 			StartedAt:     time.Now(),
@@ -482,6 +495,7 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 			OutputBudget:  pick.Output,
 		}
 		upstreamAttempts++
+		r.keys.Acquire(pick.Channel.ID, pick.Key.ID)
 
 		var res attemptResult
 		if reqCtx.Capability == CapabilityEmbeddings {
@@ -491,6 +505,7 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 		}
 		attempt.Err = res.err
 		attempt.ReleaseLeases()
+		r.keys.Release(pick.Channel.ID, pick.Key.ID)
 
 		if !reqCtx.IsTest {
 			var cause error
@@ -507,6 +522,7 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 				Err:        cause,
 			}, pick.ProbeID)
 			r.noteAutoDisable(pick.Channel, res.statusCode, res.endReason, latency, upstreamSummary)
+			r.noteKeyAutoDisable(pick.Channel, pick.Key, res.statusCode, res.endReason, upstreamSummary)
 		}
 
 		lastAttempt = attempt
@@ -574,6 +590,7 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 // tierPick is the outcome of admitting a channel within one priority tier.
 type tierPick struct {
 	Channel   *channel.Channel
+	Key       channel.Key
 	Leases    []RuleLease
 	IsProbe   bool
 	ProbeID   uint64
@@ -609,7 +626,10 @@ func (r *Relay) pickFromTier(
 			}
 		}
 		sawCapable = true
-		return false
+		// A channel whose keys are all disabled or undecryptable cannot serve,
+		// but it is still protocol-capable: skipping it here keeps the tier
+		// moving without burning an upstream attempt.
+		return !ch.HasUsableKey()
 	}
 
 	rejectErr := (*GatewayError)(nil)
@@ -620,8 +640,24 @@ func (r *Relay) pickFromTier(
 		}
 		decision := r.rules.Check(ctx, ch, meta)
 		if decision.Allowed {
+			// The snapshot is immutable, so a key the Skip check accepted is
+			// still there; the guard only covers a channel built by a test
+			// without keys.
+			key, ok := r.keys.Pick(ch, rng)
+			if !ok {
+				// Admission may already hold concurrency leases; this branch
+				// gives the channel back, so it must give them back too.
+				for _, l := range decision.Leases {
+					if l != nil {
+						l.Release()
+					}
+				}
+				skipped[ch.ID] = true
+				continue
+			}
 			return tierPick{
 				Channel: ch,
+				Key:     key,
 				Leases:  decision.Leases,
 				IsProbe: decision.IsProbe,
 				ProbeID: decision.ProbeID,
@@ -855,8 +891,12 @@ func (r *Relay) TestChannel(ctx context.Context, ch *channel.Channel, publicMode
 		StartedAt:      start,
 	}
 	attempt := &AttemptState{
-		Index:         0,
-		Channel:       ch,
+		Index:   0,
+		Channel: ch,
+		// A connectivity test speaks to the upstream account, not to a routed
+		// request, so it uses the channel's primary key. The handler narrows
+		// ch.Keys to one entry when a specific key was requested.
+		APIKey:        ch.PrimaryKey(),
 		Priority:      ch.Priority,
 		UpstreamModel: upstreamModel,
 		StartedAt:     start,

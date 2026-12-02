@@ -45,7 +45,7 @@ func TestMigrate_IsIdempotent(t *testing.T) {
 	var count int
 	require.NoError(t, db.QueryRowContext(ctx,
 		`SELECT count(*) FROM schema_migrations`).Scan(&count))
-	assert.Equal(t, 5, count, "only the five up migrations should be recorded")
+	assert.Equal(t, 7, count, "only the seven up migrations should be recorded")
 }
 
 func TestUpsertOIDCUser(t *testing.T) {
@@ -127,7 +127,7 @@ func TestChannelQuotaConfigPersistence(t *testing.T) {
 	}
 	created, err := store.CreateChannel(ctx, channel.CreateParams{
 		OwnerID: u.ID, Name: "custom-quota", Type: "openai", BaseURL: "https://upstream.example.com/v1",
-		KeyEncrypted: []byte{0}, Models: []string{"m"}, Status: channel.StatusEnabled,
+		Keys: []channel.KeyChange{{KeyEncrypted: []byte{0}}}, Models: []string{"m"}, Status: channel.StatusEnabled,
 		QuotaConfig: config, QuotaKeyEnc: []byte("encrypted-quota-key"),
 	})
 	require.NoError(t, err)
@@ -151,7 +151,7 @@ func TestChannelQuotaConfigPersistence(t *testing.T) {
 
 	plain, err := store.CreateChannel(ctx, channel.CreateParams{
 		OwnerID: u.ID, Name: "default-quota", Type: "openai", BaseURL: "https://upstream.example.com/v1",
-		KeyEncrypted: []byte{0}, Models: []string{"m"}, Status: channel.StatusEnabled,
+		Keys: []channel.KeyChange{{KeyEncrypted: []byte{0}}}, Models: []string{"m"}, Status: channel.StatusEnabled,
 	})
 	require.NoError(t, err)
 	assert.False(t, plain.QuotaConfig.Enabled)
@@ -197,8 +197,8 @@ func TestListModels(t *testing.T) {
 	require.NoError(t, err)
 
 	_, err = db.ExecContext(ctx, `
-		INSERT INTO channels (owner_id, name, type, base_url, api_key_enc, models)
-		VALUES ($1, 'ch1', 'openai', 'https://up.test/v1', '\x00', ARRAY['gpt-4o', 'gpt-4o-mini'])`, u.ID)
+		INSERT INTO channels (owner_id, name, type, base_url, models)
+		VALUES ($1, 'ch1', 'openai', 'https://up.test/v1', ARRAY['gpt-4o', 'gpt-4o-mini'])`, u.ID)
 	require.NoError(t, err)
 
 	_, err = db.ExecContext(ctx, `

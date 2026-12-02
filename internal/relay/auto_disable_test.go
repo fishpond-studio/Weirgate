@@ -52,14 +52,20 @@ func TestAutoDisableTrackerStreaks(t *testing.T) {
 }
 
 type recordingDisabler struct {
-	mu      sync.Mutex
-	ids     []int64
-	audits  []channel.AuditEntry
-	done    chan struct{}
-	disable func()
+	keyIDs          []keyRef
+	keyAudits       []channel.AuditEntry
+	keyCooldowns    []time.Duration
+	keyDone         chan struct{}
+	disableKey      func()
+	channelWentDown bool
+	mu              sync.Mutex
+	ids             []int64
+	audits          []channel.AuditEntry
+	done            chan struct{}
+	disable         func()
 }
 
-func (d *recordingDisabler) DisableChannel(_ context.Context, id int64, audit channel.AuditEntry) (*channel.Record, error) {
+func (d *recordingDisabler) DisableChannel(_ context.Context, id int64, _ string, audit channel.AuditEntry) (*channel.Record, error) {
 	d.mu.Lock()
 	d.ids = append(d.ids, id)
 	d.audits = append(d.audits, audit)
@@ -176,4 +182,180 @@ func TestNoteAutoDisable_ClientGoneIgnored(t *testing.T) {
 	disabler.mu.Lock()
 	assert.Equal(t, []int64{9}, disabler.ids)
 	disabler.mu.Unlock()
+}
+
+// testKeys builds the single-key pool the relay tests use.
+func testKeys(secret string) []channel.Key {
+	return []channel.Key{{ID: 1, Secret: secret, Status: channel.StatusEnabled}}
+}
+
+func (d *recordingDisabler) DisableChannelKey(
+	_ context.Context,
+	channelID, keyID int64,
+	cooldown time.Duration,
+	audit channel.AuditEntry,
+) (bool, error) {
+	d.mu.Lock()
+	d.keyIDs = append(d.keyIDs, keyRef{channel: channelID, key: keyID})
+	d.keyAudits = append(d.keyAudits, audit)
+	d.keyCooldowns = append(d.keyCooldowns, cooldown)
+	d.mu.Unlock()
+	if d.disableKey != nil {
+		d.disableKey()
+	}
+	if d.keyDone != nil {
+		close(d.keyDone)
+	}
+	return d.channelWentDown, nil
+}
+
+func newKeyTestChannel(keys ...channel.Key) *channel.Channel {
+	return &channel.Channel{
+		ID:   7,
+		Name: "pool",
+		Keys: keys,
+		KeyPolicy: channel.KeyPolicy{
+			Strategy: channel.KeyStrategyRoundRobin,
+			AutoDisable: channel.KeyAutoDisable{
+				Enabled:     true,
+				Threshold:   2,
+				StatusCodes: []int{401},
+				Keywords:    []string{"invalid_api_key"},
+			},
+			CooldownMinutes: 15,
+		},
+	}
+}
+
+func TestNoteKeyAutoDisable_TriggersAfterThreshold(t *testing.T) {
+	t.Parallel()
+	disabler := &recordingDisabler{keyDone: make(chan struct{})}
+	r := New(Config{Disabler: disabler, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	ch := newKeyTestChannel(channel.Key{ID: 11, Secret: "k", Status: channel.StatusEnabled})
+
+	r.noteKeyAutoDisable(ch, ch.Keys[0], 401, EndReasonError, "")
+	select {
+	case <-disabler.keyDone:
+		t.Fatal("one matching failure must not reach the threshold of two")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	r.noteKeyAutoDisable(ch, ch.Keys[0], 401, EndReasonError, "")
+	select {
+	case <-disabler.keyDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("threshold reached but the key was not disabled")
+	}
+
+	disabler.mu.Lock()
+	defer disabler.mu.Unlock()
+	require.Len(t, disabler.keyIDs, 1)
+	assert.Equal(t, keyRef{channel: 7, key: 11}, disabler.keyIDs[0])
+	assert.Equal(t, "channel_key.auto_disable", disabler.keyAudits[0].Action)
+	assert.Equal(t, 15*time.Minute, disabler.keyCooldowns[0])
+	assert.Empty(t, disabler.ids, "a key failure must not disable the channel by itself")
+}
+
+func TestNoteKeyAutoDisable_SuccessResetsStreak(t *testing.T) {
+	t.Parallel()
+	disabler := &recordingDisabler{keyDone: make(chan struct{})}
+	r := New(Config{Disabler: disabler, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	ch := newKeyTestChannel(channel.Key{ID: 11, Secret: "k", Status: channel.StatusEnabled})
+
+	r.noteKeyAutoDisable(ch, ch.Keys[0], 401, EndReasonError, "")
+	r.noteKeyAutoDisable(ch, ch.Keys[0], 200, EndReasonDone, "")
+	r.noteKeyAutoDisable(ch, ch.Keys[0], 401, EndReasonError, "")
+
+	select {
+	case <-disabler.keyDone:
+		t.Fatal("a success in between must reset the consecutive counter")
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func TestNoteKeyAutoDisable_IgnoresClientGone(t *testing.T) {
+	t.Parallel()
+	disabler := &recordingDisabler{keyDone: make(chan struct{})}
+	r := New(Config{Disabler: disabler, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	// 499 is listed so the test proves the end-reason guard, not the matcher.
+	ch := newKeyTestChannel(channel.Key{ID: 11, Secret: "k", Status: channel.StatusEnabled})
+	ch.KeyPolicy.AutoDisable.StatusCodes = []int{499}
+
+	r.noteKeyAutoDisable(ch, ch.Keys[0], 499, EndReasonClientGone, "")
+	r.noteKeyAutoDisable(ch, ch.Keys[0], 499, EndReasonClientGone, "")
+
+	select {
+	case <-disabler.keyDone:
+		t.Fatal("a client hanging up says nothing about the credential")
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func TestNoteKeyAutoDisable_MatchesKeyword(t *testing.T) {
+	t.Parallel()
+	disabler := &recordingDisabler{keyDone: make(chan struct{})}
+	r := New(Config{Disabler: disabler, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	ch := newKeyTestChannel(channel.Key{ID: 11, Secret: "k", Status: channel.StatusEnabled})
+
+	// A 400 carrying the keyword counts even though 400 is not listed.
+	r.noteKeyAutoDisable(ch, ch.Keys[0], 400, EndReasonError, "Invalid_API_KEY supplied")
+	r.noteKeyAutoDisable(ch, ch.Keys[0], 400, EndReasonError, "invalid_api_key")
+
+	select {
+	case <-disabler.keyDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("keyword match did not trigger")
+	}
+}
+
+func TestNoteKeyAutoDisable_TracksKeysSeparately(t *testing.T) {
+	t.Parallel()
+	disabler := &recordingDisabler{keyDone: make(chan struct{})}
+	r := New(Config{Disabler: disabler, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	ch := newKeyTestChannel(
+		channel.Key{ID: 11, Secret: "a", Status: channel.StatusEnabled},
+		channel.Key{ID: 12, Secret: "b", Status: channel.StatusEnabled},
+	)
+
+	// One revoked key in an otherwise healthy pool: its own streak grows while
+	// the channel streak keeps resetting on the other key's successes.
+	r.noteKeyAutoDisable(ch, ch.Keys[0], 401, EndReasonError, "")
+	r.noteKeyAutoDisable(ch, ch.Keys[1], 200, EndReasonDone, "")
+	r.noteKeyAutoDisable(ch, ch.Keys[0], 401, EndReasonError, "")
+
+	select {
+	case <-disabler.keyDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the failing key was not disabled")
+	}
+
+	disabler.mu.Lock()
+	defer disabler.mu.Unlock()
+	require.Len(t, disabler.keyIDs, 1)
+	assert.Equal(t, int64(11), disabler.keyIDs[0].key, "only the failing key may be pulled")
+	assert.Empty(t, disabler.ids)
+}
+
+func TestNoteKeyAutoDisable_DisabledPolicyIsInert(t *testing.T) {
+	t.Parallel()
+	disabler := &recordingDisabler{keyDone: make(chan struct{})}
+	r := New(Config{Disabler: disabler, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	ch := newKeyTestChannel(channel.Key{ID: 11, Secret: "k", Status: channel.StatusEnabled})
+	ch.KeyPolicy.AutoDisable.Enabled = false
+
+	r.noteKeyAutoDisable(ch, ch.Keys[0], 401, EndReasonError, "")
+	r.noteKeyAutoDisable(ch, ch.Keys[0], 401, EndReasonError, "")
+
+	select {
+	case <-disabler.keyDone:
+		t.Fatal("key auto-disable must stay off unless configured")
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func TestKeyAutoDisableMatch_HasNoLatencyCondition(t *testing.T) {
+	t.Parallel()
+	ad := channel.KeyAutoDisable{Enabled: true, Threshold: 1, StatusCodes: []int{401}}
+	assert.False(t, keyAutoDisableMatch(ad, 200, ""), "a slow but successful key stays in the pool")
+	assert.True(t, keyAutoDisableMatch(ad, 401, ""))
 }

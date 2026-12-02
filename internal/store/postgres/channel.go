@@ -32,18 +32,24 @@ func (s *Store) CreateChannel(ctx context.Context, p channel.CreateParams) (*cha
 	var modelsJSON []byte
 	var storedMapping []byte
 	ad := normalizeAutoDisable(p.AutoDisable)
+	kp := p.KeyPolicy.Normalize()
 	err = tx.QueryRowContext(ctx, `
-INSERT INTO channels (owner_id, name, type, base_url, api_key_enc, models, model_mapping, priority, weight, status,
+INSERT INTO channels (owner_id, name, type, base_url, models, model_mapping, priority, weight, status,
                       auto_disable_enabled, auto_disable_threshold, auto_disable_latency_seconds,
-                      auto_disable_status_codes, auto_disable_keywords, proxy_url_enc, quota_config, quota_key_enc)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
-RETURNING id, owner_id, name, type, base_url, api_key_enc, array_to_json(models)::text, model_mapping,
-          priority, weight, status, created_at, updated_at`,
-		p.OwnerID, p.Name, p.Type, p.BaseURL, p.KeyEncrypted, p.Models, mapping, p.Priority, p.Weight, p.Status,
-		ad.Enabled, ad.Threshold, ad.LatencySeconds, ad.StatusCodes, ad.Keywords, p.ProxyURLEnc,
-		quotaConfig, p.QuotaKeyEnc,
-	).Scan(&rec.ID, &rec.OwnerID, &rec.Name, &rec.Type, &rec.BaseURL, &rec.KeyEncrypted, &modelsJSON,
-		&storedMapping, &rec.Priority, &rec.Weight, &rec.Status, &rec.CreatedAt, &rec.UpdatedAt)
+                      auto_disable_status_codes, auto_disable_keywords,
+                      key_policy, key_auto_disable_enabled, key_auto_disable_threshold,
+                      key_auto_disable_status_codes, key_auto_disable_keywords, key_cooldown_minutes,
+                      proxy_url_enc, quota_config, quota_key_enc, disabled_reason)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+RETURNING id, owner_id, name, type, base_url, array_to_json(models)::text, model_mapping,
+          priority, weight, status, created_at, updated_at, COALESCE(disabled_reason, '')`,
+		p.OwnerID, p.Name, p.Type, p.BaseURL, p.Models, mapping, p.Priority, p.Weight, p.Status,
+		ad.Enabled, ad.Threshold, ad.LatencySeconds, ad.StatusCodes, ad.Keywords,
+		kp.Strategy, kp.AutoDisable.Enabled, kp.AutoDisable.Threshold,
+		kp.AutoDisable.StatusCodes, kp.AutoDisable.Keywords, kp.CooldownMinutes,
+		p.ProxyURLEnc, quotaConfig, p.QuotaKeyEnc, nullText(initialDisabledReason(p.Status)),
+	).Scan(&rec.ID, &rec.OwnerID, &rec.Name, &rec.Type, &rec.BaseURL, &modelsJSON,
+		&storedMapping, &rec.Priority, &rec.Weight, &rec.Status, &rec.CreatedAt, &rec.UpdatedAt, &rec.DisabledReason)
 	if err != nil {
 		return nil, translateChannelErr(err)
 	}
@@ -51,11 +57,19 @@ RETURNING id, owner_id, name, type, base_url, api_key_enc, array_to_json(models)
 		return nil, fmt.Errorf("decode models: %w", err)
 	}
 	rec.ModelMapping = p.ModelMapping
-	rec.KeyEncrypted = p.KeyEncrypted
 	rec.AutoDisable = ad
+	rec.KeyPolicy = kp
 	rec.ProxyURLEnc = p.ProxyURLEnc
 	rec.QuotaConfig = p.QuotaConfig.Normalize()
 	rec.QuotaKeyEnc = p.QuotaKeyEnc
+
+	if err := syncChannelKeys(ctx, tx, rec.ID, nil, p.Keys); err != nil {
+		return nil, err
+	}
+	rec.Keys, err = loadChannelKeys(ctx, tx, rec.ID)
+	if err != nil {
+		return nil, err
+	}
 
 	if err := insertAbilities(ctx, tx, rec.ID, routedModels(p.Models, p.ModelMapping), p.Priority, p.Weight, p.Status); err != nil {
 		return nil, err
@@ -94,9 +108,6 @@ func (s *Store) UpdateChannel(ctx context.Context, id int64, p channel.UpdatePar
 	if p.BaseURL != nil {
 		current.BaseURL = *p.BaseURL
 	}
-	if p.KeyEncrypted != nil {
-		current.KeyEncrypted = p.KeyEncrypted
-	}
 	if p.Models != nil {
 		current.Models = p.Models
 	}
@@ -110,10 +121,24 @@ func (s *Store) UpdateChannel(ctx context.Context, id int64, p channel.UpdatePar
 		current.Weight = *p.Weight
 	}
 	if p.Status != nil {
-		current.Status = *p.Status
+		// Only an actual transition re-states the reason. The panel form submits
+		// status on every save, so treating an unchanged value as a fresh
+		// decision would turn a keys_exhausted disable into a manual one and
+		// silently cancel its cooldown recovery.
+		switch {
+		case *p.Status == channel.StatusEnabled:
+			current.Status = channel.StatusEnabled
+			current.DisabledReason = ""
+		case current.Status != channel.StatusDisabled:
+			current.Status = channel.StatusDisabled
+			current.DisabledReason = channel.DisableReasonManual
+		}
 	}
 	if p.AutoDisable != nil {
 		current.AutoDisable = normalizeAutoDisable(*p.AutoDisable)
+	}
+	if p.KeyPolicy != nil {
+		current.KeyPolicy = p.KeyPolicy.Normalize()
 	}
 	if p.ProxyURLEnc != nil {
 		current.ProxyURLEnc = p.ProxyURLEnc
@@ -140,19 +165,49 @@ func (s *Store) UpdateChannel(ctx context.Context, id int64, p channel.UpdatePar
 
 	_, err = tx.ExecContext(ctx, `
 UPDATE channels SET
-  name = $2, base_url = $3, api_key_enc = $4, models = $5, model_mapping = $6,
-  priority = $7, weight = $8, status = $9,
-  auto_disable_enabled = $10, auto_disable_threshold = $11, auto_disable_latency_seconds = $12,
-  auto_disable_status_codes = $13, auto_disable_keywords = $14, proxy_url_enc = $15,
-  quota_config = $16, quota_key_enc = $17, updated_at = now()
+  name = $2, base_url = $3, models = $4, model_mapping = $5,
+  priority = $6, weight = $7, status = $8,
+  auto_disable_enabled = $9, auto_disable_threshold = $10, auto_disable_latency_seconds = $11,
+  auto_disable_status_codes = $12, auto_disable_keywords = $13,
+  key_policy = $14, key_auto_disable_enabled = $15, key_auto_disable_threshold = $16,
+  key_auto_disable_status_codes = $17, key_auto_disable_keywords = $18, key_cooldown_minutes = $19,
+  proxy_url_enc = $20, quota_config = $21, quota_key_enc = $22,
+  disabled_reason = $23, updated_at = now()
 WHERE id = $1`,
-		id, current.Name, current.BaseURL, current.KeyEncrypted, current.Models, mapping,
+		id, current.Name, current.BaseURL, current.Models, mapping,
 		current.Priority, current.Weight, current.Status,
 		current.AutoDisable.Enabled, current.AutoDisable.Threshold, current.AutoDisable.LatencySeconds,
-		current.AutoDisable.StatusCodes, current.AutoDisable.Keywords, current.ProxyURLEnc,
-		quotaConfig, current.QuotaKeyEnc)
+		current.AutoDisable.StatusCodes, current.AutoDisable.Keywords,
+		current.KeyPolicy.Strategy, current.KeyPolicy.AutoDisable.Enabled, current.KeyPolicy.AutoDisable.Threshold,
+		current.KeyPolicy.AutoDisable.StatusCodes, current.KeyPolicy.AutoDisable.Keywords, current.KeyPolicy.CooldownMinutes,
+		current.ProxyURLEnc, quotaConfig, current.QuotaKeyEnc, nullText(current.DisabledReason))
 	if err != nil {
 		return nil, translateChannelErr(err)
+	}
+
+	if p.Keys != nil {
+		if err := syncChannelKeys(ctx, tx, id, current.Keys, p.Keys); err != nil {
+			return nil, err
+		}
+		// A full sync is the third way the last usable key can disappear, so it
+		// needs the same closing check as the two disable paths. Without it an
+		// admin who deletes the enabled rows and keeps a disabled one leaves a
+		// channel that reports itself up while every request to it fails.
+		var usable int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT count(*) FROM channel_keys WHERE channel_id = $1 AND status = $2`,
+			id, channel.StatusEnabled).Scan(&usable); err != nil {
+			return nil, fmt.Errorf("count usable channel keys: %w", err)
+		}
+		if usable == 0 && current.Status == channel.StatusEnabled {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE channels SET status = $2, disabled_reason = $3, updated_at = now() WHERE id = $1`,
+				id, channel.StatusDisabled, channel.DisableReasonKeysExhausted); err != nil {
+				return nil, fmt.Errorf("disable exhausted channel: %w", err)
+			}
+			current.Status = channel.StatusDisabled
+			current.DisabledReason = channel.DisableReasonKeysExhausted
+		}
 	}
 
 	// Abilities mirror the channel's routable names: its model list plus any
@@ -181,7 +236,10 @@ WHERE id = $1`,
 }
 
 // DisableChannel soft-deletes a channel and disables its abilities.
-func (s *Store) DisableChannel(ctx context.Context, id int64, audit channel.AuditEntry) (*channel.Record, error) {
+//
+// reason records why it went down (see channel.DisableReason*); only
+// keys_exhausted lets a later cooldown bring the channel back.
+func (s *Store) DisableChannel(ctx context.Context, id int64, reason string, audit channel.AuditEntry) (*channel.Record, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("begin disable channel: %w", err)
@@ -195,7 +253,8 @@ func (s *Store) DisableChannel(ctx context.Context, id int64, audit channel.Audi
 	before := auditChannelView(*current)
 
 	_, err = tx.ExecContext(ctx, `
-UPDATE channels SET status = $2, updated_at = now() WHERE id = $1`, id, channel.StatusDisabled)
+UPDATE channels SET status = $2, disabled_reason = $3, updated_at = now() WHERE id = $1`,
+		id, channel.StatusDisabled, reason)
 	if err != nil {
 		return nil, fmt.Errorf("disable channel: %w", err)
 	}
@@ -205,6 +264,7 @@ UPDATE channels SET status = $2, updated_at = now() WHERE id = $1`, id, channel.
 	}
 
 	current.Status = channel.StatusDisabled
+	current.DisabledReason = reason
 
 	audit.ObjectType = "channel"
 	audit.ObjectID = fmt.Sprint(id)
@@ -220,9 +280,25 @@ UPDATE channels SET status = $2, updated_at = now() WHERE id = $1`, id, channel.
 	return current, nil
 }
 
-// GetChannel loads one channel with its owner name.
+// initialDisabledReason marks a channel created in the disabled state as a
+// manual disable: it was an explicit choice, so no cooldown may undo it.
+func initialDisabledReason(status int) string {
+	if status == channel.StatusDisabled {
+		return channel.DisableReasonManual
+	}
+	return ""
+}
+
+// GetChannel loads one channel with its owner name and key pool.
 func (s *Store) GetChannel(ctx context.Context, id int64) (*channel.Record, error) {
-	return s.scanChannel(s.db.QueryRowContext(ctx, channelSelect+` WHERE c.id = $1`, id))
+	rec, err := s.scanChannel(s.db.QueryRowContext(ctx, channelSelect+` WHERE c.id = $1`, id))
+	if err != nil {
+		return nil, err
+	}
+	if err := attachKeys(ctx, s.db, []*channel.Record{rec}); err != nil {
+		return nil, err
+	}
+	return rec, nil
 }
 
 // ListRecords returns channels matching the filter.
@@ -250,7 +326,13 @@ func (s *Store) ListRecords(ctx context.Context, f channel.Filter) ([]*channel.R
 		}
 		out = append(out, rec)
 	}
-	return out, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("list channels: %w", err)
+	}
+	if err := attachKeys(ctx, s.db, out); err != nil {
+		return nil, 0, err
+	}
+	return out, total, nil
 }
 
 // buildChannelWhere turns a filter into a WHERE clause with numbered placeholders.
@@ -283,10 +365,14 @@ func buildChannelWhere(f channel.Filter) (string, []any) {
 }
 
 const channelSelect = `
-SELECT c.id, c.owner_id, COALESCE(u.name, ''), c.name, c.type, c.base_url, c.api_key_enc,
+SELECT c.id, c.owner_id, COALESCE(u.name, ''), c.name, c.type, c.base_url,
        array_to_json(c.models)::text, c.model_mapping, c.priority, c.weight, c.status, c.created_at, c.updated_at,
        c.auto_disable_enabled, c.auto_disable_threshold, c.auto_disable_latency_seconds,
        array_to_json(c.auto_disable_status_codes)::text, array_to_json(c.auto_disable_keywords)::text,
+       c.key_policy, c.key_auto_disable_enabled, c.key_auto_disable_threshold,
+       array_to_json(c.key_auto_disable_status_codes)::text, array_to_json(c.key_auto_disable_keywords)::text,
+       c.key_cooldown_minutes,
+       c.disabled_reason,
        c.proxy_url_enc, c.quota_config, c.quota_key_enc
 FROM channels c
 LEFT JOIN users u ON u.id = c.owner_id`
@@ -320,7 +406,13 @@ func loadChannelForUpdate(ctx context.Context, tx *sql.Tx, id int64) (*channel.R
 	if isNoRows(err) {
 		return nil, channel.ErrNotFound
 	}
-	return rec, err
+	if err != nil {
+		return nil, err
+	}
+	if err := attachKeys(ctx, tx, []*channel.Record{rec}); err != nil {
+		return nil, err
+	}
+	return rec, nil
 }
 
 // isNoRows reports whether err wraps sql.ErrNoRows.
@@ -331,21 +423,28 @@ func isNoRows(err error) bool {
 // scanChannelRow decodes one channel row.
 //
 // TEXT[] columns cannot be scanned straight into []string through
-// database/sql, so they go through pgtype.FlatArray.
+// database/sql, so they go through array_to_json. Keys are loaded separately
+// by attachKeys.
 func scanChannelRow(row scanner) (*channel.Record, error) {
 	var rec channel.Record
 	var modelsJSON []byte
 	var mapping []byte
 	var codesJSON, keywordsJSON, quotaConfig []byte
+	var keyCodesJSON, keyKeywordsJSON []byte
+	var disabledReason sql.NullString
 
 	err := row.Scan(&rec.ID, &rec.OwnerID, &rec.OwnerName, &rec.Name, &rec.Type, &rec.BaseURL,
-		&rec.KeyEncrypted, &modelsJSON, &mapping, &rec.Priority, &rec.Weight, &rec.Status,
+		&modelsJSON, &mapping, &rec.Priority, &rec.Weight, &rec.Status,
 		&rec.CreatedAt, &rec.UpdatedAt,
 		&rec.AutoDisable.Enabled, &rec.AutoDisable.Threshold, &rec.AutoDisable.LatencySeconds,
-		&codesJSON, &keywordsJSON, &rec.ProxyURLEnc, &quotaConfig, &rec.QuotaKeyEnc)
+		&codesJSON, &keywordsJSON,
+		&rec.KeyPolicy.Strategy, &rec.KeyPolicy.AutoDisable.Enabled, &rec.KeyPolicy.AutoDisable.Threshold,
+		&keyCodesJSON, &keyKeywordsJSON, &rec.KeyPolicy.CooldownMinutes,
+		&disabledReason, &rec.ProxyURLEnc, &quotaConfig, &rec.QuotaKeyEnc)
 	if err != nil {
 		return nil, fmt.Errorf("scan channel: %w", err)
 	}
+	rec.DisabledReason = disabledReason.String
 	if err := json.Unmarshal(modelsJSON, &rec.Models); err != nil {
 		return nil, fmt.Errorf("decode models: %w", err)
 	}
@@ -363,6 +462,13 @@ func scanChannelRow(row scanner) (*channel.Record, error) {
 		return nil, fmt.Errorf("decode auto_disable_keywords: %w", err)
 	}
 	rec.AutoDisable = normalizeAutoDisable(rec.AutoDisable)
+	if err := json.Unmarshal(keyCodesJSON, &rec.KeyPolicy.AutoDisable.StatusCodes); err != nil {
+		return nil, fmt.Errorf("decode key_auto_disable_status_codes: %w", err)
+	}
+	if err := json.Unmarshal(keyKeywordsJSON, &rec.KeyPolicy.AutoDisable.Keywords); err != nil {
+		return nil, fmt.Errorf("decode key_auto_disable_keywords: %w", err)
+	}
+	rec.KeyPolicy = rec.KeyPolicy.Normalize()
 	if err := json.Unmarshal(quotaConfig, &rec.QuotaConfig); err != nil {
 		return nil, fmt.Errorf("decode quota_config: %w", err)
 	}
@@ -468,6 +574,15 @@ func nullJSON(v any, encoded []byte) any {
 	return encoded
 }
 
+// nullText maps the empty string to SQL NULL, which the disabled_reason CHECK
+// requires for "no reason" (an empty string is not one of the allowed values).
+func nullText(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
 func marshalMapping(m map[string]string) ([]byte, error) {
 	if m == nil {
 		return []byte("{}"), nil
@@ -479,19 +594,30 @@ func marshalMapping(m map[string]string) ([]byte, error) {
 	return b, nil
 }
 
-// auditChannelView is the redacted shape stored in audit_logs: never the key.
+// auditChannelView is the redacted shape stored in audit_logs: never a key.
 func auditChannelView(rec channel.Record) map[string]any {
+	enabledKeys := 0
+	for _, k := range rec.Keys {
+		if k.Status == channel.StatusEnabled {
+			enabledKeys++
+		}
+	}
 	return map[string]any{
-		"name":          rec.Name,
-		"type":          rec.Type,
-		"base_url":      rec.BaseURL,
-		"models":        rec.Models,
-		"model_mapping": rec.ModelMapping,
-		"priority":      rec.Priority,
-		"weight":        rec.Weight,
-		"status":        rec.Status,
-		"auto_disable":  rec.AutoDisable,
-		"quota_query":   rec.QuotaConfig.Enabled,
+		"name":             rec.Name,
+		"type":             rec.Type,
+		"base_url":         rec.BaseURL,
+		"models":           rec.Models,
+		"model_mapping":    rec.ModelMapping,
+		"priority":         rec.Priority,
+		"weight":           rec.Weight,
+		"status":           rec.Status,
+		"disabled_reason":  rec.DisabledReason,
+		"auto_disable":     rec.AutoDisable,
+		"key_policy":       rec.KeyPolicy.Strategy,
+		"key_auto_disable": rec.KeyPolicy.AutoDisable.Enabled,
+		"keys_total":       len(rec.Keys),
+		"keys_enabled":     enabledKeys,
+		"quota_query":      rec.QuotaConfig.Enabled,
 	}
 }
 

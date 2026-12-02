@@ -512,6 +512,41 @@ GET /api/channels?type=openai&model=gpt-4o&status=1&mine=1&page=1&page_size=50
         "weight": 100,
         "status": 1,
         "health": "ok",
+        "key_policy": {
+          "strategy": "round_robin",
+          "auto_disable": {
+            "enabled": false,
+            "threshold": 3,
+            "status_codes": [401, 403],
+            "keywords": []
+          },
+          "cooldown_minutes": 0
+        },
+        "keys_enabled": 1,
+        "keys": [
+          {
+            "id": 12,
+            "label": "主账号",
+            "hint": "abcd",
+            "weight": 0,
+            "status": 1,
+            "disabled_at": null,
+            "disabled_until": null,
+            "created_at": "2026-11-01T00:00:00Z",
+            "updated_at": "2026-11-01T00:00:00Z"
+          },
+          {
+            "id": 13,
+            "label": "备用账号",
+            "hint": "wxyz",
+            "weight": 100,
+            "status": 2,
+            "disabled_at": "2026-11-30T02:11:00Z",
+            "disabled_until": "2026-11-30T03:11:00Z",
+            "created_at": "2026-11-01T00:00:00Z",
+            "updated_at": "2026-11-30T02:11:00Z"
+          }
+        ],
         "quota_config": {
           "enabled": false,
           "url": "",
@@ -555,9 +590,32 @@ GET /api/channels?type=openai&model=gpt-4o&status=1&mine=1&page=1&page_size=50
 | 字段 | admin |
 |---|---|
 | `name` / `type` / `models` / `priority` / `weight` / `status` / `health` / `base_url` / `model_mapping` / `quota_config` / `quota_key_configured` / `quota` | ✅ |
-| `api_key` / `quota_key` | ❌（永远不返回；`quota_key_configured` 仅表示是否已保存独立额度凭据） |
+| `key_policy` / `keys_enabled` | ✅（所有可见该渠道的用户均返回） |
+| `disabled_reason` | ✅（仅渠道停用时返回，取值 `manual` / `auto` / `keys_exhausted`；启用时**字段缺失**） |
+| `keys` | ✅（权限门 `canEditChannel` 与 `base_url` / `model_mapping` 一致；本节接口要求 admin，故实际仅 admin 可见。无权限时**字段缺失**，不是空数组） |
+| `keys[].key` / `api_key` / `quota_key` | ❌（永远不返回；`keys[].hint` 仅为末 4 位，`quota_key_configured` 仅表示是否已保存独立额度凭据） |
 
 `can_edit` 表示当前用户是否有权修改（admin 恒为 `true`）。
+
+**密钥池视图字段**：`keys_enabled` 为启用中的密钥数量（整数）。`keys` 每项字段如下，时间为 RFC3339 UTC 或 `null`：
+
+| 字段 | 说明 |
+|---|---|
+| `id` | 密钥 ID，`PUT` 全量同步与 enable/disable 端点均以此定位 |
+| `label` | 管理员填写的展示名，可为空 |
+| `hint` | 明文密钥的**末 4 位**（不足 4 位则全给），仅用于让管理员区分同一账号的多个密钥 |
+| `weight` | 权重，范围 `[0, 1000]` |
+| `status` | 1=启用，2=已禁用（含自动摘除与人工停用） |
+| `disabled_at` | 被摘除/停用的时刻；从未禁用为 `null` |
+| `disabled_until` | 冷却到期时刻；`cooldown_minutes = 0`（只能人工恢复）时为 `null` |
+
+**「耗尽」按 `status` 判定，不按可解密性**：连带停用渠道的收尾检查统计的是 `status=1` 的密钥。若某把密钥启用但其密文无法解密（例如 `ENCRYPTION_KEY` 被换过或数据损坏），缓存重建会把它排除在路由之外，但**不会**把它自动摘除、也不会因此停用渠道。这是刻意的：一把解不开的密钥属于运维故障而非凭据失效，若据此自动摘除，一个错误的 `ENCRYPTION_KEY` 会级联停用所有渠道且难以回滚。可观察信号是「`status=1` 但 `hint` 为空字符串」——`hint` 解密失败时留空，据此可定位坏密钥并人工替换。
+
+密钥池的落库结构、调度策略与密钥级自动摘除规则见 `POST /api/channels` 下的说明。渠道视图（`GET /api/channels`、`GET /api/channels/:id`，以及创建/更新/删除与密钥启停端点的响应 `data`）字段一致。
+
+#### GET /api/channels/:id
+
+admin。返回单个渠道，响应 `data` 的字段与 `GET /api/channels` 的列表项完全一致（含 `key_policy` / `keys_enabled` / `keys`）。渠道不存在返回 HTTP 404 `not_found`。
 
 #### POST /api/channels
 
@@ -568,7 +626,15 @@ admin 添加渠道，渠道进入共享池。
   "name": "openai-primary",
   "type": "openai",
   "base_url": "https://api.openai.com/v1",
-  "api_key": "sk-...",
+  "keys": [
+    {"label": "主账号", "key": "sk-...", "weight": 0},
+    {"label": "备用账号", "key": "sk-...", "weight": 100}
+  ],
+  "key_policy": {
+    "strategy": "round_robin",
+    "auto_disable": {"enabled": false, "threshold": 3, "status_codes": [401, 403], "keywords": []},
+    "cooldown_minutes": 0
+  },
   "models": ["gpt-4o", "gpt-4o-mini"],
   "model_mapping": {"gpt-4o": "gpt-4o-2024-08-06"},
   "priority": 10,
@@ -584,26 +650,99 @@ admin 添加渠道，渠道进入共享池。
 | `name` | 必填，全局唯一，长度 ≤ 128 |
 | `type` | `openai` / `claude` / `gemini` |
 | `base_url` | 必填，合法 `http`/`https` URL，且是完整 API 根路径（含版本段） |
-| `api_key` | 必填，长度 ≥ 8 |
+| `keys` | 必填；密钥池数组，1–64 项，每项 `{label?, key, weight?}`，见下。原单数 `api_key` 字段**已移除** |
 | `models` | 必填，非空数组，每项长度 ≤ 255 |
 | `model_mapping` | 可选；对象；将对外模型名映射为上游模型名，对外模型保存后自动纳入路由 |
 | `priority` | 可选，默认 0 |
 | `weight` | 可选，默认 0，范围 `[0, 1000]` |
 | `status` | 可选，默认 1 |
-| `auto_disable` | 可选；对象 `{enabled, threshold, latency_seconds, status_codes, keywords}`，见下 |
+| `auto_disable` | 可选；对象 `{enabled, threshold, latency_seconds, status_codes, keywords}`，见下（**渠道级**自动禁用） |
+| `key_policy` | 可选；对象 `{strategy, auto_disable, cooldown_minutes}`，见下。省略时后端取默认值：`round_robin`、密钥级自动摘除关闭、`threshold` 3、`status_codes` `[401,403]`、`cooldown_minutes` 0 |
 | `proxy_url` | 可选；出站代理 URL，scheme 限 `http/https/socks5/socks5h`，≤2048 字符；凭据加密落库，**永不返回**（视图仅 `proxy_configured: bool`）。更新时缺省/null 保持、`""` 清除 |
 | `quota_config` | 可选；自定义上游额度查询配置，见下。`enabled=false` 时关闭自定义查询并恢复内置识别 |
 | `quota_key` | 可选；`quota_config.auth_source=custom_key` 时必填，8–4096 字符且不含换行；AES-256-GCM 加密落库，**永不返回**。更新时留空保持旧凭据；切换为其它鉴权或关闭自定义查询时自动清除 |
 
-**自动禁用（`auto_disable`）**：`enabled` 开关；`threshold` 连续命中次数 `[1, 1000]`（默认 5）；`latency_seconds` 耗时阈值 `[0, 3600]`（0 表示不检查）；`status_codes` HTTP 状态码列表（≤50 项，100–599）；`keywords` 上游错误关键字列表（≤50 项，1–128 字符，不区分大小写）。任一条件命中即计一次失败，**连续** `threshold` 次后渠道自动停用（`status=2`），写 `channel.auto_disable` 审计（actor 为系统/NULL）；成功或未命中则清零计数。客户端取消（`end_reason=client_gone`，含传输层 499）**不计为命中，也不清零已有计数**，与 cooldown/用量错误口径一致——即使 `status_codes` 列入 499 或取消请求超过耗时阈值。计数在 relay 进程内存中，重启清零；**恢复为手动**（重新启用渠道）。
+校验失败统一返回 HTTP 400 `invalid_request`。
 
-**创建成功后**：同一事务写 `channels` + `abilities` + `audit_logs`；提交后触发缓存重建。
+**渠道级自动禁用（`auto_disable`）**：`enabled` 开关；`threshold` 连续命中次数 `[1, 1000]`（默认 5）；`latency_seconds` 耗时阈值 `[0, 3600]`（0 表示不检查）；`status_codes` HTTP 状态码列表（≤50 项，100–599）；`keywords` 上游错误关键字列表（≤50 项，1–128 字符，不区分大小写）。任一条件命中即计一次失败，**连续** `threshold` 次后渠道自动停用（`status=2`），写 `channel.auto_disable` 审计（actor 为系统/NULL）；成功或未命中则清零计数。客户端取消（`end_reason=client_gone`，含传输层 499）**不计为命中，也不清零已有计数**，与 cooldown/用量错误口径一致——即使 `status_codes` 列入 499 或取消请求超过耗时阈值。计数在 relay 进程内存中，重启清零；**恢复为手动**（重新启用渠道）。
+
+**密钥池（`keys`）**：渠道的上游凭据由「单个 API Key」升级为「密钥池」，落库于 `channel_keys` 表（`id` / `channel_id` / `position` / `label` / `key_enc` / `weight` / `status` / `disabled_at` / `disabled_until` / `created_at` / `updated_at`）。`position` 决定池内顺序，同时也是轮询次序；`status` 1=启用、2=已禁用；`weight` 范围 `[0, 1000]`。一个渠道至少 1 个密钥、至多 64 个。密钥以 AES-256-GCM 加密落库，**任何接口都不返回明文**（视图只给 `hint`，即末 4 位）。`channels.api_key_enc` 列已由迁移 0006 删除，存量渠道的单密钥被迁移为该渠道密钥池的第一行。
+
+| 字段 | 规则 |
+|---|---|
+| `key` | 必填，8–4096 字符且不含换行；同一次提交内明文 `key` 不得重复 |
+| `label` | 可选，≤128 字符且不含换行，仅用于区分同一账号的多个密钥 |
+| `weight` | 可选，省略视为 0，范围 `[0, 1000]`；仅加权策略参与计算 |
+
+**调度策略（`key_policy.strategy`）**
+
+| 值 | 名称 | 说明 |
+|---|---|---|
+| `round_robin` | 轮询 | 默认。按池内顺序依次循环，分布最均匀 |
+| `weighted_round_robin` | 加权轮询 | 按 `weight` 比例精确分配（游标在权重轴上推进，不是概率近似）；全部权重为 0 时退化为普通轮询 |
+| `random` | 随机 | 每次独立等概率抽取；无共享游标，多副本部署天然均衡 |
+| `weighted_random` | 加权随机 | 按 `weight` 概率抽取；全部权重为 0 时等概率 |
+| `least_used` | 最少并发 | 选在途请求数最少的密钥；**并列最小负载的密钥之间轮转**（权重非零时按权重比例轮转），不是固定取池内第一把——否则空闲池会把串行流量全部压给第一把密钥。在途计数是**进程内**的，多副本部署时每个副本各自均衡 |
+
+调度只在该渠道**启用中的密钥**之间进行；被自动摘除或人工停用的密钥不参与。轮询游标与在途计数都是进程内状态，重启后从零开始。`key_policy` 其余字段范围：`auto_disable.threshold` `[1, 1000]`；`auto_disable.status_codes` ≤50 项、每项 100–599；`auto_disable.keywords` ≤50 项、每项 1–128 非空白字符；`cooldown_minutes` `[0, 10080]`（7 天）。
+
+**密钥级自动摘除（`key_policy.auto_disable`）**：与上面的渠道级 `auto_disable` 是**两个独立的层**，互不影响：
+
+| 层 | 配置字段 | 判定条件 | 触发动作 | 恢复 |
+|---|---|---|---|---|
+| 渠道级 | `auto_disable_*` | 耗时阈值、状态码、错误关键字 | 停用整个渠道（`status=2`、abilities 置 false） | 人工 |
+| 密钥级 | `key_auto_disable_*` | 仅状态码、错误关键字（**无耗时条件**：慢密钥仍然可用，摘掉它只会把延迟转移到下一个密钥） | 只摘除该密钥，同渠道其余密钥继续服务 | 冷却到期自动，或人工 |
+
+两层的失败计数都按「连续」计：一次成功、一次不匹配条件的失败、一次触发、以及进程重启，都会清零。客户端主动断开（`end_reason=client_gone`，含传输层 499）**既不计入也不清零**任何一层的连续失败计数。密钥级默认状态码为 `[401, 403]`（凭据失效的典型信号），渠道级默认为空数组（不配置就不触发）。
+
+摘除后 `disabled_at` 记时间；`cooldown_minutes > 0` 时写 `disabled_until = 摘除时刻 + 冷却时长`，到期后由缓存重建循环（默认 30 秒一次）自动放回池中，因此**实际恢复时刻可能比 `disabled_until` 晚最多一个重建周期**；若该渠道是因全灭而停用，同一次回收会一并恢复渠道（见下方「全灭与恢复」）。回收是尽力而为的维护动作，其失败只记日志，不会阻塞路由缓存刷新。`cooldown_minutes = 0` 时 `disabled_until` 为 `null`，表示只能人工恢复。
+
+**特殊规则（全灭与恢复）**：当一个渠道的最后一个可用密钥被摘除时（自动摘除或人工停用皆然），整个渠道会被连带停用（`status` 置 2、abilities 置 false），并额外写一条渠道审计。
+
+渠道停用时会记录 `disabled_reason`，取值三种，**只有 `keys_exhausted` 允许自动恢复**：
+
+| `disabled_reason` | 含义 | 冷却到期是否自动启用渠道 |
+| --- | --- | --- |
+| `keys_exhausted` | 仅因密钥池全灭而停用 | **是**——密钥归队的同一次回收里，渠道与 abilities 一并恢复，写 `channel.auto_enable` 审计 |
+| `manual` | 管理员手动停用（`PUT` 置 `status=2` 或 `DELETE`） | 否 |
+| `auto` | 渠道级自动禁用命中 | 否（沿用手动恢复语义） |
+
+因此「整池失效 + 配置了冷却」的渠道可以自愈，而管理员手动关掉的渠道永远不会自己开回来。原因显式落库而非按状态推断：管理员可能在一个密钥恰好全部禁用的渠道上手动停用，推断会误开。迁移 0007 把存量停用渠道回填为 `manual`（来源不明时不授予自动恢复）。
+
+**原因不被覆盖**：`keys_exhausted` 只在渠道**由启用态转为停用态**的那一刻写入。若渠道此前已因 `manual` 或 `auto` 停用，之后再停用（或自动摘除）最后一把可用密钥**不会**改写原因——否则冷却到期就会撤销管理员的手动停用。创建时即 `status=2` 的渠道记为 `manual`。
+
+同理，`PUT` 的 `status` **只在值真正发生变化时**才算重新表态：重发渠道当前已有的 `status=2`（面板表单每次保存都会带上该字段）**不会**把 `keys_exhausted` 改写成 `manual`，因此编辑一个已停用渠道的标签等无关字段不会静默取消它的冷却自愈。只有「启用 → 停用」的跃迁才记为 `manual`。
+
+人工重新启用某个密钥**不会**自动把渠道启用回来（该次回收没有密钥归队，不触发恢复），渠道恢复必须是显式操作。
+
+**创建成功后**：同一事务写 `channels` + `channel_keys` + `abilities` + `audit_logs`；提交后触发缓存重建。
 
 #### PUT /api/channels/:id
 
-owner 或 admin。字段同 POST，但所有字段可选。**特殊规则**：`api_key` 传空字符串表示不修改原 key。
+admin。字段同 POST，但所有字段可选。原单数 `api_key` 字段**已移除**。
 
-修改 `models` / `priority` / `weight` 时，同一事务内重建该渠道的 `abilities`。
+**特殊规则（`keys` 全量同步）**：`keys` 的语义是**全量同步**，不是增量修改。
+
+- 整个 `keys` 字段缺失 → 不改动密钥池，其它字段照常更新。
+- 提供 `keys`（必须至少 1 项）→ 提交后的密钥池与数组完全一致，**数组顺序即池内顺序**（`position`），可用于调整轮询次序。
+- 每项带 `id` 表示更新该已存密钥：`key` 传空字符串或省略表示**保留库里原密钥**，传非空表示替换；不带 `id` 表示新增，此时 `key` 必填。
+- 提交后未出现的原有 `id` 会被**删除**。
+- `id` 必须属于该渠道，重复 `id` 报错。
+- 密钥的启用/停用状态**不能**通过本接口修改（避免保存表单时把已摘除的失效密钥误放回池中），必须使用下面的 enable / disable 端点。
+- 若同步后密钥池为空，返回 HTTP 400 `invalid_request`。
+- **同步后收尾检查**：全量同步是「最后一把可用密钥消失」的第三条路径（另两条是自动摘除与人工停用）。若同步后渠道仍处启用态但已无启用密钥（例如删掉启用中的行、只留下已停用的行再保存），同一事务内会连带停用渠道并记 `keys_exhausted`，abilities 一并置 false，避免出现「面板显示启用、请求全部失败」的渠道。
+
+`key_policy` 可单独更新，省略即不改。修改 `models` / `priority` / `weight` 时，同一事务内重建该渠道的 `abilities`。
+
+#### POST /api/channels/:id/keys/:keyId/enable
+
+admin，无请求体。人工启用一个被自动摘除或人工停用的密钥（`status` 置 1，清除 `disabled_at` / `disabled_until`）。
+
+#### POST /api/channels/:id/keys/:keyId/disable
+
+admin，无请求体。人工停用一个密钥（`status` 置 2），停用后该密钥不参与调度。
+
+两个端点的响应 shape 与既有渠道端点一致：`{"success":true,"data":<渠道视图>}`。成功后触发路由缓存重建，并分别写 `channel_key.enable` / `channel_key.disable` 审计。**错误**：渠道不存在 → 404 `not_found`；`keyId` 不属于该渠道 → 404 `not_found`（消息 `channel key not found`）；非 owner/admin → 403 `forbidden`。人工启用密钥**不会**连带把已停用的渠道启用回来。
 
 #### DELETE /api/channels/:id
 
@@ -639,7 +778,9 @@ admin。测试已保存渠道的连通性。
 
 #### POST /api/channels/fetch-models
 
-admin。代理上游模型目录，供渠道表单勾选模型。请求体 `{type, base_url, api_key, proxy_url?, channel_id?}`（`api_key` 可为空，兼容无鉴权上游；传 `channel_id` 时空 `proxy_url`/`api_key` 回退到已存渠道的解密值，编辑态无需回显密钥）；网关按协议拼接 `GET {base_url}/models` 并设置对应鉴权头，10 秒超时，响应体上限 1 MiB。**不跟随重定向**（含代理 client）：net/http 会把鉴权头复制到重定向请求，跟随 302 等于把上游密钥交给跳转目标，故重定向一律按上游错误处理。
+admin。代理上游模型目录，供渠道表单勾选模型。请求体 `{type, base_url, api_key, proxy_url?, channel_id?, key_id?}`（`api_key` 可为空，兼容无鉴权上游；传 `channel_id` 时空 `proxy_url`/`api_key` 回退到已存渠道的解密值，编辑态无需回显密钥）；网关按协议拼接 `GET {base_url}/models` 并设置对应鉴权头，10 秒超时，响应体上限 1 MiB。**不跟随重定向**（含代理 client）：net/http 会把鉴权头复制到重定向请求，跟随 302 等于把上游密钥交给跳转目标，故重定向一律按上游错误处理。
+
+**带外探测的凭据口径**：`POST /api/channels/fetch-models`、`POST /api/channels/test`、`POST /api/channels/quota/test` 这三个针对「未落库草稿配置」的接口**继续使用单数 `api_key`**，不接受 `keys` 数组。可选字段 `key_id`（整数）仅在传了 `channel_id` 回退到已存渠道时有意义，用于指定探测该渠道密钥池中的哪一个密钥；不传则用该渠道的第一个启用密钥（全部禁用时退化为池中第一个）。显式传了 `api_key` 时以显式值优先（沿用既有「显式凭据覆盖已存值」规则）。`key_id` 不属于该渠道 → HTTP 400 `invalid_request`，消息 `key_id does not belong to this channel`。
 
 **响应**：`{"success":true,"data":{"items":["gpt-4o",...]}}`（去重、字典序；Gemini 的 `models/` 前缀已剥离）。上游不可达或非 200 返回 502 `upstream_error`。
 
@@ -657,7 +798,7 @@ admin。批量刷新当前页渠道，请求体 `{"ids":[1,2,3]}`；`ids` 必填
 
 #### POST /api/channels/quota/test
 
-admin。脚本配置保存前的草稿测试，请求体 `{channel_id?, base_url, api_key?, proxy_url?, quota_key?, quota_config}`；仅支持 `quota_config.mode=script`。编辑已保存渠道时可传 `channel_id`，显式提供的凭据覆盖已存值，留空则回退到已存值。响应 shape 与单渠道刷新一致；无效草稿返回 HTTP 400，脚本运行结果（含失败）返回 HTTP 200。**不写数据库、不更新缓存、不使已有快照失效**，并复用批量刷新的并发限制与 CSRF 校验。
+admin。脚本配置保存前的草稿测试，请求体 `{channel_id?, base_url, api_key?, proxy_url?, quota_key?, quota_config, key_id?}`；仅支持 `quota_config.mode=script`。编辑已保存渠道时可传 `channel_id`，显式提供的凭据覆盖已存值，留空则回退到已存值（回退时 `api_key` 取自密钥池，`key_id` 口径见 `POST /api/channels/fetch-models`）。响应 shape 与单渠道刷新一致；无效草稿返回 HTTP 400，脚本运行结果（含失败）返回 HTTP 200。**不写数据库、不更新缓存、不使已有快照失效**，并复用批量刷新的并发限制与 CSRF 校验。
 
 **额度快照契约**
 
@@ -787,7 +928,7 @@ JSON Pointer 遵循 RFC 6901 的 `/` 分段、`~0`（`~`）与 `~1`（`/`）转�
 
 #### POST /api/channels/test
 
-admin。**瞬态测活**：用未落库的渠道配置 `{type, base_url, api_key, model, prompt?, proxy_url?, channel_id?}` 走一次真实 relay 探测（`channel_id` 回退规则同上），响应 shape 与 `POST /api/channels/:id/test` 相同。校验与创建一致（`api_key` ≥ 8，`model` 1–255）。不写 usage_logs、不落库。
+admin。**瞬态测活**：用未落库的渠道配置 `{type, base_url, api_key, model, prompt?, proxy_url?, channel_id?, key_id?}` 走一次真实 relay 探测（`channel_id` 与 `key_id` 回退规则同 `POST /api/channels/fetch-models`），响应 shape 与 `POST /api/channels/:id/test` 相同。校验与创建一致（`api_key` ≥ 8，`model` 1–255）。不写 usage_logs、不落库。
 
 #### GET /api/models
 
@@ -1196,6 +1337,8 @@ GET /api/audit-logs?actor_user_id=1&object_type=channel&object_id=1&start=...&en
 
 返回管理操作记录（谁、何时、对什么、改前改后）。`before` / `after` 中的 `api_key` 等敏感字段已脱敏。
 
+`object_type` 取值含 `channel` 与 `channel_key`（后者的 `object_id` 为密钥 ID）。密钥级动作清单：`channel_key.auto_disable`（连续失败自动摘除，actor 为系统/NULL）、`channel_key.enable`、`channel_key.disable`（人工启停）；渠道级另有 `channel.auto_enable`（冷却到期使全灭渠道自愈，actor 为系统/NULL）；其 `before` / `after` 只有 `label`、`weight`、`status`、`disabled_at`、`disabled_until`，**绝不含密钥明文或密文**。渠道（`object_type=channel`）的审计视图另外新增 `key_policy`（策略名）、`key_auto_disable`（布尔）、`keys_total`、`keys_enabled`、`disabled_reason` 五个字段。
+
 ### 5.8 健康检查与指标
 
 #### GET /health
@@ -1328,3 +1471,6 @@ X-RateLimit-Reset: 1762300030
 | 2026-11-30 | 新增 `POST /v1/responses`（OpenAI Responses API）入口契约：字段映射、不支持项与忽略项、非流式响应、SSE 事件映射、`entry_protocol=openai_responses` |
 | 2026-11-30 | canon 新增 `reasoning_effort`：`/v1/chat/completions` 与 `/v1/responses`（`reasoning.effort`）均转发给 OpenAI 兼容上游，Claude / Gemini 上游忽略而不报错 |
 | 2026-11-30 | PR #23 评审修正：Responses id 始终为 `resp_*`（不转发 `chatcmpl-*`）；流式 `message_stop` 按停止原因渲染 `completed` / `incomplete` / `failed`；流式 usage 补报缓存读；`json_schema` 强制要求 `name` 与 `schema`；流式生命周期回显 `instructions` |
+| 2026-12-02 | 独立复核修复：`keys` 全量同步补「无可用密钥则连带停用渠道」的收尾检查；`PUT` 的 `status` 仅在值真正变化时才重设 `disabled_reason`（重发未变值不再取消冷却自愈）；`Pick` 防御分支释放已持有的规则租约；冷却回收改为先锁渠道行再改密钥，与另两条路径锁顺序一致 |
+| 2026-12-02 | 渠道停用原因与冷却自愈：迁移 0007 新增 `channels.disabled_reason`（`manual` / `auto` / `keys_exhausted`，存量停用回填 `manual`）并删除与唯一约束重复的 `idx_channel_keys_channel`；冷却到期回收密钥时，因全灭而停用的渠道连同 abilities 一并恢复并写 `channel.auto_enable` 审计，手动停用与渠道级自动禁用不受影响；`least_used` 并列最小负载改为轮转；视图新增 `disabled_reason` |
+| 2026-12-02 | 渠道密钥池：新增 `channel_keys` 表与迁移 0006（删除 `channels.api_key_enc`，存量单密钥迁为池内第一行）；`POST` / `PUT /api/channels` 请求体的 `api_key` 改为 `keys`（`PUT` 为全量同步，数组顺序即池内顺序）；渠道视图新增 `key_policy` / `keys_enabled`（所有人可见）与 `keys`（仅 owner 或 admin，`hint` 为末 4 位）；新增五种调度策略与密钥级自动摘除（无耗时条件、可选冷却、末位密钥被摘除时连带停用渠道）；新增 `POST /api/channels/:id/keys/:keyId/enable|disable`；三个带外探测接口新增可选 `key_id`；审计新增 `channel_key` 对象类型与三个动作 |

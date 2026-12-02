@@ -69,8 +69,8 @@ func TestManager_InitialSnapshotIsEmpty(t *testing.T) {
 func TestManager_RebuildLoadsChannels(t *testing.T) {
 	store := &fakeStore{
 		channels: []*Channel{
-			{ID: 1, Status: StatusEnabled, Models: []string{"m"}, KeyEncrypted: []byte{1}},
-			{ID: 2, Status: StatusDisabled, Models: []string{"m"}, KeyEncrypted: []byte{2}},
+			{ID: 1, Status: StatusEnabled, Models: []string{"m"}, Keys: []Key{{ID: 1, Status: StatusEnabled}}},
+			{ID: 2, Status: StatusDisabled, Models: []string{"m"}, Keys: []Key{{ID: 2, Status: StatusEnabled}}},
 		},
 		abilities: map[int64][]string{1: {"m"}, 2: {"m"}},
 		rules:     map[int64][]Rule{1: {{ID: 9, ChannelID: 1, Type: RuleReject}}},
@@ -83,7 +83,7 @@ func TestManager_RebuildLoadsChannels(t *testing.T) {
 	got := cache.Candidates("m")
 	require.Len(t, got, 1, "disabled channels must not be routable")
 	assert.Equal(t, int64(1), got[0].ID)
-	assert.Equal(t, "sk-decrypted", got[0].APIKey)
+	assert.Equal(t, "sk-decrypted", got[0].PrimaryKey())
 	require.Len(t, got[0].Rules, 1)
 	assert.Equal(t, RuleReject, got[0].Rules[0].Type)
 
@@ -95,7 +95,7 @@ func TestManager_RebuildLoadsChannels(t *testing.T) {
 
 func TestManager_RebuildSkipsUndecryptableChannel(t *testing.T) {
 	store := &fakeStore{
-		channels:  []*Channel{{ID: 1, Status: StatusEnabled, Models: []string{"m"}, KeyEncrypted: []byte{1}}},
+		channels:  []*Channel{{ID: 1, Status: StatusEnabled, Models: []string{"m"}, Keys: []Key{{ID: 1, Status: StatusEnabled}}}},
 		abilities: map[int64][]string{1: {"m"}},
 	}
 	m := NewManager(store, fakeCipher{failFor: 1}, discardLogger())
@@ -106,7 +106,7 @@ func TestManager_RebuildSkipsUndecryptableChannel(t *testing.T) {
 
 func TestManager_RebuildFailureKeepsPrevious(t *testing.T) {
 	store := &fakeStore{
-		channels:  []*Channel{{ID: 1, Status: StatusEnabled, Models: []string{"m"}, KeyEncrypted: []byte{1}}},
+		channels:  []*Channel{{ID: 1, Status: StatusEnabled, Models: []string{"m"}, Keys: []Key{{ID: 1, Status: StatusEnabled}}}},
 		abilities: map[int64][]string{1: {"m"}},
 	}
 	m := NewManager(store, fakeCipher{}, discardLogger())
@@ -148,7 +148,7 @@ func TestManager_NotifyChangeIsNonBlocking(t *testing.T) {
 
 func TestManager_RunRebuildsOnTrigger(t *testing.T) {
 	store := &fakeStore{
-		channels:  []*Channel{{ID: 1, Status: StatusEnabled, Models: []string{"m"}, KeyEncrypted: []byte{1}}},
+		channels:  []*Channel{{ID: 1, Status: StatusEnabled, Models: []string{"m"}, Keys: []Key{{ID: 1, Status: StatusEnabled}}}},
 		abilities: map[int64][]string{1: {"m"}},
 	}
 	m := NewManager(store, fakeCipher{}, discardLogger())
@@ -197,7 +197,7 @@ func TestManager_RunStopsOnContextCancel(t *testing.T) {
 
 func TestManager_ConcurrentReadsDuringRebuild(t *testing.T) {
 	store := &fakeStore{
-		channels:  []*Channel{{ID: 1, Status: StatusEnabled, Models: []string{"m"}, KeyEncrypted: []byte{1}}},
+		channels:  []*Channel{{ID: 1, Status: StatusEnabled, Models: []string{"m"}, Keys: []Key{{ID: 1, Status: StatusEnabled}}}},
 		abilities: map[int64][]string{1: {"m"}},
 	}
 	m := NewManager(store, fakeCipher{}, discardLogger())
@@ -223,3 +223,24 @@ func TestManager_ConcurrentReadsDuringRebuild(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+// ListChannelKeys mirrors what the real store returns for the fake channels:
+// one stored ciphertext per key, so Rebuild can attach and decrypt them.
+func (f *fakeStore) ListChannelKeys(context.Context) (map[int64][]KeyRecord, error) {
+	out := make(map[int64][]KeyRecord, len(f.channels))
+	for _, ch := range f.channels {
+		for _, k := range ch.Keys {
+			out[ch.ID] = append(out[ch.ID], KeyRecord{
+				ID:           k.ID,
+				Position:     0,
+				Label:        k.Label,
+				KeyEncrypted: []byte{byte(k.ID)},
+				Weight:       k.Weight,
+				Status:       k.Status,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeStore) ReapExpiredKeys(context.Context) (int64, error) { return 0, nil }

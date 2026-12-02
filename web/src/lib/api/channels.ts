@@ -50,6 +50,17 @@ export function deleteChannel(id: number): Promise<null> {
   return apiFetch<null>(`/api/channels/${id}`, { method: "DELETE" })
 }
 
+// Key status is changed through these dedicated endpoints instead of the
+// channel update, so saving the form never puts an auto-disabled key back into
+// rotation. Both return the fresh channel view.
+export function enableChannelKey(id: number, keyId: number): Promise<Channel> {
+  return apiFetch<Channel>(`/api/channels/${id}/keys/${keyId}/enable`, { method: "POST" })
+}
+
+export function disableChannelKey(id: number, keyId: number): Promise<Channel> {
+  return apiFetch<Channel>(`/api/channels/${id}/keys/${keyId}/disable`, { method: "POST" })
+}
+
 export function testChannel(
   id: number,
   body: { model?: string; prompt?: string } = {},

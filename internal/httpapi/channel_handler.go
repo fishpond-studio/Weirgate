@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fishpond-studio/Weirgate/internal/auth"
 	"github.com/fishpond-studio/Weirgate/internal/channel"
@@ -22,9 +23,10 @@ import (
 type ChannelRepository interface {
 	CreateChannel(ctx context.Context, p channel.CreateParams) (*channel.Record, error)
 	UpdateChannel(ctx context.Context, id int64, p channel.UpdateParams) (*channel.Record, error)
-	DisableChannel(ctx context.Context, id int64, audit channel.AuditEntry) (*channel.Record, error)
+	DisableChannel(ctx context.Context, id int64, reason string, audit channel.AuditEntry) (*channel.Record, error)
 	GetChannel(ctx context.Context, id int64) (*channel.Record, error)
 	ListRecords(ctx context.Context, f channel.Filter) ([]*channel.Record, int64, error)
+	SetChannelKeyStatus(ctx context.Context, channelID, keyID int64, status int, audit channel.AuditEntry) (*channel.Record, error)
 }
 
 // ChannelHandler serves the channel endpoints.
@@ -80,6 +82,8 @@ func (h *ChannelHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/channels/{id}", requireAdmin(h.update))
 	mux.HandleFunc("DELETE /api/channels/{id}", requireAdmin(h.remove))
 	mux.HandleFunc("POST /api/channels/{id}/test", requireAdmin(h.testConnectivity))
+	mux.HandleFunc("POST /api/channels/{id}/keys/{keyId}/enable", requireAdmin(h.enableKey))
+	mux.HandleFunc("POST /api/channels/{id}/keys/{keyId}/disable", requireAdmin(h.disableKey))
 	mux.HandleFunc("GET /api/channels/{id}/quota", requireAdmin(h.getQuota))
 	mux.HandleFunc("POST /api/channels/{id}/quota", requireAdmin(h.refreshQuota))
 	mux.HandleFunc("POST /api/channels/quota/refresh", requireAdmin(h.refreshQuotas))
@@ -89,7 +93,8 @@ func (h *ChannelHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/models", requireAdmin(h.models))
 }
 
-// channelView is the wire shape; base_url and model_mapping are owner/admin only.
+// channelView is the wire shape; base_url, model_mapping and keys are
+// owner/admin only.
 type channelView struct {
 	ID                 int64                 `json:"id"`
 	OwnerID            int64                 `json:"owner_id"`
@@ -100,20 +105,44 @@ type channelView struct {
 	Priority           int64                 `json:"priority"`
 	Weight             int                   `json:"weight"`
 	Status             int                   `json:"status"`
+	DisabledReason     string                `json:"disabled_reason,omitempty"`
 	Health             string                `json:"health"`
 	CreatedAt          string                `json:"created_at"`
 	UpdatedAt          string                `json:"updated_at"`
 	CanEdit            bool                  `json:"can_edit"`
 	BaseURL            string                `json:"base_url,omitempty"`
 	ModelMapping       map[string]string     `json:"model_mapping,omitempty"`
+	Keys               []channelKeyView      `json:"keys,omitempty"`
 	AutoDisable        channel.AutoDisable   `json:"auto_disable"`
+	KeyPolicy          channel.KeyPolicy     `json:"key_policy"`
+	KeysEnabled        int                   `json:"keys_enabled"`
 	ProxyConfigured    bool                  `json:"proxy_configured"`
 	QuotaConfig        channel.QuotaConfig   `json:"quota_config"`
 	QuotaKeyConfigured bool                  `json:"quota_key_configured"`
 	Quota              channelquota.Snapshot `json:"quota"`
 }
 
+// channelKeyView never carries the secret, only a short hint so an admin can
+// tell two keys of the same account apart.
+type channelKeyView struct {
+	ID            int64   `json:"id"`
+	Label         string  `json:"label"`
+	Hint          string  `json:"hint"`
+	Weight        int     `json:"weight"`
+	Status        int     `json:"status"`
+	DisabledAt    *string `json:"disabled_at"`
+	DisabledUntil *string `json:"disabled_until"`
+	CreatedAt     string  `json:"created_at"`
+	UpdatedAt     string  `json:"updated_at"`
+}
+
 func (h *ChannelHandler) newChannelView(rec *channel.Record, viewer *auth.User) channelView {
+	keysEnabled := 0
+	for _, k := range rec.Keys {
+		if k.Status == channel.StatusEnabled {
+			keysEnabled++
+		}
+	}
 	v := channelView{
 		ID:                 rec.ID,
 		OwnerID:            rec.OwnerID,
@@ -124,11 +153,14 @@ func (h *ChannelHandler) newChannelView(rec *channel.Record, viewer *auth.User) 
 		Priority:           rec.Priority,
 		Weight:             rec.Weight,
 		Status:             rec.Status,
+		DisabledReason:     rec.DisabledReason,
 		Health:             "unknown",
 		CreatedAt:          rec.CreatedAt.UTC().Format(time.RFC3339),
 		UpdatedAt:          rec.UpdatedAt.UTC().Format(time.RFC3339),
 		CanEdit:            canEditChannel(viewer, rec.OwnerID),
 		AutoDisable:        rec.AutoDisable,
+		KeyPolicy:          rec.KeyPolicy,
+		KeysEnabled:        keysEnabled,
 		ProxyConfigured:    len(rec.ProxyURLEnc) > 0,
 		QuotaConfig:        rec.QuotaConfig.Normalize(),
 		QuotaKeyConfigured: len(rec.QuotaKeyEnc) > 0,
@@ -147,8 +179,53 @@ func (h *ChannelHandler) newChannelView(rec *channel.Record, viewer *auth.User) 
 	if canEditChannel(viewer, rec.OwnerID) {
 		v.BaseURL = rec.BaseURL
 		v.ModelMapping = rec.ModelMapping
+		v.Keys = h.keyViews(rec.Keys)
 	}
 	return v
+}
+
+func (h *ChannelHandler) keyViews(keys []channel.KeyRecord) []channelKeyView {
+	views := make([]channelKeyView, 0, len(keys))
+	for _, k := range keys {
+		views = append(views, channelKeyView{
+			ID:            k.ID,
+			Label:         k.Label,
+			Hint:          h.keyHint(k.KeyEncrypted),
+			Weight:        k.Weight,
+			Status:        k.Status,
+			DisabledAt:    formatTimePtr(k.DisabledAt),
+			DisabledUntil: formatTimePtr(k.DisabledUntil),
+			CreatedAt:     k.CreatedAt.UTC().Format(time.RFC3339),
+			UpdatedAt:     k.UpdatedAt.UTC().Format(time.RFC3339),
+		})
+	}
+	return views
+}
+
+// keyHint drops to empty on a key that cannot be decrypted: one unreadable row
+// must not turn the whole channel listing into an error.
+func (h *ChannelHandler) keyHint(enc []byte) string {
+	if h.Decrypter == nil {
+		return ""
+	}
+	plain, err := h.Decrypter.Decrypt(enc)
+	if err != nil {
+		return ""
+	}
+	// Runes, not bytes: slicing bytes could cut a multi-byte code point in half.
+	r := []rune(plain)
+	if len(r) <= 4 {
+		return plain
+	}
+	return string(r[len(r)-4:])
+}
+
+func formatTimePtr(t *time.Time) *string {
+	if t == nil {
+		return nil
+	}
+	s := t.UTC().Format(time.RFC3339)
+	return &s
 }
 
 // canEditChannel is the single source of truth for channel permissions.
@@ -207,7 +284,8 @@ type createChannelRequest struct {
 	Name         string               `json:"name"`
 	Type         string               `json:"type"`
 	BaseURL      string               `json:"base_url"`
-	APIKey       string               `json:"api_key"`
+	Keys         []channelKeyInput    `json:"keys"`
+	KeyPolicy    *channel.KeyPolicy   `json:"key_policy"`
 	Models       []string             `json:"models"`
 	ModelMapping map[string]string    `json:"model_mapping"`
 	Priority     *int64               `json:"priority"`
@@ -217,6 +295,15 @@ type createChannelRequest struct {
 	ProxyURL     string               `json:"proxy_url"`
 	QuotaConfig  *channel.QuotaConfig `json:"quota_config"`
 	QuotaKey     string               `json:"quota_key"`
+}
+
+// channelKeyInput is one key of a create/update request. On update an entry
+// with a non-zero ID keeps the stored secret when Key is empty.
+type channelKeyInput struct {
+	ID     int64  `json:"id"`
+	Label  string `json:"label"`
+	Key    string `json:"key"`
+	Weight *int   `json:"weight"`
 }
 
 func (h *ChannelHandler) create(w http.ResponseWriter, r *http.Request) {
@@ -236,7 +323,7 @@ func (h *ChannelHandler) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	enc, err := h.Cipher.Encrypt(req.APIKey)
+	keys, err := h.encryptKeys(req.Keys)
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to encrypt API key")
 		return
@@ -260,7 +347,8 @@ func (h *ChannelHandler) create(w http.ResponseWriter, r *http.Request) {
 		Name:         req.Name,
 		Type:         req.Type,
 		BaseURL:      strings.TrimSuffix(req.BaseURL, "/"),
-		KeyEncrypted: enc,
+		Keys:         keys,
+		KeyPolicy:    channel.KeyPolicy{}.Normalize(),
 		Models:       req.Models,
 		ModelMapping: req.ModelMapping,
 		Priority:     priority,
@@ -268,6 +356,9 @@ func (h *ChannelHandler) create(w http.ResponseWriter, r *http.Request) {
 		Status:       status,
 		QuotaConfig:  channel.QuotaConfig{},
 		Audit:        auditEntry(r, viewer, "channel.create"),
+	}
+	if req.KeyPolicy != nil {
+		createParams.KeyPolicy = req.KeyPolicy.Normalize()
 	}
 	if req.AutoDisable != nil {
 		createParams.AutoDisable = *req.AutoDisable
@@ -338,7 +429,8 @@ func (h *ChannelHandler) get(w http.ResponseWriter, r *http.Request) {
 type updateChannelRequest struct {
 	Name         *string              `json:"name"`
 	BaseURL      *string              `json:"base_url"`
-	APIKey       *string              `json:"api_key"`
+	Keys         *[]channelKeyInput   `json:"keys"`
+	KeyPolicy    *channel.KeyPolicy   `json:"key_policy"`
 	Models       []string             `json:"models"`
 	ModelMapping *map[string]string   `json:"model_mapping"`
 	Priority     *int64               `json:"priority"`
@@ -402,13 +494,17 @@ func (h *ChannelHandler) update(w http.ResponseWriter, r *http.Request) {
 	if req.ModelMapping != nil {
 		params.ModelMapping = *req.ModelMapping
 	}
-	if req.APIKey != nil && *req.APIKey != "" {
-		enc, err := h.Cipher.Encrypt(*req.APIKey)
+	if req.Keys != nil {
+		keys, err := h.encryptKeys(*req.Keys)
 		if err != nil {
 			writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to encrypt API key")
 			return
 		}
-		params.KeyEncrypted = enc
+		params.Keys = keys
+	}
+	if req.KeyPolicy != nil {
+		policy := req.KeyPolicy.Normalize()
+		params.KeyPolicy = &policy
 	}
 	if req.ProxyURL != nil {
 		if *req.ProxyURL == "" {
@@ -454,6 +550,13 @@ func (h *ChannelHandler) update(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, channel.ErrNotFound):
 		writeAdminError(w, http.StatusNotFound, "not_found", "channel not found")
 		return
+	case errors.Is(err, channel.ErrKeyNotFound):
+		// A concurrent edit removed a key this request still references.
+		writeAdminError(w, http.StatusConflict, "key_not_found", "a referenced key no longer belongs to this channel")
+		return
+	case errors.Is(err, channel.ErrNoKeys):
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "a channel requires at least one API key")
+		return
 	case err != nil:
 		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to update channel")
 		return
@@ -492,7 +595,7 @@ func (h *ChannelHandler) remove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rec, err := h.Channels.DisableChannel(r.Context(), id, auditEntry(r, viewer, "channel.delete"))
+	rec, err := h.Channels.DisableChannel(r.Context(), id, channel.DisableReasonManual, auditEntry(r, viewer, "channel.delete"))
 	if errors.Is(err, channel.ErrNotFound) {
 		writeAdminError(w, http.StatusNotFound, "not_found", "channel not found")
 		return
@@ -509,8 +612,68 @@ func (h *ChannelHandler) remove(w http.ResponseWriter, r *http.Request) {
 	writeAdminOK(w, h.newChannelView(rec, viewer))
 }
 
+func (h *ChannelHandler) enableKey(w http.ResponseWriter, r *http.Request) {
+	h.setKeyStatus(w, r, channel.StatusEnabled, "channel_key.enable")
+}
+
+func (h *ChannelHandler) disableKey(w http.ResponseWriter, r *http.Request) {
+	h.setKeyStatus(w, r, channel.StatusDisabled, "channel_key.disable")
+}
+
+// setKeyStatus is the manual counterpart of the relay's key auto-disable: an
+// operator pulls one key out of the pool or puts a cooled-down key back.
+func (h *ChannelHandler) setKeyStatus(w http.ResponseWriter, r *http.Request, status int, action string) {
+	viewer, ok := UserFrom(r.Context())
+	if !ok {
+		writeAdminError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	id, ok := pathID(r)
+	if !ok {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "invalid channel id")
+		return
+	}
+	keyID, err := strconv.ParseInt(r.PathValue("keyId"), 10, 64)
+	if err != nil || keyID <= 0 {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "invalid channel key id")
+		return
+	}
+
+	current, err := h.Channels.GetChannel(r.Context(), id)
+	if errors.Is(err, channel.ErrNotFound) {
+		writeAdminError(w, http.StatusNotFound, "not_found", "channel not found")
+		return
+	}
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to load channel")
+		return
+	}
+	if !canEditChannel(viewer, current.OwnerID) {
+		writeAdminError(w, http.StatusForbidden, "forbidden", "only the channel owner or an admin can modify this channel")
+		return
+	}
+
+	rec, err := h.Channels.SetChannelKeyStatus(r.Context(), id, keyID, status, auditEntry(r, viewer, action))
+	if errors.Is(err, channel.ErrKeyNotFound) {
+		writeAdminError(w, http.StatusNotFound, "not_found", "channel key not found")
+		return
+	}
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to update channel key")
+		return
+	}
+
+	h.Cache.NotifyChange()
+	if h.Quota != nil {
+		h.Quota.Invalidate(rec.ID)
+	}
+	writeAdminOK(w, h.newChannelView(rec, viewer))
+}
+
 type testChannelRequest struct {
-	Model  string `json:"model"`
+	Model string `json:"model"`
+	// KeyID narrows the test to one key of the pool; zero means the primary key.
+	KeyID  int64  `json:"key_id"`
 	Prompt string `json:"prompt"`
 }
 
@@ -550,13 +713,18 @@ func (h *ChannelHandler) testConnectivity(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	apiKey, err := h.Decrypter.Decrypt(rec.KeyEncrypted)
+	key, ok := probeKey(rec, req.KeyID)
+	if !ok {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "key_id does not belong to this channel")
+		return
+	}
+	apiKey, err := h.Decrypter.Decrypt(key.KeyEncrypted)
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to decrypt channel API key")
 		return
 	}
 	ch := rec.AsChannel()
-	ch.APIKey = apiKey
+	ch.Keys = []channel.Key{{ID: key.ID, Secret: apiKey, Status: channel.StatusEnabled}}
 	if len(rec.ProxyURLEnc) > 0 {
 		proxyURL, err := h.Decrypter.Decrypt(rec.ProxyURLEnc)
 		if err != nil {
@@ -596,8 +764,13 @@ func validateCreate(req createChannelRequest) error {
 	if err := validateBaseURL(req.BaseURL); err != nil {
 		return err
 	}
-	if len(req.APIKey) < 8 {
-		return errors.New("api_key must be at least 8 characters")
+	if err := validateKeys(req.Keys, nil); err != nil {
+		return err
+	}
+	if req.KeyPolicy != nil {
+		if err := validateKeyPolicy(*req.KeyPolicy); err != nil {
+			return err
+		}
 	}
 	if err := validateModels(req.Models, req.ModelMapping); err != nil {
 		return err
@@ -670,11 +843,113 @@ func validateAutoDisable(ad channel.AutoDisable) error {
 		return errors.New("auto_disable.keywords accepts at most 50 entries")
 	}
 	for _, kw := range ad.Keywords {
-		if strings.TrimSpace(kw) == "" || len(kw) > 128 {
+		if strings.TrimSpace(kw) == "" || utf8.RuneCountInString(kw) > 128 {
 			return errors.New("auto_disable.keywords entries must be 1-128 non-blank characters")
 		}
 	}
 	return nil
+}
+
+// validateKeys checks one submitted pool. current is nil on create, where no
+// stored key can be referenced and every entry must carry its secret.
+func validateKeys(keys []channelKeyInput, current *channel.Record) error {
+	if len(keys) == 0 || len(keys) > 64 {
+		return errors.New("keys must contain 1-64 entries")
+	}
+	seenSecret := make(map[string]bool, len(keys))
+	seenID := make(map[int64]bool, len(keys))
+	for i, k := range keys {
+		if utf8.RuneCountInString(k.Label) > 128 || strings.ContainsAny(k.Label, "\r\n") {
+			return fmt.Errorf("keys[%d].label must be at most 128 characters without newlines", i)
+		}
+		weight := 0
+		if k.Weight != nil {
+			weight = *k.Weight
+		}
+		if weight < 0 || weight > 1000 {
+			return fmt.Errorf("keys[%d].weight must be between 0 and 1000", i)
+		}
+		if k.Key != "" || k.ID == 0 || current == nil {
+			if utf8.RuneCountInString(k.Key) < 8 || utf8.RuneCountInString(k.Key) > 4096 || strings.ContainsAny(k.Key, "\r\n") {
+				return fmt.Errorf("keys[%d].key must be 8-4096 characters without newlines", i)
+			}
+			if seenSecret[k.Key] {
+				return errors.New("keys contain a duplicate secret")
+			}
+			seenSecret[k.Key] = true
+		}
+		if k.ID != 0 {
+			if current == nil {
+				return fmt.Errorf("keys[%d].id must be omitted when creating a channel", i)
+			}
+			if _, ok := current.KeyByID(k.ID); !ok {
+				return fmt.Errorf("keys[%d].id does not belong to this channel", i)
+			}
+			if seenID[k.ID] {
+				return fmt.Errorf("keys[%d].id appears more than once", i)
+			}
+			seenID[k.ID] = true
+		}
+	}
+	return nil
+}
+
+// validateKeyPolicy checks the raw request value.
+//
+// Normalize fills in the documented defaults, but it also silently replaces an
+// unknown strategy and clamps out-of-range numbers, so validating the
+// normalized copy would accept both. Zero is treated as "omitted" for the
+// fields that have a non-zero default; a negative or over-range number is an
+// explicit mistake and must be rejected rather than repaired.
+func validateKeyPolicy(raw channel.KeyPolicy) error {
+	if raw.Strategy != "" && !channel.ValidKeyStrategy(raw.Strategy) {
+		return errors.New("key_policy.strategy must be round_robin, weighted_round_robin, random, weighted_random or least_used")
+	}
+	if raw.AutoDisable.Threshold < 0 || raw.AutoDisable.Threshold > 1000 {
+		return errors.New("key_policy.auto_disable.threshold must be between 1 and 1000")
+	}
+	if raw.CooldownMinutes < 0 || raw.CooldownMinutes > 10080 {
+		return errors.New("key_policy.cooldown_minutes must be between 0 and 10080")
+	}
+	p := raw.Normalize()
+	if len(p.AutoDisable.StatusCodes) > 50 {
+		return errors.New("key_policy.auto_disable.status_codes accepts at most 50 entries")
+	}
+	for _, code := range p.AutoDisable.StatusCodes {
+		if code < 100 || code > 599 {
+			return errors.New("key_policy.auto_disable.status_codes entries must be HTTP status codes (100-599)")
+		}
+	}
+	if len(p.AutoDisable.Keywords) > 50 {
+		return errors.New("key_policy.auto_disable.keywords accepts at most 50 entries")
+	}
+	for _, kw := range p.AutoDisable.Keywords {
+		if strings.TrimSpace(kw) == "" || utf8.RuneCountInString(kw) > 128 {
+			return errors.New("key_policy.auto_disable.keywords entries must be 1-128 non-blank characters")
+		}
+	}
+	return nil
+}
+
+// encryptKeys seals every secret the client sent. An entry that keeps its
+// stored secret stays nil so the store leaves that column alone.
+func (h *ChannelHandler) encryptKeys(inputs []channelKeyInput) ([]channel.KeyChange, error) {
+	changes := make([]channel.KeyChange, 0, len(inputs))
+	for _, in := range inputs {
+		change := channel.KeyChange{ID: in.ID, Label: in.Label}
+		if in.Weight != nil {
+			change.Weight = *in.Weight
+		}
+		if in.Key != "" {
+			enc, err := h.Cipher.Encrypt(in.Key)
+			if err != nil {
+				return nil, err
+			}
+			change.KeyEncrypted = enc
+		}
+		changes = append(changes, change)
+	}
+	return changes, nil
 }
 
 func validateUpdate(req updateChannelRequest, current *channel.Record) error {
@@ -686,8 +961,15 @@ func validateUpdate(req updateChannelRequest, current *channel.Record) error {
 			return err
 		}
 	}
-	if req.APIKey != nil && *req.APIKey != "" && len(*req.APIKey) < 8 {
-		return errors.New("api_key must be at least 8 characters")
+	if req.Keys != nil {
+		if err := validateKeys(*req.Keys, current); err != nil {
+			return err
+		}
+	}
+	if req.KeyPolicy != nil {
+		if err := validateKeyPolicy(*req.KeyPolicy); err != nil {
+			return err
+		}
 	}
 	if req.Models != nil {
 		mapping := current.ModelMapping

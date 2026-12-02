@@ -87,7 +87,7 @@ export const QUOTA_SCRIPT_TEMPLATES: QuotaScriptTemplate[] = [
   {
     id: "generic",
     name: "通用余额接口",
-    description: "适配 remaining / balance 字段，复用渠道 Key",
+    description: "适配 remaining / balance 字段，复用渠道密钥",
     category: "custom",
     authSource: "channel_key",
     script: `({
@@ -487,7 +487,7 @@ export function quotaScriptProblems(config: QuotaConfig, hasStoredKey: boolean, 
       problems.push(`脚本包含不支持的变量：{{${variable}}}`)
     }
     if (variable === "apiKey" && config.auth_source !== "channel_key") {
-      problems.push("使用 {{apiKey}} 时须选择“复用渠道 API Key”")
+      problems.push("使用 {{apiKey}} 时须选择“复用渠道密钥”")
     }
     if (variable === "quotaKey" && config.auth_source !== "custom_key") {
       problems.push("使用 {{quotaKey}} 时须选择“独立加密 Key”")

@@ -30,7 +30,7 @@ func TestFilter_Offset(t *testing.T) {
 func TestRecord_AsChannel(t *testing.T) {
 	rec := &Record{
 		ID: 7, OwnerID: 3, Name: "n", Type: "claude", BaseURL: "https://u.example.com/v1",
-		KeyEncrypted: []byte{1}, Models: []string{"m"},
+		Keys: []KeyRecord{{ID: 1, KeyEncrypted: []byte{1}, Status: StatusEnabled}}, Models: []string{"m"},
 		Priority: 5, Weight: 20, Status: StatusEnabled,
 		CreatedAt: time.Now(), UpdatedAt: time.Now(),
 	}
@@ -38,7 +38,9 @@ func TestRecord_AsChannel(t *testing.T) {
 	ch := rec.AsChannel()
 	assert.Equal(t, int64(7), ch.ID)
 	assert.Equal(t, ProtocolClaude, ch.Type)
-	assert.Equal(t, []byte{1}, ch.KeyEncrypted)
+	require.Len(t, ch.Keys, 1)
+	assert.Equal(t, int64(1), ch.Keys[0].ID)
+	assert.Empty(t, ch.Keys[0].Secret, "AsChannel must not carry plaintext")
 	assert.Equal(t, []string{"m"}, ch.Models)
 	assert.NotNil(t, ch.ModelMapping, "mapping must never be nil")
 }
@@ -69,7 +71,7 @@ func TestCache_BuiltAt(t *testing.T) {
 
 func TestManager_AgeUsesClock(t *testing.T) {
 	store := &fakeStore{
-		channels:  []*Channel{{ID: 1, Status: StatusEnabled, Models: []string{"m"}, KeyEncrypted: []byte{1}}},
+		channels:  []*Channel{{ID: 1, Status: StatusEnabled, Models: []string{"m"}, Keys: []Key{{ID: 1, Status: StatusEnabled}}}},
 		abilities: map[int64][]string{1: {"m"}},
 	}
 	base := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)

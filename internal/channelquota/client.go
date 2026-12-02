@@ -78,12 +78,13 @@ func (p *prober) get(path string, root bool) (*probeResponse, error) {
 		return nil, &requestError{code: "invalid_config", message: "渠道上游地址无效"}
 	}
 	req.Header.Set("Accept", "application/json")
+	apiKey := p.channel.PrimaryKey()
 	switch p.channel.Type {
 	case channel.ProtocolGemini:
-		req.Header.Set("x-goog-api-key", p.channel.APIKey)
+		req.Header.Set("x-goog-api-key", apiKey)
 	default:
-		if p.channel.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+p.channel.APIKey)
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
 		}
 	}
 

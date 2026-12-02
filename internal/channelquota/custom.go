@@ -36,10 +36,11 @@ func (p *prober) custom() Snapshot {
 	}
 	switch config.AuthSource {
 	case channel.QuotaAuthChannelKey:
-		if p.channel.APIKey == "" {
+		apiKey := p.channel.PrimaryKey()
+		if apiKey == "" {
 			return Failure("configuration_error", "渠道 API Key 不可用")
 		}
-		req.Header.Set(config.AuthHeader, config.AuthPrefix+p.channel.APIKey)
+		req.Header.Set(config.AuthHeader, config.AuthPrefix+apiKey)
 	case channel.QuotaAuthCustomKey:
 		if p.channel.QuotaKey == "" {
 			return Failure("configuration_error", "渠道自定义额度凭据不可用")

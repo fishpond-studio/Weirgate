@@ -64,7 +64,7 @@ func addQuotaChannel(t *testing.T, store *fakeChannels, id int64) *channel.Recor
 	store.nextID = id
 	rec, err := store.CreateChannel(context.Background(), channel.CreateParams{
 		OwnerID: 1, Name: "quota-channel", Type: "openai", BaseURL: "https://upstream.example.com/v1",
-		KeyEncrypted: []byte("enc:sk-quota-secret"), ProxyURLEnc: []byte("enc:http://proxy.example.com:8080"),
+		Keys: []channel.KeyChange{{KeyEncrypted: []byte("enc:sk-quota-secret")}}, ProxyURLEnc: []byte("enc:http://proxy.example.com:8080"),
 		Models: []string{"model"}, Status: channel.StatusEnabled,
 	})
 	require.NoError(t, err)
@@ -145,9 +145,8 @@ func TestChannelQuotaRefresh_DecryptsCredentialsWithoutDisclosingThem(t *testing
 
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.NotNil(t, refreshed)
-	assert.Equal(t, "sk-quota-secret", refreshed.APIKey)
+	assert.Equal(t, "sk-quota-secret", refreshed.PrimaryKey())
 	assert.Equal(t, "http://proxy.example.com:8080", refreshed.ProxyURL)
-	assert.Empty(t, refreshed.KeyEncrypted)
 	assert.Empty(t, refreshed.ProxyURLEnc)
 	assert.NotContains(t, response.Body.String(), "sk-quota-secret")
 	assert.NotContains(t, response.Body.String(), "proxy.example.com")
@@ -156,7 +155,7 @@ func TestChannelQuotaRefresh_DecryptsCredentialsWithoutDisclosingThem(t *testing
 func TestChannelQuotaRefresh_CustomKeyIgnoresUnrelatedAPIKeyFailure(t *testing.T) {
 	h, store, _, sessions := newChannelHandlerFixture(t)
 	addQuotaChannel(t, store, 1)
-	store.records[1].KeyEncrypted = []byte("bad:unrelated-api-key")
+	store.records[1].Keys[0].KeyEncrypted = []byte("bad:unrelated-api-key")
 	store.records[1].ProxyURLEnc = nil
 	store.records[1].QuotaConfig = channel.QuotaConfig{
 		Enabled: true, URL: "https://quota.example.com/balance", Method: channel.QuotaMethodGet,
@@ -179,7 +178,7 @@ func TestChannelQuotaRefresh_CustomKeyIgnoresUnrelatedAPIKeyFailure(t *testing.T
 
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.NotNil(t, refreshed)
-	assert.Empty(t, refreshed.APIKey)
+	assert.Empty(t, refreshed.PrimaryKey())
 	assert.Equal(t, "custom-quota-secret", refreshed.QuotaKey)
 	assert.Empty(t, refreshed.QuotaKeyEnc)
 	assert.Equal(t, channelquota.StateOK, gjson.Get(response.Body.String(), "data.state").String())
@@ -189,7 +188,7 @@ func TestChannelQuotaRefresh_CustomKeyIgnoresUnrelatedAPIKeyFailure(t *testing.T
 func TestChannelQuotaRefresh_CustomWithoutCredentialsNeedsNoDecrypter(t *testing.T) {
 	h, store, _, sessions := newChannelHandlerFixture(t)
 	addQuotaChannel(t, store, 1)
-	store.records[1].KeyEncrypted = []byte("bad:unrelated-api-key")
+	store.records[1].Keys[0].KeyEncrypted = []byte("bad:unrelated-api-key")
 	store.records[1].ProxyURLEnc = nil
 	store.records[1].QuotaConfig = channel.QuotaConfig{
 		Enabled: true, URL: "https://quota.example.com/balance", Method: channel.QuotaMethodGet,
@@ -199,7 +198,7 @@ func TestChannelQuotaRefresh_CustomWithoutCredentialsNeedsNoDecrypter(t *testing
 	h.Quota = &fakeQuotaService{
 		snapshots: map[int64]channelquota.Snapshot{},
 		force: func(_ context.Context, ch *channel.Channel) channelquota.Snapshot {
-			assert.Empty(t, ch.APIKey)
+			assert.Empty(t, ch.PrimaryKey())
 			return channelquota.Snapshot{State: channelquota.StateOK, Source: channelquota.SourceCustom}
 		},
 	}
@@ -214,7 +213,7 @@ func TestChannelQuotaRefresh_CustomWithoutCredentialsNeedsNoDecrypter(t *testing
 func TestChannelQuotaRefresh_DecryptionFailureIsSanitized(t *testing.T) {
 	h, store, _, sessions := newChannelHandlerFixture(t)
 	addQuotaChannel(t, store, 1)
-	store.records[1].KeyEncrypted = []byte("bad:secret-material")
+	store.records[1].Keys[0].KeyEncrypted = []byte("bad:secret-material")
 	h.Decrypter = quotaCipher{}
 	h.Quota = &fakeQuotaService{snapshots: map[int64]channelquota.Snapshot{}}
 	router, sid, csrf := adminRouter(t, h, sessions)
@@ -278,7 +277,7 @@ func TestChannelQuotaScriptTest_DraftDoesNotPersistOrCache(t *testing.T) {
 func TestChannelQuotaScriptTest_SuppliedCredentialOverridesStoredFailure(t *testing.T) {
 	h, store, _, sessions := newChannelHandlerFixture(t)
 	addQuotaChannel(t, store, 1)
-	store.records[1].KeyEncrypted = []byte("bad:unrelated-api-key")
+	store.records[1].Keys[0].KeyEncrypted = []byte("bad:unrelated-api-key")
 	store.records[1].ProxyURLEnc = nil
 	store.records[1].QuotaKeyEnc = []byte("bad:stored-quota-key")
 	var probed *channel.Channel
@@ -307,7 +306,7 @@ func TestChannelQuotaScriptTest_SuppliedCredentialOverridesStoredFailure(t *test
 
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	require.NotNil(t, probed)
-	assert.Empty(t, probed.APIKey)
+	assert.Empty(t, probed.PrimaryKey())
 	assert.Equal(t, "custom-quota-secret", probed.QuotaKey)
 	assert.NotContains(t, response.Body.String(), "custom-quota-secret")
 }
@@ -526,7 +525,7 @@ func TestChannelChanges_InvalidateQuota(t *testing.T) {
 	h.Cipher = fakeCipher{}
 	router, sid, csrf := adminRouter(t, h, sessions)
 
-	create := httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewBufferString(`{"name":"quota-channel","type":"openai","base_url":"https://upstream.example.com/v1","api_key":"sk-12345678","models":["model"]}`))
+	create := httptest.NewRequest(http.MethodPost, "/api/channels", bytes.NewBufferString(`{"name":"quota-channel","type":"openai","base_url":"https://upstream.example.com/v1","keys":[{"key":"sk-12345678"}],"models":["model"]}`))
 	create.Header.Set("Content-Type", "application/json")
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, withSession(create, sid, csrf))

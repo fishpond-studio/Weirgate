@@ -110,7 +110,7 @@ func (r *Relay) executeChatAttempt(
 			},
 		}
 	}
-	chatAdaptor.SetHeaders(upReq.Header, ch.APIKey, reqCtx.IsStream)
+	chatAdaptor.SetHeaders(upReq.Header, attempt.APIKey, reqCtx.IsStream)
 
 	var timedOut atomic.Bool
 	fbTimer := time.AfterFunc(opts.firstByteTimeout, func() {
@@ -356,7 +356,7 @@ func (r *Relay) executeEmbeddingAttempt(
 			},
 		}
 	}
-	embAdaptor.SetEmbeddingHeaders(upReq.Header, ch.APIKey)
+	embAdaptor.SetEmbeddingHeaders(upReq.Header, attempt.APIKey)
 
 	var timedOut atomic.Bool
 	fbTimer := time.AfterFunc(opts.firstByteTimeout, func() {

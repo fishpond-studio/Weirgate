@@ -52,6 +52,8 @@ type RequestContext struct {
 type AttemptState struct {
 	Index         int
 	Channel       *channel.Channel
+	KeyID         int64
+	APIKey        string
 	Priority      int64
 	UpstreamModel string
 	UpstreamURL   string

@@ -127,7 +127,7 @@ func TestQuotaScriptEscapesCredentialSubstitution(t *testing.T) {
 		assert.Equal(t, `key"with\slash`, r.Header.Get("X-Key"))
 		_, _ = w.Write([]byte(`{"balance":0}`))
 	})
-	ch.APIKey = `key"with\slash`
+	ch.Keys = []channel.Key{{ID: 1, Secret: `key"with\slash`, Status: channel.StatusEnabled}}
 	ch.QuotaConfig = channel.QuotaConfig{
 		Enabled: true, Mode: channel.QuotaModeScript, AuthSource: channel.QuotaAuthChannelKey,
 		Script: `({request:{url:"{{baseUrl}}/quota",headers:{"X-Key":"{{apiKey}}"}},extractor:function(response){return {isValid:true,remaining:response.body.balance,unit:"USD"};}})`,
