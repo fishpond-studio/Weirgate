@@ -1143,6 +1143,28 @@ admin。按 `(scene, channel)` upsert。
 
 `scene` 必须是 `usage_hourly` / `usage_daily` / `error_rate` / `channel_circuit` / `rule_trigger`；`channel` 必须是 `telegram` / `feishu` / `wecom` / `slack`。写入与 `audit_logs` 同事务。
 
+| 字段 | 规则 |
+|---|---|
+| `enabled` | 必填，布尔 |
+| `config` | 必填，JSON object；内部字段不校验（各场景字段语义随发送实现落地），但必须是 object，不能是 `null` / 数组 / 标量 |
+| `id` | 只读。GET 返回；PUT 请求体中忽略 |
+
+**响应**：返回 upsert 后的完整记录，形状与 GET 的 `items` 元素一致。
+
+```json
+{
+  "success": true,
+  "data": {
+    "id": 1,
+    "scene": "error_rate",
+    "channel": "feishu",
+    "enabled": true,
+    "config": {"threshold": 0.1},
+    "updated_at": "2026-11-01T00:00:00Z"
+  }
+}
+```
+
 ### 5.6 用量查询
 
 **权限**：普通用户只能查询自己的用量；admin 可以查全量或按 `user_id` 过滤。handler 层强制注入 `user_id`，不依赖客户端传参。
@@ -1474,3 +1496,4 @@ X-RateLimit-Reset: 1762300030
 | 2026-12-02 | 独立复核修复：`keys` 全量同步补「无可用密钥则连带停用渠道」的收尾检查；`PUT` 的 `status` 仅在值真正变化时才重设 `disabled_reason`（重发未变值不再取消冷却自愈）；`Pick` 防御分支释放已持有的规则租约；冷却回收改为先锁渠道行再改密钥，与另两条路径锁顺序一致 |
 | 2026-12-02 | 渠道停用原因与冷却自愈：迁移 0007 新增 `channels.disabled_reason`（`manual` / `auto` / `keys_exhausted`，存量停用回填 `manual`）并删除与唯一约束重复的 `idx_channel_keys_channel`；冷却到期回收密钥时，因全灭而停用的渠道连同 abilities 一并恢复并写 `channel.auto_enable` 审计，手动停用与渠道级自动禁用不受影响；`least_used` 并列最小负载改为轮转；视图新增 `disabled_reason` |
 | 2026-12-02 | 渠道密钥池：新增 `channel_keys` 表与迁移 0006（删除 `channels.api_key_enc`，存量单密钥迁为池内第一行）；`POST` / `PUT /api/channels` 请求体的 `api_key` 改为 `keys`（`PUT` 为全量同步，数组顺序即池内顺序）；渠道视图新增 `key_policy` / `keys_enabled`（所有人可见）与 `keys`（仅 owner 或 admin，`hint` 为末 4 位）；新增五种调度策略与密钥级自动摘除（无耗时条件、可选冷却、末位密钥被摘除时连带停用渠道）；新增 `POST /api/channels/:id/keys/:keyId/enable|disable`；三个带外探测接口新增可选 `key_id`；审计新增 `channel_key` 对象类型与三个动作 |
+| 2026-12-02 | 落地 `GET/PUT /api/notify-settings`：补充 PUT 响应体、`id` 只读语义与 `config` 必须为 object 的校验口径 |

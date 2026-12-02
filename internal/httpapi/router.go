@@ -15,6 +15,7 @@ type RouterConfig struct {
 	Token   *TokenHandler
 	User    *UserHandler
 	Setting *SettingsHandler
+	Notify  *NotifySettingsHandler
 	Audit   *AuditHandler
 	// Sessions authenticates /api/* requests.
 	SessionMiddleware func(http.Handler) http.Handler
@@ -82,6 +83,9 @@ func NewRouter(cfg RouterConfig) http.Handler {
 	}
 	if cfg.Setting != nil {
 		cfg.Setting.RegisterRoutes(protected)
+	}
+	if cfg.Notify != nil {
+		cfg.Notify.RegisterRoutes(protected)
 	}
 	if cfg.Audit != nil {
 		cfg.Audit.RegisterRoutes(protected)
