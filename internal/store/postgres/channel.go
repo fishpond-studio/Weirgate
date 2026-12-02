@@ -257,9 +257,11 @@ UPDATE channels SET status = $2, disabled_reason = $3, updated_at = now() WHERE 
 	return current, nil
 }
 
+// initialDisabledReason marks a channel created in the disabled state as a
+// manual disable: it was an explicit choice, so no cooldown may undo it.
 func initialDisabledReason(status int) string {
 	if status == channel.StatusDisabled {
-		return "manual"
+		return channel.DisableReasonManual
 	}
 	return ""
 }

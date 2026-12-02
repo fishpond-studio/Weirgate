@@ -707,6 +707,8 @@ admin 添加渠道，渠道进入共享池。
 
 因此「整池失效 + 配置了冷却」的渠道可以自愈，而管理员手动关掉的渠道永远不会自己开回来。原因显式落库而非按状态推断：管理员可能在一个密钥恰好全部禁用的渠道上手动停用，推断会误开。迁移 0007 把存量停用渠道回填为 `manual`（来源不明时不授予自动恢复）。
 
+**原因不被覆盖**：`keys_exhausted` 只在渠道**由启用态转为停用态**的那一刻写入。若渠道此前已因 `manual` 或 `auto` 停用，之后再停用（或自动摘除）最后一把可用密钥**不会**改写原因——否则冷却到期就会撤销管理员的手动停用。创建时即 `status=2` 的渠道记为 `manual`。
+
 人工重新启用某个密钥**不会**自动把渠道启用回来（该次回收没有密钥归队，不触发恢复），渠道恢复必须是显式操作。
 
 **创建成功后**：同一事务写 `channels` + `channel_keys` + `abilities` + `audit_logs`；提交后触发缓存重建。
@@ -1330,7 +1332,7 @@ GET /api/audit-logs?actor_user_id=1&object_type=channel&object_id=1&start=...&en
 
 返回管理操作记录（谁、何时、对什么、改前改后）。`before` / `after` 中的 `api_key` 等敏感字段已脱敏。
 
-`object_type` 取值含 `channel` 与 `channel_key`（后者的 `object_id` 为密钥 ID）。密钥级动作清单：`channel_key.auto_disable`（连续失败自动摘除，actor 为系统/NULL）、`channel_key.enable`、`channel_key.disable`（人工启停）；渠道级另有 `channel.auto_enable`（冷却到期使全灭渠道自愈，actor 为系统/NULL）；其 `before` / `after` 只有 `label`、`weight`、`status`、`disabled_at`、`disabled_until`，**绝不含密钥明文或密文**。渠道（`object_type=channel`）的审计视图另外新增 `key_policy`（策略名）、`key_auto_disable`（布尔）、`keys_total`、`keys_enabled` 四个字段。
+`object_type` 取值含 `channel` 与 `channel_key`（后者的 `object_id` 为密钥 ID）。密钥级动作清单：`channel_key.auto_disable`（连续失败自动摘除，actor 为系统/NULL）、`channel_key.enable`、`channel_key.disable`（人工启停）；渠道级另有 `channel.auto_enable`（冷却到期使全灭渠道自愈，actor 为系统/NULL）；其 `before` / `after` 只有 `label`、`weight`、`status`、`disabled_at`、`disabled_until`，**绝不含密钥明文或密文**。渠道（`object_type=channel`）的审计视图另外新增 `key_policy`（策略名）、`key_auto_disable`（布尔）、`keys_total`、`keys_enabled`、`disabled_reason` 五个字段。
 
 ### 5.8 健康检查与指标
 
