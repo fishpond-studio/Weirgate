@@ -1119,7 +1119,8 @@ admin。返回 `notify_settings` 全部记录。
         "channel": "feishu",
         "enabled": true,
         "config": {"threshold": 0.1},
-        "updated_at": "2026-11-01T00:00:00Z"
+        "updated_at": "2026-11-01T00:00:00Z",
+        "updated_by": 1
       }
     ]
   }
@@ -1146,8 +1147,9 @@ admin。按 `(scene, channel)` upsert。
 | 字段 | 规则 |
 |---|---|
 | `enabled` | 必填，布尔 |
-| `config` | 必填，JSON object；内部字段不校验（各场景字段语义随发送实现落地），但必须是 object，不能是 `null` / 数组 / 标量 |
+| `config` | 必填，JSON object，≤ 4KB；内部字段不校验（各场景字段语义随发送实现落地），但必须是 object，不能是 `null` / 数组 / 标量 |
 | `id` | 只读。GET 返回；PUT 请求体中忽略 |
+| `updated_by` | 只读。最后修改者的用户 ID；行从未被写过时为 `null`（`users` 行被删后亦回落 `null`） |
 
 **响应**：返回 upsert 后的完整记录，形状与 GET 的 `items` 元素一致。
 
@@ -1160,7 +1162,8 @@ admin。按 `(scene, channel)` upsert。
     "channel": "feishu",
     "enabled": true,
     "config": {"threshold": 0.1},
-    "updated_at": "2026-11-01T00:00:00Z"
+    "updated_at": "2026-11-01T00:00:00Z",
+    "updated_by": 1
   }
 }
 ```
@@ -1359,7 +1362,7 @@ GET /api/audit-logs?actor_user_id=1&object_type=channel&object_id=1&start=...&en
 
 返回管理操作记录（谁、何时、对什么、改前改后）。`before` / `after` 中的 `api_key` 等敏感字段已脱敏。
 
-`object_type` 取值含 `channel` 与 `channel_key`（后者的 `object_id` 为密钥 ID）。密钥级动作清单：`channel_key.auto_disable`（连续失败自动摘除，actor 为系统/NULL）、`channel_key.enable`、`channel_key.disable`（人工启停）；渠道级另有 `channel.auto_enable`（冷却到期使全灭渠道自愈，actor 为系统/NULL）；其 `before` / `after` 只有 `label`、`weight`、`status`、`disabled_at`、`disabled_until`，**绝不含密钥明文或密文**。渠道（`object_type=channel`）的审计视图另外新增 `key_policy`（策略名）、`key_auto_disable`（布尔）、`keys_total`、`keys_enabled`、`disabled_reason` 五个字段。
+`object_type` 取值含 `channel`、`channel_key`（后者的 `object_id` 为密钥 ID）与 `notify_setting`。通知配置（`object_type=notify_setting`）的动作为 `notify_setting.update`，其 `object_id` 是 `scene:channel` 复合串（如 `error_rate:feishu`）而非数字 ID —— 该表按 `(scene, channel)` upsert，复合串比 row id 更稳定；`before` / `after` 只含 `scene`、`channel`、`enabled`、`config`。密钥级动作清单：`channel_key.auto_disable`（连续失败自动摘除，actor 为系统/NULL）、`channel_key.enable`、`channel_key.disable`（人工启停）；渠道级另有 `channel.auto_enable`（冷却到期使全灭渠道自愈，actor 为系统/NULL）；其 `before` / `after` 只有 `label`、`weight`、`status`、`disabled_at`、`disabled_until`，**绝不含密钥明文或密文**。渠道（`object_type=channel`）的审计视图另外新增 `key_policy`（策略名）、`key_auto_disable`（布尔）、`keys_total`、`keys_enabled`、`disabled_reason` 五个字段。
 
 ### 5.8 健康检查与指标
 
@@ -1497,3 +1500,4 @@ X-RateLimit-Reset: 1762300030
 | 2026-12-02 | 渠道停用原因与冷却自愈：迁移 0007 新增 `channels.disabled_reason`（`manual` / `auto` / `keys_exhausted`，存量停用回填 `manual`）并删除与唯一约束重复的 `idx_channel_keys_channel`；冷却到期回收密钥时，因全灭而停用的渠道连同 abilities 一并恢复并写 `channel.auto_enable` 审计，手动停用与渠道级自动禁用不受影响；`least_used` 并列最小负载改为轮转；视图新增 `disabled_reason` |
 | 2026-12-02 | 渠道密钥池：新增 `channel_keys` 表与迁移 0006（删除 `channels.api_key_enc`，存量单密钥迁为池内第一行）；`POST` / `PUT /api/channels` 请求体的 `api_key` 改为 `keys`（`PUT` 为全量同步，数组顺序即池内顺序）；渠道视图新增 `key_policy` / `keys_enabled`（所有人可见）与 `keys`（仅 owner 或 admin，`hint` 为末 4 位）；新增五种调度策略与密钥级自动摘除（无耗时条件、可选冷却、末位密钥被摘除时连带停用渠道）；新增 `POST /api/channels/:id/keys/:keyId/enable|disable`；三个带外探测接口新增可选 `key_id`；审计新增 `channel_key` 对象类型与三个动作 |
 | 2026-12-02 | 落地 `GET/PUT /api/notify-settings`：补充 PUT 响应体、`id` 只读语义与 `config` 必须为 object 的校验口径 |
+| 2026-12-03 | notify-settings 评审跟进：视图与文档补 `updated_by`（只读，从未写过为 `null`）；`config` 加 4KB 上限；审计取值清单登记 `notify_setting` 类型、`notify_setting.update` 动作与 `scene:channel` 复合 `object_id` |

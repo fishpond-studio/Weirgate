@@ -3,6 +3,7 @@ package notify
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -77,4 +78,20 @@ func TestSettingValidate_DoesNotInspectConfigFields(t *testing.T) {
 func TestErrInvalidSetting_IsMatchable(t *testing.T) {
 	err := Setting{Scene: "bad", Channel: ChannelSlack}.Validate()
 	assert.True(t, errors.Is(err, ErrInvalidSetting))
+}
+
+func TestSettingValidate_ConfigSizeCap(t *testing.T) {
+	// Just under the cap passes; one byte over fails. The cap is set now so
+	// tightening it after the dispatcher lands is not a breaking change.
+	fits := `{"pad":"` + strings.Repeat("x", MaxConfigBytes-12) + `"}`
+	require.LessOrEqual(t, len(fits), MaxConfigBytes)
+	s := Setting{Scene: SceneErrorRate, Channel: ChannelFeishu, Config: json.RawMessage(fits)}
+	require.NoError(t, s.Validate())
+
+	tooBig := `{"pad":"` + strings.Repeat("x", MaxConfigBytes) + `"}`
+	require.Greater(t, len(tooBig), MaxConfigBytes)
+	s.Config = json.RawMessage(tooBig)
+	err := s.Validate()
+	require.ErrorIs(t, err, ErrInvalidSetting)
+	assert.Contains(t, err.Error(), "exceeds")
 }

@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/fishpond-studio/Weirgate/internal/auth"
 	"github.com/fishpond-studio/Weirgate/internal/channel"
 	"github.com/fishpond-studio/Weirgate/internal/notify"
 )
@@ -26,8 +25,8 @@ type NotifySettingsHandler struct {
 
 // RegisterRoutes mounts notify-settings endpoints on mux.
 func (h *NotifySettingsHandler) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("GET /api/notify-settings", h.list)
-	mux.HandleFunc("PUT /api/notify-settings", h.upsert)
+	mux.HandleFunc("GET /api/notify-settings", requireAdmin(h.list))
+	mux.HandleFunc("PUT /api/notify-settings", requireAdmin(h.upsert))
 }
 
 // notifySettingView is the wire shape shared by GET items and the PUT
@@ -39,6 +38,7 @@ type notifySettingView struct {
 	Enabled   bool            `json:"enabled"`
 	Config    json.RawMessage `json:"config"`
 	UpdatedAt string          `json:"updated_at"`
+	UpdatedBy *int64          `json:"updated_by"`
 }
 
 func newNotifySettingView(s notify.Setting) notifySettingView {
@@ -49,14 +49,11 @@ func newNotifySettingView(s notify.Setting) notifySettingView {
 		Enabled:   s.Enabled,
 		Config:    s.Config,
 		UpdatedAt: s.UpdatedAt.UTC().Format(time.RFC3339),
+		UpdatedBy: s.UpdatedBy,
 	}
 }
 
 func (h *NotifySettingsHandler) list(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.admin(w, r); !ok {
-		return
-	}
-
 	rows, err := h.Settings.ListNotifySettings(r.Context())
 	if err != nil {
 		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to list notify settings")
@@ -80,10 +77,8 @@ type upsertNotifySettingRequest struct {
 }
 
 func (h *NotifySettingsHandler) upsert(w http.ResponseWriter, r *http.Request) {
-	viewer, ok := h.admin(w, r)
-	if !ok {
-		return
-	}
+	// requireAdmin has already verified the viewer exists and is an admin.
+	viewer, _ := UserFrom(r.Context())
 
 	var req upsertNotifySettingRequest
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -117,17 +112,4 @@ func (h *NotifySettingsHandler) upsert(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeAdminOK(w, newNotifySettingView(saved))
-}
-
-func (h *NotifySettingsHandler) admin(w http.ResponseWriter, r *http.Request) (*auth.User, bool) {
-	viewer, ok := UserFrom(r.Context())
-	if !ok {
-		writeAdminError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
-		return nil, false
-	}
-	if !viewer.IsAdmin() {
-		writeAdminError(w, http.StatusForbidden, "forbidden", "admin role required")
-		return nil, false
-	}
-	return viewer, true
 }

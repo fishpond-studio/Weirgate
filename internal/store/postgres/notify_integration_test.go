@@ -127,6 +127,55 @@ func TestUpsertNotifySetting_UnknownActorRejected(t *testing.T) {
 	assert.Zero(t, count)
 }
 
+// A caller that skips validation must not turn an absent config into a JSONB
+// syntax error (500); the store normalizes it to the column default.
+func TestUpsertNotifySetting_EmptyConfigNormalized(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	admin := seedManagedUser(t, store, "admin-1", auth.RoleAdmin, 1)
+
+	saved, err := store.UpsertNotifySettingWithAudit(ctx,
+		notify.Setting{Scene: notify.SceneUsageHourly, Channel: notify.ChannelTelegram, Enabled: true},
+		admin.ID, channel.AuditEntry{ActorUserID: admin.ID, Action: "notify_setting.update"})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{}`, string(saved.Config))
+}
+
+// The first write has no Before; the second carries the prior state. xmax
+// distinguishes the INSERT and UPDATE branches of the upsert.
+func TestUpsertNotifySetting_AuditBeforeTracksInsertVsUpdate(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	admin := seedManagedUser(t, store, "admin-1", auth.RoleAdmin, 1)
+	setting := notify.Setting{Scene: notify.SceneRuleTrigger, Channel: notify.ChannelSlack,
+		Enabled: true, Config: json.RawMessage(`{"a":1}`)}
+
+	_, err := store.UpsertNotifySettingWithAudit(ctx, setting, admin.ID,
+		channel.AuditEntry{ActorUserID: admin.ID, Action: "notify_setting.update"})
+	require.NoError(t, err)
+	_, err = store.UpsertNotifySettingWithAudit(ctx, setting, admin.ID,
+		channel.AuditEntry{ActorUserID: admin.ID, Action: "notify_setting.update"})
+	require.NoError(t, err)
+
+	rows, err := db.QueryContext(ctx, `
+SELECT before IS NULL FROM audit_logs
+WHERE object_type = 'notify_setting' ORDER BY id`)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	var nulls []bool
+	for rows.Next() {
+		var n bool
+		require.NoError(t, rows.Scan(&n))
+		nulls = append(nulls, n)
+	}
+	require.NoError(t, rows.Err())
+	require.Len(t, nulls, 2)
+	assert.True(t, nulls[0], "insert has no previous state")
+	assert.False(t, nulls[1], "update records what it replaced")
+}
+
 func TestUpsertNotifySetting_DBRejectsUnknownPair(t *testing.T) {
 	db := newTestSchema(t)
 	store := NewStore(db)

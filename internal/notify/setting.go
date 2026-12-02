@@ -36,6 +36,11 @@ const (
 	ChannelSlack    Channel = "slack"
 )
 
+// MaxConfigBytes caps one setting's config payload. Notification config holds
+// a handful of scalars (thresholds, chat ids); anything near this size is a
+// mistake or an abuse, not a legitimate configuration.
+const MaxConfigBytes = 4 << 10
+
 // ErrInvalidSetting reports a setting that fails validation before it is
 // written. Callers map it to a 400.
 var ErrInvalidSetting = errors.New("invalid notify setting")
@@ -72,10 +77,17 @@ func (s Setting) Validate() error {
 }
 
 // validateConfigObject rejects anything that is not a JSON object, including
-// null, arrays, and scalars.
+// null, arrays, and scalars, and caps the size.
+//
+// The cap exists now rather than after the dispatcher lands: the only other
+// bound is decodeJSON's 10MB body limit, and tightening an already-accepted
+// size later would be a breaking change for stored rows.
 func validateConfigObject(raw json.RawMessage) error {
 	if len(raw) == 0 {
 		return fmt.Errorf("%w: config is required", ErrInvalidSetting)
+	}
+	if len(raw) > MaxConfigBytes {
+		return fmt.Errorf("%w: config exceeds %d bytes", ErrInvalidSetting, MaxConfigBytes)
 	}
 	var probe map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &probe); err != nil {

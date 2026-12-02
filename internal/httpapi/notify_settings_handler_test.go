@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,8 +126,31 @@ func TestNotifySettingsList_AdminOnly(t *testing.T) {
 	assert.Equal(t, map[string]any{"threshold": 0.1}, item["config"])
 	assert.NotEmpty(t, item["updated_at"])
 	assert.NotZero(t, item["id"])
-	// The contract documents no updated_by on this endpoint.
-	assert.NotContains(t, item, "updated_by")
+	assert.EqualValues(t, 1, item["updated_by"])
+}
+
+func TestNotifySettingsList_NullUpdatedByWhenNeverWritten(t *testing.T) {
+	h, settings, sessions := newNotifyFixture(t)
+	settings.seed(notify.Setting{Scene: notify.SceneUsageDaily, Channel: notify.ChannelSlack,
+		Enabled: true, Config: json.RawMessage(`{}`)})
+	router, sid, csrf := notifyAdmin(t, h, sessions)
+
+	rec := doTokenRequest(t, router, "GET", "/api/notify-settings", "", sid, csrf)
+	require.Equal(t, http.StatusOK, rec.Code)
+	item := decodeData(t, rec)["items"].([]any)[0].(map[string]any)
+	assert.Nil(t, item["updated_by"], "a row nobody has written reports null")
+}
+
+func TestNotifySettingsUpsert_RejectsOversizedConfig(t *testing.T) {
+	h, settings, sessions := newNotifyFixture(t)
+	router, sid, csrf := notifyAdmin(t, h, sessions)
+
+	big := `{"pad":"` + strings.Repeat("x", notify.MaxConfigBytes) + `"}`
+	rec := doTokenRequest(t, router, "PUT", "/api/notify-settings",
+		`{"scene":"error_rate","channel":"feishu","enabled":true,"config":`+big+`}`, sid, csrf)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Empty(t, settings.audits)
+	assert.Empty(t, settings.rows)
 }
 
 func TestNotifySettingsList_EmptyIsArrayNotNull(t *testing.T) {
