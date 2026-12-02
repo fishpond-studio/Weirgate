@@ -79,11 +79,19 @@ func TestCacheBuild_RoutesModelsBeyondFiftiethChannel(t *testing.T) {
 	require.NoError(t, err)
 
 	const total = 60
+	// Disable a few channels past row 50 so the test covers "loaded but not
+	// routable" alongside "loaded and routable" — the status filter must keep
+	// working on the full-load path, not just the first page.
+	disabled := map[int]bool{52: true, 57: true}
 	models := make([]string, 0, total)
 	for i := 0; i < total; i++ {
 		model := fmt.Sprintf("bulk-model-%02d", i)
 		enc, err := cipher.Encrypt("sk-test-" + model)
 		require.NoError(t, err)
+		status := channel.StatusEnabled
+		if disabled[i] {
+			status = channel.StatusDisabled
+		}
 		_, err = store.CreateChannel(ctx, channel.CreateParams{
 			OwnerID:  owner,
 			Name:     fmt.Sprintf("route-%02d", i),
@@ -93,7 +101,7 @@ func TestCacheBuild_RoutesModelsBeyondFiftiethChannel(t *testing.T) {
 			Models:   []string{model},
 			Priority: 10,
 			Weight:   100,
-			Status:   channel.StatusEnabled,
+			Status:   status,
 			Audit:    channel.AuditEntry{ActorUserID: owner, Action: "channel.create"},
 		})
 		require.NoError(t, err)
@@ -104,10 +112,20 @@ func TestCacheBuild_RoutesModelsBeyondFiftiethChannel(t *testing.T) {
 	mgr := channel.NewManager(store, cipher, logger)
 	require.NoError(t, mgr.Rebuild(ctx))
 
+	// ListChannels loads every channel regardless of status; the cache then
+	// filters. Both halves must see past row 50.
+	all, err := store.ListChannels(ctx)
+	require.NoError(t, err)
+	assert.Len(t, all, total, "the store loads disabled channels too")
+
 	cache := mgr.Get()
-	assert.Equal(t, total, cache.Len())
-	for _, model := range models {
+	assert.Equal(t, total-len(disabled), cache.Len(), "disabled channels are not routable")
+	for i, model := range models {
 		candidates := cache.Candidates(model)
+		if disabled[i] {
+			assert.Empty(t, candidates, "disabled model %s must not be routable", model)
+			continue
+		}
 		require.Len(t, candidates, 1, "model %s must be routable after rebuild", model)
 		require.NotEmpty(t, candidates[0].Keys)
 		assert.NotEmpty(t, candidates[0].Keys[0].Secret, "key must be decrypted for routing")
