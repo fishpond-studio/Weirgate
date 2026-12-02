@@ -116,12 +116,26 @@ func (h *ChannelHandler) fetchModels(w http.ResponseWriter, r *http.Request) {
 // resolveStoredProbeSecrets fills empty proxy/key from a saved channel so
 // edit-mode probes work without echoing secrets back to the form.
 func (h *ChannelHandler) resolveStoredProbeSecrets(r *http.Request, channelID, keyID int64, proxyURL, apiKey *string) error {
-	if channelID <= 0 || (*proxyURL != "" && *apiKey != "") {
+	if channelID <= 0 {
+		return nil
+	}
+	if keyID == 0 && *proxyURL != "" && *apiKey != "" {
 		return nil
 	}
 	rec, err := h.Channels.GetChannel(r.Context(), channelID)
 	if err != nil {
 		return errors.New("channel_id does not reference an existing channel")
+	}
+	// Ownership is checked before the credential source matters: an explicit
+	// api_key must not let a foreign key_id slip through unvalidated, since the
+	// contract promises 400 for it either way.
+	if keyID != 0 {
+		if _, ok := rec.KeyByID(keyID); !ok {
+			return errors.New("key_id does not belong to this channel")
+		}
+	}
+	if *proxyURL != "" && *apiKey != "" {
+		return nil
 	}
 	if *proxyURL == "" && len(rec.ProxyURLEnc) > 0 {
 		if h.Decrypter == nil {

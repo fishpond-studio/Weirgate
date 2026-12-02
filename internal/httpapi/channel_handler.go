@@ -212,10 +212,12 @@ func (h *ChannelHandler) keyHint(enc []byte) string {
 	if err != nil {
 		return ""
 	}
-	if len(plain) <= 4 {
+	// Runes, not bytes: slicing bytes could cut a multi-byte code point in half.
+	r := []rune(plain)
+	if len(r) <= 4 {
 		return plain
 	}
-	return plain[len(plain)-4:]
+	return string(r[len(r)-4:])
 }
 
 func formatTimePtr(t *time.Time) *string {
@@ -548,6 +550,13 @@ func (h *ChannelHandler) update(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, channel.ErrNotFound):
 		writeAdminError(w, http.StatusNotFound, "not_found", "channel not found")
 		return
+	case errors.Is(err, channel.ErrKeyNotFound):
+		// A concurrent edit removed a key this request still references.
+		writeAdminError(w, http.StatusConflict, "key_not_found", "a referenced key no longer belongs to this channel")
+		return
+	case errors.Is(err, channel.ErrNoKeys):
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "a channel requires at least one API key")
+		return
 	case err != nil:
 		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to update channel")
 		return
@@ -759,7 +768,7 @@ func validateCreate(req createChannelRequest) error {
 		return err
 	}
 	if req.KeyPolicy != nil {
-		if err := validateKeyPolicy(*req.KeyPolicy); err != nil {
+		if err := validateKeyPolicy(req.KeyPolicy.Normalize()); err != nil {
 			return err
 		}
 	}
@@ -861,7 +870,7 @@ func validateKeys(keys []channelKeyInput, current *channel.Record) error {
 			return fmt.Errorf("keys[%d].weight must be between 0 and 1000", i)
 		}
 		if k.Key != "" || k.ID == 0 || current == nil {
-			if len(k.Key) < 8 || len(k.Key) > 4096 || strings.ContainsAny(k.Key, "\r\n") {
+			if utf8.RuneCountInString(k.Key) < 8 || utf8.RuneCountInString(k.Key) > 4096 || strings.ContainsAny(k.Key, "\r\n") {
 				return fmt.Errorf("keys[%d].key must be 8-4096 characters without newlines", i)
 			}
 			if seenSecret[k.Key] {
@@ -950,7 +959,7 @@ func validateUpdate(req updateChannelRequest, current *channel.Record) error {
 		}
 	}
 	if req.KeyPolicy != nil {
-		if err := validateKeyPolicy(*req.KeyPolicy); err != nil {
+		if err := validateKeyPolicy(req.KeyPolicy.Normalize()); err != nil {
 			return err
 		}
 	}

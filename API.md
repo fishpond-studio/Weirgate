@@ -609,6 +609,8 @@ GET /api/channels?type=openai&model=gpt-4o&status=1&mine=1&page=1&page_size=50
 | `disabled_at` | 被摘除/停用的时刻；从未禁用为 `null` |
 | `disabled_until` | 冷却到期时刻；`cooldown_minutes = 0`（只能人工恢复）时为 `null` |
 
+**「耗尽」按 `status` 判定，不按可解密性**：连带停用渠道的收尾检查统计的是 `status=1` 的密钥。若某把密钥启用但其密文无法解密（例如 `ENCRYPTION_KEY` 被换过或数据损坏），缓存重建会把它排除在路由之外，但**不会**把它自动摘除、也不会因此停用渠道。这是刻意的：一把解不开的密钥属于运维故障而非凭据失效，若据此自动摘除，一个错误的 `ENCRYPTION_KEY` 会级联停用所有渠道且难以回滚。可观察信号是「`status=1` 但 `hint` 为空字符串」——`hint` 解密失败时留空，据此可定位坏密钥并人工替换。
+
 密钥池的落库结构、调度策略与密钥级自动摘除规则见 `POST /api/channels` 下的说明。渠道视图（`GET /api/channels`、`GET /api/channels/:id`，以及创建/更新/删除与密钥启停端点的响应 `data`）字段一致。
 
 #### GET /api/channels/:id

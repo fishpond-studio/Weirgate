@@ -24,6 +24,7 @@ type fakeChannels struct {
 	nextID    int64
 	nextKeyID int64
 	createErr error
+	updateErr error
 }
 
 func newFakeChannels() *fakeChannels {
@@ -55,6 +56,9 @@ func (f *fakeChannels) CreateChannel(_ context.Context, p channel.CreateParams) 
 }
 
 func (f *fakeChannels) UpdateChannel(_ context.Context, id int64, p channel.UpdateParams) (*channel.Record, error) {
+	if f.updateErr != nil {
+		return nil, f.updateErr
+	}
 	rec, ok := f.records[id]
 	if !ok {
 		return nil, channel.ErrNotFound
@@ -73,6 +77,36 @@ func (f *fakeChannels) UpdateChannel(_ context.Context, id int64, p channel.Upda
 	}
 	if p.AutoDisable != nil {
 		rec.AutoDisable = *p.AutoDisable
+	}
+	if p.KeyPolicy != nil {
+		rec.KeyPolicy = *p.KeyPolicy
+	}
+	if p.Keys != nil {
+		byID := make(map[int64]channel.KeyRecord, len(rec.Keys))
+		for _, k := range rec.Keys {
+			byID[k.ID] = k
+		}
+		next := make([]channel.KeyRecord, 0, len(p.Keys))
+		for i, c := range p.Keys {
+			if c.ID != 0 {
+				k, ok := byID[c.ID]
+				if !ok {
+					return nil, channel.ErrKeyNotFound
+				}
+				k.Position, k.Label, k.Weight = i, c.Label, c.Weight
+				if c.KeyEncrypted != nil {
+					k.KeyEncrypted = c.KeyEncrypted
+				}
+				next = append(next, k)
+				continue
+			}
+			next = append(next, channel.KeyRecord{
+				ID: f.nextKeyID, Position: i, Label: c.Label,
+				KeyEncrypted: c.KeyEncrypted, Weight: c.Weight, Status: channel.StatusEnabled,
+			})
+			f.nextKeyID++
+		}
+		rec.Keys = next
 	}
 	if p.ProxyURLEnc != nil {
 		rec.ProxyURLEnc = p.ProxyURLEnc
@@ -570,4 +604,69 @@ func TestValidateKeyPolicy_KeywordLengthCountsRunes(t *testing.T) {
 
 	p.AutoDisable.Keywords = []string{strings.Repeat("密钥", 65)}
 	assert.Error(t, validateKeyPolicy(p))
+}
+
+// A partial key_policy must be validated after defaults are filled in, not
+// before: omitting auto_disable is documented as "use the defaults".
+func TestChannelUpdate_PartialKeyPolicyAppliesDefaults(t *testing.T) {
+	h, store, _, sessions := newChannelHandlerFixture(t)
+	created, err := store.CreateChannel(context.Background(), channel.CreateParams{
+		OwnerID: 1, Name: "partial-policy", Type: "openai", BaseURL: "https://up.example.com/v1",
+		Keys: []channel.KeyChange{{KeyEncrypted: []byte("x")}}, Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
+	})
+	require.NoError(t, err)
+
+	router, sid, csrf := adminRouter(t, h, sessions)
+	req := withSession(httptest.NewRequest(http.MethodPut, "/api/channels/"+itoa64(created.ID),
+		bytes.NewReader([]byte(`{"key_policy":{"strategy":"least_used"}}`))), sid, csrf)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	body := rec.Body.Bytes()
+	assert.Equal(t, "least_used", gjson.GetBytes(body, "data.key_policy.strategy").String())
+	assert.Equal(t, int64(3), gjson.GetBytes(body, "data.key_policy.auto_disable.threshold").Int())
+	assert.JSONEq(t, `[401,403]`, gjson.GetBytes(body, "data.key_policy.auto_disable.status_codes").Raw)
+}
+
+// A concurrent edit can remove a key between the handler's read and its write;
+// that is a conflict, not a server error.
+func TestChannelUpdate_StaleKeyIDIsConflict(t *testing.T) {
+	h, store, _, sessions := newChannelHandlerFixture(t)
+	created, err := store.CreateChannel(context.Background(), channel.CreateParams{
+		OwnerID: 1, Name: "stale-key", Type: "openai", BaseURL: "https://up.example.com/v1",
+		Keys: []channel.KeyChange{{KeyEncrypted: []byte("x")}}, Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
+	})
+	require.NoError(t, err)
+	store.updateErr = channel.ErrKeyNotFound
+
+	router, sid, csrf := adminRouter(t, h, sessions)
+	req := withSession(httptest.NewRequest(http.MethodPut, "/api/channels/"+itoa64(created.ID),
+		bytes.NewReader([]byte(`{"keys":[{"id":`+itoa64(created.Keys[0].ID)+`,"label":"gone"}]}`))), sid, csrf)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Equal(t, "key_not_found", gjson.GetBytes(rec.Body.Bytes(), "error.code").String())
+}
+
+// An explicit api_key must not let a foreign key_id skip ownership validation.
+func TestFetchModels_ExplicitAPIKeyStillValidatesKeyID(t *testing.T) {
+	h, store, _, sessions := newChannelHandlerFixture(t)
+	created, err := store.CreateChannel(context.Background(), channel.CreateParams{
+		OwnerID: 1, Name: "probe-keyid", Type: "openai", BaseURL: "https://up.example.com/v1",
+		Keys: []channel.KeyChange{{KeyEncrypted: []byte("x")}}, Models: []string{"gpt-4o"}, Status: channel.StatusEnabled,
+	})
+	require.NoError(t, err)
+
+	router, sid, csrf := adminRouter(t, h, sessions)
+	body := `{"type":"openai","base_url":"https://up.example.com/v1","api_key":"sk-explicit-12345678","channel_id":` +
+		itoa64(created.ID) + `,"key_id":999999}`
+	req := withSession(httptest.NewRequest(http.MethodPost, "/api/channels/fetch-models",
+		bytes.NewReader([]byte(body))), sid, csrf)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Contains(t, gjson.GetBytes(rec.Body.Bytes(), "error.message").String(), "key_id does not belong to this channel")
 }

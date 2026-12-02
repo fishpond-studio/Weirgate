@@ -94,12 +94,12 @@ function nextKeyRowUid(): number {
   return keyRowSeq
 }
 
-function emptyKeyForm(): KeyForm {
+function emptyKeyForm(weight = 0): KeyForm {
   return {
     uid: nextKeyRowUid(),
     label: "",
     key: "",
-    weight: 0,
+    weight,
     hint: "",
     status: 1,
     disabled_until: null,
@@ -475,7 +475,12 @@ export function ChannelFormDialog({
   }
 
   function addKeyRow() {
-    setKeyRows((current) => (current.length >= MAX_KEYS ? current : [...current, emptyKeyForm()]))
+    // A zero-weight key never receives traffic under weighted strategies, so
+    // new rows start at 1 there instead of silently starving.
+    const weight = weightedStrategy ? 1 : 0
+    setKeyRows((current) =>
+      current.length >= MAX_KEYS ? current : [...current, emptyKeyForm(weight)],
+    )
   }
 
   // The pool must never be empty: a channel without a key cannot be scheduled.
@@ -555,13 +560,15 @@ export function ChannelFormDialog({
       problems.push(`密钥数量须为 1–${MAX_KEYS} 个`)
     }
     const seen = new Set<string>()
+    // Length limits count Unicode code points, matching the backend's rune
+    // counts; String.length would count an astral character as two.
     for (const [index, row] of keyRows.entries()) {
       const at = `第 ${index + 1} 个密钥`
       const secret = row.key.trim()
       if (secret === "") {
         // A stored row keeps its secret; a new row without one cannot be created.
         if (row.id === undefined) problems.push(`${at}须填写密钥，至少 8 个字符`)
-      } else if (secret.length < 8 || secret.length > 4096 || /[\r\n]/.test(secret)) {
+      } else if ([...secret].length < 8 || [...secret].length > 4096 || /[\r\n]/.test(secret)) {
         problems.push(`${at}须为 8–4096 字符且不能包含换行`)
       } else if (seen.has(secret)) {
         problems.push(`${at}与列表中的其他密钥重复`)
@@ -569,7 +576,7 @@ export function ChannelFormDialog({
         seen.add(secret)
       }
       const label = row.label.trim()
-      if (label.length > MAX_KEY_LABEL) {
+      if ([...label].length > MAX_KEY_LABEL) {
         problems.push(`${at}的标签不能超过 ${MAX_KEY_LABEL} 字符`)
       }
       if (/[\r\n]/.test(row.label)) problems.push(`${at}的标签不能包含换行`)
@@ -592,7 +599,7 @@ export function ChannelFormDialog({
       problems.push("密钥摘除状态码须为 100–599 的整数")
     }
     if (keywords.length > 50) problems.push("密钥摘除关键字最多 50 条")
-    if (keywords.some((k) => k.length > 128)) {
+    if (keywords.some((k) => [...k].length > 128)) {
       problems.push("密钥摘除关键字单条不能超过 128 字符")
     }
     const cooldown = policy.cooldown_minutes
@@ -830,7 +837,7 @@ export function ChannelFormDialog({
     if (auto.status_codes.some((c) => !Number.isInteger(c) || c < 100 || c > 599)) {
       problems.push("渠道自动禁用状态码须为 100–599 的整数")
     }
-    if (auto.keywords.some((k) => k.length > 128)) {
+    if (auto.keywords.some((k) => [...k].length > 128)) {
       problems.push("渠道自动禁用关键字单条不能超过 128 字符")
     }
     if (
@@ -1015,7 +1022,9 @@ export function ChannelFormDialog({
                       }}
                     />
                     {weightedStrategy && (
-                      <p className="text-xs text-muted-foreground">权重为 0 时按等权处理。</p>
+                      <p className="text-xs text-muted-foreground">
+                        权重为 0 的密钥不分配流量；仅当全部密钥权重均为 0 时才按等权处理。
+                      </p>
                     )}
                   </div>
                 </div>
@@ -1054,7 +1063,9 @@ export function ChannelFormDialog({
             </Select>
             <p className="text-xs text-muted-foreground">
               {strategy.desc}
-              {weightedStrategy ? "；权重为 0 的密钥按等权处理。" : "。"}
+              {weightedStrategy
+                ? "；权重为 0 的密钥不分配流量，仅当全部密钥权重均为 0 时才按等权处理。"
+                : "。"}
             </p>
           </div>
 
