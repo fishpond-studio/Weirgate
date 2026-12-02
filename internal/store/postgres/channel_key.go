@@ -303,7 +303,7 @@ WHERE id = $1 AND channel_id = $2`,
 	}
 
 	channelDisabled := remaining == 0
-	if channelDisabled {
+	if channelDisabled && current.Status != channel.StatusDisabled {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE channels SET status = $2, disabled_reason = $3, updated_at = now() WHERE id = $1`,
 			channelID, channel.StatusDisabled, channel.DisableReasonKeysExhausted); err != nil {
@@ -313,6 +313,8 @@ WHERE id = $1 AND channel_id = $2`,
 			`UPDATE abilities SET enabled = false WHERE channel_id = $1`, channelID); err != nil {
 			return false, fmt.Errorf("disable abilities: %w", err)
 		}
+	} else if channelDisabled {
+		channelDisabled = false
 	}
 
 	after, err := loadChannelForUpdate(ctx, tx, channelID)
@@ -396,7 +398,7 @@ WHERE id = $1 AND channel_id = $2`,
 	}
 
 	channelDisabled := false
-	if status == channel.StatusDisabled {
+	if status == channel.StatusDisabled && current.Status != channel.StatusDisabled {
 		var remaining int
 		if err := tx.QueryRowContext(ctx,
 			`SELECT count(*) FROM channel_keys WHERE channel_id = $1 AND status = $2`,

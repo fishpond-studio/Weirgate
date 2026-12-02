@@ -364,6 +364,123 @@ func TestSetChannelKeyStatus_DisablingLastKeyDisablesChannelAndAbilities(t *test
 	assert.Zero(t, enabledAbilities, "an exhausted channel must stop being scheduled")
 }
 
+func TestReapExpiredKeys_DoesNotRecoverManuallyDisabledChannel(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	owner := seedUser(t, store)
+	rec := createPoolChannel(t, store, owner, "manual-disable-before-exhaustion", []channel.KeyChange{
+		{Label: "cooling", KeyEncrypted: []byte{1}},
+		{Label: "last-enabled", KeyEncrypted: []byte{2}},
+	})
+
+	_, err := store.DisableChannelKey(ctx, rec.ID, rec.Keys[0].ID, time.Minute,
+		channel.AuditEntry{Action: "channel_key.auto_disable"})
+	require.NoError(t, err)
+	_, err = store.DisableChannel(ctx, rec.ID, channel.DisableReasonManual,
+		channel.AuditEntry{ActorUserID: owner, Action: "channel.delete"})
+	require.NoError(t, err)
+
+	updated, err := store.SetChannelKeyStatus(ctx, rec.ID, rec.Keys[1].ID, channel.StatusDisabled,
+		channel.AuditEntry{ActorUserID: owner, Action: "channel_key.disable"})
+	require.NoError(t, err)
+	assert.Equal(t, channel.DisableReasonManual, updated.DisabledReason,
+		"exhausting keys must not replace the manual channel-disable reason")
+
+	_, err = db.ExecContext(ctx,
+		`UPDATE channel_keys SET disabled_until = now() - interval '1 second' WHERE id = $1`, rec.Keys[0].ID)
+	require.NoError(t, err)
+	reaped, err := store.ReapExpiredKeys(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), reaped)
+
+	after, err := store.GetChannel(ctx, rec.ID)
+	require.NoError(t, err)
+	assert.Equal(t, channel.StatusDisabled, after.Status)
+	assert.Equal(t, channel.DisableReasonManual, after.DisabledReason)
+	key, ok := after.KeyByID(rec.Keys[0].ID)
+	require.True(t, ok)
+	assert.Equal(t, channel.StatusEnabled, key.Status, "the cooled key itself returns to the pool")
+	var enabledAbilities int
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FROM abilities WHERE channel_id = $1 AND enabled`, rec.ID).Scan(&enabledAbilities))
+	assert.Zero(t, enabledAbilities, "reaping keys must not reactivate manually disabled abilities")
+}
+
+func TestReapExpiredKeys_DoesNotRecoverChannelAutoDisabledForFailures(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	owner := seedUser(t, store)
+	rec := createPoolChannel(t, store, owner, "channel-auto-disable-before-exhaustion", []channel.KeyChange{
+		{Label: "cooling", KeyEncrypted: []byte{1}},
+		{Label: "last-enabled", KeyEncrypted: []byte{2}},
+	})
+
+	_, err := store.DisableChannelKey(ctx, rec.ID, rec.Keys[0].ID, time.Minute,
+		channel.AuditEntry{Action: "channel_key.auto_disable"})
+	require.NoError(t, err)
+	_, err = store.DisableChannel(ctx, rec.ID, channel.DisableReasonAuto,
+		channel.AuditEntry{Action: "channel.auto_disable"})
+	require.NoError(t, err)
+
+	updated, err := store.SetChannelKeyStatus(ctx, rec.ID, rec.Keys[1].ID, channel.StatusDisabled,
+		channel.AuditEntry{ActorUserID: owner, Action: "channel_key.disable"})
+	require.NoError(t, err)
+	assert.Equal(t, channel.DisableReasonAuto, updated.DisabledReason,
+		"key exhaustion must not replace the channel-level auto-disable reason")
+
+	_, err = db.ExecContext(ctx,
+		`UPDATE channel_keys SET disabled_until = now() - interval '1 second' WHERE id = $1`, rec.Keys[0].ID)
+	require.NoError(t, err)
+	_, err = store.ReapExpiredKeys(ctx)
+	require.NoError(t, err)
+
+	after, err := store.GetChannel(ctx, rec.ID)
+	require.NoError(t, err)
+	assert.Equal(t, channel.StatusDisabled, after.Status)
+	assert.Equal(t, channel.DisableReasonAuto, after.DisabledReason)
+	var enabledAbilities int
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FROM abilities WHERE channel_id = $1 AND enabled`, rec.ID).Scan(&enabledAbilities))
+	assert.Zero(t, enabledAbilities, "key recovery must not reactivate channel-level auto-disabled abilities")
+}
+
+func TestReapExpiredKeys_RecoversKeysExhaustedChannel(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+	owner := seedUser(t, store)
+	rec := createPoolChannel(t, store, owner, "recover-exhausted", []channel.KeyChange{
+		{Label: "only", KeyEncrypted: []byte{1}},
+	})
+
+	channelDown, err := store.DisableChannelKey(ctx, rec.ID, rec.Keys[0].ID, time.Minute,
+		channel.AuditEntry{Action: "channel_key.auto_disable"})
+	require.NoError(t, err)
+	require.True(t, channelDown)
+
+	afterDisable, err := store.GetChannel(ctx, rec.ID)
+	require.NoError(t, err)
+	assert.Equal(t, channel.DisableReasonKeysExhausted, afterDisable.DisabledReason)
+
+	_, err = db.ExecContext(ctx,
+		`UPDATE channel_keys SET disabled_until = now() - interval '1 second' WHERE id = $1`, rec.Keys[0].ID)
+	require.NoError(t, err)
+	reaped, err := store.ReapExpiredKeys(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), reaped)
+
+	restored, err := store.GetChannel(ctx, rec.ID)
+	require.NoError(t, err)
+	assert.Equal(t, channel.StatusEnabled, restored.Status)
+	assert.Empty(t, restored.DisabledReason)
+	var enabledAbilities int
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FROM abilities WHERE channel_id = $1 AND enabled`, rec.ID).Scan(&enabledAbilities))
+	assert.Equal(t, 1, enabledAbilities, "recovery must restore channel routing abilities")
+}
+
 func TestSetChannelKeyStatus_UnknownKey(t *testing.T) {
 	db := newTestSchema(t)
 	store := NewStore(db)

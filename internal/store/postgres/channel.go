@@ -39,17 +39,17 @@ INSERT INTO channels (owner_id, name, type, base_url, models, model_mapping, pri
                       auto_disable_status_codes, auto_disable_keywords,
                       key_policy, key_auto_disable_enabled, key_auto_disable_threshold,
                       key_auto_disable_status_codes, key_auto_disable_keywords, key_cooldown_minutes,
-                      proxy_url_enc, quota_config, quota_key_enc)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+                      proxy_url_enc, quota_config, quota_key_enc, disabled_reason)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
 RETURNING id, owner_id, name, type, base_url, array_to_json(models)::text, model_mapping,
-          priority, weight, status, created_at, updated_at`,
+          priority, weight, status, created_at, updated_at, COALESCE(disabled_reason, '')`,
 		p.OwnerID, p.Name, p.Type, p.BaseURL, p.Models, mapping, p.Priority, p.Weight, p.Status,
 		ad.Enabled, ad.Threshold, ad.LatencySeconds, ad.StatusCodes, ad.Keywords,
 		kp.Strategy, kp.AutoDisable.Enabled, kp.AutoDisable.Threshold,
 		kp.AutoDisable.StatusCodes, kp.AutoDisable.Keywords, kp.CooldownMinutes,
-		p.ProxyURLEnc, quotaConfig, p.QuotaKeyEnc,
+		p.ProxyURLEnc, quotaConfig, p.QuotaKeyEnc, nullText(initialDisabledReason(p.Status)),
 	).Scan(&rec.ID, &rec.OwnerID, &rec.Name, &rec.Type, &rec.BaseURL, &modelsJSON,
-		&storedMapping, &rec.Priority, &rec.Weight, &rec.Status, &rec.CreatedAt, &rec.UpdatedAt)
+		&storedMapping, &rec.Priority, &rec.Weight, &rec.Status, &rec.CreatedAt, &rec.UpdatedAt, &rec.DisabledReason)
 	if err != nil {
 		return nil, translateChannelErr(err)
 	}
@@ -255,6 +255,13 @@ UPDATE channels SET status = $2, disabled_reason = $3, updated_at = now() WHERE 
 		return nil, fmt.Errorf("commit disable channel: %w", err)
 	}
 	return current, nil
+}
+
+func initialDisabledReason(status int) string {
+	if status == channel.StatusDisabled {
+		return "manual"
+	}
+	return ""
 }
 
 // GetChannel loads one channel with its owner name and key pool.
@@ -579,6 +586,7 @@ func auditChannelView(rec channel.Record) map[string]any {
 		"priority":         rec.Priority,
 		"weight":           rec.Weight,
 		"status":           rec.Status,
+		"disabled_reason":  rec.DisabledReason,
 		"auto_disable":     rec.AutoDisable,
 		"key_policy":       rec.KeyPolicy.Strategy,
 		"key_auto_disable": rec.KeyPolicy.AutoDisable.Enabled,
