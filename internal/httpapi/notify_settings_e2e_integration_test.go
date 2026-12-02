@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/fishpond-studio/Weirgate/internal/auth"
+	"github.com/fishpond-studio/Weirgate/internal/notify"
 	"github.com/fishpond-studio/Weirgate/internal/relay"
 	"github.com/fishpond-studio/Weirgate/internal/store/postgres"
 	"github.com/fishpond-studio/Weirgate/migrations"
@@ -55,10 +56,16 @@ func TestNotifySettingsEndToEndWithPostgres(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	admin := seedE2EUser(t, store, "notify-admin", "notify-admin@example.com", auth.RoleAdmin)
+	// A second admin so the upsert below changes updated_by to a different
+	// user: asserting a constant would pass even if the field were never read
+	// back from the store.
+	other := seedE2EUser(t, store, "notify-admin-2", "notify-admin-2@example.com", auth.RoleAdmin)
 	regular := seedE2EUser(t, store, "notify-user", "notify-user@example.com", auth.RoleUser)
 
 	sessions := auth.NewSessionManager(&memSessions{items: map[string]*auth.Session{}}, []byte("sec"), time.Hour)
 	adminSid, adminSess, err := sessions.NewSession(ctx, admin)
+	require.NoError(t, err)
+	otherSid, otherSess, err := sessions.NewSession(ctx, other)
 	require.NoError(t, err)
 	userSid, userSess, err := sessions.NewSession(ctx, regular)
 	require.NoError(t, err)
@@ -123,11 +130,12 @@ func TestNotifySettingsEndToEndWithPostgres(t *testing.T) {
 	var created struct {
 		Success bool `json:"success"`
 		Data    struct {
-			ID      int64           `json:"id"`
-			Scene   string          `json:"scene"`
-			Channel string          `json:"channel"`
-			Enabled bool            `json:"enabled"`
-			Config  json.RawMessage `json:"config"`
+			ID        int64           `json:"id"`
+			Scene     string          `json:"scene"`
+			Channel   string          `json:"channel"`
+			Enabled   bool            `json:"enabled"`
+			Config    json.RawMessage `json:"config"`
+			UpdatedBy *int64          `json:"updated_by"`
 		} `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(body, &created))
@@ -135,18 +143,23 @@ func TestNotifySettingsEndToEndWithPostgres(t *testing.T) {
 	require.NotZero(t, created.Data.ID)
 	assert.Equal(t, "error_rate", created.Data.Scene)
 	assert.JSONEq(t, `{"threshold":0.1}`, string(created.Data.Config))
+	require.NotNil(t, created.Data.UpdatedBy, "PUT echoes who wrote the row")
+	assert.Equal(t, admin.ID, *created.Data.UpdatedBy)
 	firstID := created.Data.ID
 
 	// Upserting the same (scene, channel) updates in place and keeps the id.
+	// A different admin performs it, so updated_by must move.
 	resp = do(http.MethodPut,
 		`{"scene":"error_rate","channel":"feishu","enabled":false,"config":{"threshold":0.25}}`,
-		adminSid, adminSess.CSRFToken)
+		otherSid, otherSess.CSRFToken)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	body, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	require.NoError(t, json.Unmarshal(body, &created))
 	assert.Equal(t, firstID, created.Data.ID)
 	assert.False(t, created.Data.Enabled)
+	require.NotNil(t, created.Data.UpdatedBy)
+	assert.Equal(t, other.ID, *created.Data.UpdatedBy, "updated_by follows the latest writer")
 
 	// The list reflects the update.
 	resp = do(http.MethodGet, "", adminSid, "")
@@ -156,9 +169,10 @@ func TestNotifySettingsEndToEndWithPostgres(t *testing.T) {
 	var listed struct {
 		Data struct {
 			Items []struct {
-				ID      int64           `json:"id"`
-				Enabled bool            `json:"enabled"`
-				Config  json.RawMessage `json:"config"`
+				ID        int64           `json:"id"`
+				Enabled   bool            `json:"enabled"`
+				Config    json.RawMessage `json:"config"`
+				UpdatedBy *int64          `json:"updated_by"`
 			} `json:"items"`
 		} `json:"data"`
 	}
@@ -167,14 +181,23 @@ func TestNotifySettingsEndToEndWithPostgres(t *testing.T) {
 	assert.Equal(t, firstID, listed.Data.Items[0].ID)
 	assert.False(t, listed.Data.Items[0].Enabled)
 	assert.JSONEq(t, `{"threshold":0.25}`, string(listed.Data.Items[0].Config))
+	require.NotNil(t, listed.Data.Items[0].UpdatedBy)
+	assert.Equal(t, other.ID, *listed.Data.Items[0].UpdatedBy)
 
 	// The write landed in audit_logs with the documented object identity.
 	var action, objectType, objectID string
+	var beforeJSON, afterJSON string
 	require.NoError(t, db.QueryRowContext(ctx, `
-SELECT action, object_type, object_id FROM audit_logs
-WHERE object_type = 'notify_setting' ORDER BY id DESC LIMIT 1`).Scan(&action, &objectType, &objectID))
+SELECT action, object_type, object_id, before, after FROM audit_logs
+WHERE object_type = 'notify_setting' ORDER BY id DESC LIMIT 1`).
+		Scan(&action, &objectType, &objectID, &beforeJSON, &afterJSON))
 	assert.Equal(t, "notify_setting.update", action)
 	assert.Equal(t, "error_rate:feishu", objectID)
+
+	// before.updated_by names the previous writer, the one thing an audit
+	// reader cannot reconstruct from the row's current state.
+	assert.Equal(t, admin.ID, auditUpdatedBy(t, beforeJSON))
+	assert.Equal(t, other.ID, auditUpdatedBy(t, afterJSON))
 
 	// Invalid pair is rejected by the handler with 400 and writes nothing.
 	resp = do(http.MethodPut,
@@ -183,9 +206,30 @@ WHERE object_type = 'notify_setting' ORDER BY id DESC LIMIT 1`).Scan(&action, &o
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	resp.Body.Close()
 
+	// The config size cap is enforced on the real path too, not just in the
+	// domain unit test: one byte over MaxConfigBytes is a 400.
+	oversized := `{"scene":"usage_daily","channel":"wecom","enabled":true,"config":{"pad":"` +
+		strings.Repeat("x", notify.MaxConfigBytes) + `"}}`
+	resp = do(http.MethodPut, oversized, adminSid, adminSess.CSRFToken)
+	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	assert.Contains(t, string(body), "exceeds")
+
 	var count int
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT count(*) FROM notify_settings`).Scan(&count))
-	assert.Equal(t, 1, count)
+	assert.Equal(t, 1, count, "neither rejected write reached the table")
+}
+
+// auditUpdatedBy pulls updated_by out of one audit snapshot.
+func auditUpdatedBy(t *testing.T, snapshot string) int64 {
+	t.Helper()
+	var view struct {
+		UpdatedBy *int64 `json:"updated_by"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(snapshot), &view))
+	require.NotNil(t, view.UpdatedBy, "audit snapshot %s has no updated_by", snapshot)
+	return *view.UpdatedBy
 }
 
 func seedE2EUser(t *testing.T, store *postgres.Store, subject, email string, role int) *auth.User {

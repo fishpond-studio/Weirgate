@@ -39,6 +39,11 @@ const (
 // MaxConfigBytes caps one setting's config payload. Notification config holds
 // a handful of scalars (thresholds, chat ids); anything near this size is a
 // mistake or an abuse, not a legitimate configuration.
+//
+// The cap is measured on the request's raw JSON bytes, before parsing. It is
+// an abuse bound, not a storage guarantee: JSONB reorders keys and adds 4
+// bytes of JEntry per key/value, so a document of short keys can occupy more
+// on disk than the bytes that were sent.
 const MaxConfigBytes = 4 << 10
 
 // ErrInvalidSetting reports a setting that fails validation before it is

@@ -135,13 +135,17 @@ func configBytes(raw json.RawMessage) []byte {
 	return []byte(raw)
 }
 
-// notifySettingAuditView is the JSON shape recorded in audit_logs. It mirrors
-// the API view so an audit reader does not need a second mapping.
+// notifySettingAuditView is the JSON shape recorded in audit_logs. It is the
+// API view minus its bookkeeping fields: `id` is not part of the change being
+// audited (the object identity lives in audit_logs.object_id) and `updated_at`
+// is the audit row's own timestamp. `updated_by` is kept because it says who
+// made the *previous* change, which is only visible in the Before snapshot.
 func notifySettingAuditView(s notify.Setting) map[string]any {
 	return map[string]any{
-		"scene":   string(s.Scene),
-		"channel": string(s.Channel),
-		"enabled": s.Enabled,
-		"config":  s.Config,
+		"scene":      string(s.Scene),
+		"channel":    string(s.Channel),
+		"enabled":    s.Enabled,
+		"config":     s.Config,
+		"updated_by": s.UpdatedBy,
 	}
 }

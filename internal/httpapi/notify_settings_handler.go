@@ -77,8 +77,14 @@ type upsertNotifySettingRequest struct {
 }
 
 func (h *NotifySettingsHandler) upsert(w http.ResponseWriter, r *http.Request) {
-	// requireAdmin has already verified the viewer exists and is an admin.
-	viewer, _ := UserFrom(r.Context())
+	// requireAdmin has already verified the viewer exists and is an admin; the
+	// explicit branch keeps this handler from nil-dereferencing if that
+	// registration is ever dropped, matching the other admin handlers.
+	viewer, ok := UserFrom(r.Context())
+	if !ok {
+		writeAdminError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
 
 	var req upsertNotifySettingRequest
 	if err := decodeJSON(w, r, &req); err != nil {
