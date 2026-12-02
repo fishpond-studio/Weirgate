@@ -124,6 +124,12 @@ func (m *Manager) Rebuild(ctx context.Context) error {
 
 	m.current.Store(Build(routable, abilities, m.now()))
 
+	// The routing cache silently serving only the first 50 channels went
+	// unnoticed for months because nothing reported what it had loaded.
+	// Log the counts so a future truncation or mass drop is visible.
+	m.logger.Info("routing cache loaded",
+		"channels", len(channels), "routable", len(routable))
+
 	m.mu.Lock()
 	m.lastErr = nil
 	m.mu.Unlock()

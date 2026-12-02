@@ -11,11 +11,33 @@ import (
 )
 
 // ListChannels implements channel.Store: every channel, enabled or not.
+//
+// This is the routing cache's full-load path, deliberately separate from
+// ListRecords: the admin pagination query clamps page size (Filter.Limit
+// caps at 50), and reusing it here silently truncated the cache to the
+// first 50 channels — anything beyond that never entered scheduling.
 func (s *Store) ListChannels(ctx context.Context) ([]*channel.Channel, error) {
-	records, _, err := s.ListRecords(ctx, channel.Filter{Size: 10000})
+	rows, err := s.db.QueryContext(ctx, channelSelect+` ORDER BY c.id`)
 	if err != nil {
+		return nil, fmt.Errorf("list all channels: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	var records []*channel.Record
+	for rows.Next() {
+		rec, err := s.scanChannel(rows)
+		if err != nil {
+			return nil, fmt.Errorf("list all channels: %w", err)
+		}
+		records = append(records, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list all channels: %w", err)
+	}
+	if err := attachKeys(ctx, s.db, records); err != nil {
 		return nil, err
 	}
+
 	out := make([]*channel.Channel, 0, len(records))
 	for _, rec := range records {
 		out = append(out, rec.AsChannel())
