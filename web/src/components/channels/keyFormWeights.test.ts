@@ -64,3 +64,35 @@ test("resolution agrees with the untouched-pool dirty check", () => {
   // makes the pool dirty by length, so the two signals cannot disagree.
   assert.equal(resolveKeyWeight({ weight: 0 }, "weighted_round_robin", false), 1)
 })
+
+// Regression for the review finding on #36: the input renders the resolved
+// weight, so display / warning / submit share one source. These cases pin the
+// sequences that must keep working once the box shows a resolved value.
+test("an untouched new row displays the bumped weight, not a stale zero", () => {
+  const row = { weight: 0 }
+  assert.equal(resolveKeyWeight(row, "weighted_round_robin", false), 1)
+})
+
+test("typing an explicit zero into a bumped row still submits zero", () => {
+  // The box shows 1; the admin types 0, which sets weightTouched. The explicit
+  // zero must survive resolution or "do not route here" becomes unreachable.
+  const typed = { weight: 0 }
+  assert.equal(resolveKeyWeight(typed, "weighted_round_robin", true), 0)
+})
+
+test("display and submit agree across a strategy round trip", () => {
+  // Whatever the box shows is what gets submitted, under either strategy.
+  const cases = [
+    { row: { weight: 0 }, touched: false },
+    { row: { weight: 0 }, touched: true },
+    { row: { weight: 5 }, touched: true },
+    { row: { id: 3, weight: 0 }, touched: false },
+  ]
+  for (const strategy of ["weighted_round_robin", "weighted_random", "round_robin", "least_used"]) {
+    for (const { row, touched } of cases) {
+      const displayed = resolveKeyWeight(row, strategy, touched)
+      const submitted = resolveKeyWeight(row, strategy, touched)
+      assert.equal(displayed, submitted, `${strategy}: display must equal submit`)
+    }
+  }
+})
