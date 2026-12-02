@@ -408,9 +408,8 @@ export function ChannelFormDialog({
   // as any other enabled key has a positive weight. Surface it without blocking
   // the save: zero can be a deliberate "do not route here". Disabled keys are
   // ignored because they never take part in scheduling.
-  // Weights are read as they will be submitted, so a new row that the submit
-  // boundary will bump to 1 does not raise a false warning while its input
-  // still shows the untouched 0.
+  // Weights are read as they are shown and submitted (both go through
+  // resolveKeyWeight), so the warning always matches the numbers on screen.
   const zeroWeightWarning = (() => {
     if (!weightedStrategy) return ""
     const weights = keyRows
@@ -1039,7 +1038,10 @@ export function ChannelFormDialog({
                       type="number"
                       min="0"
                       max="1000"
-                      value={row.weight}
+                      // Show the weight as it will be submitted, so the box and
+                      // the persisted value never disagree (a weighted new row
+                      // displays 1, not a stale untouched 0).
+                      value={resolveKeyWeight(row, keyStrategy, row.weightTouched)}
                       onChange={(e) => {
                         const next = Number(e.target.value)
                         updateKeyRow(index, { weight: Number.isFinite(next) ? next : 0 })
