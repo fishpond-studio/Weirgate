@@ -53,6 +53,7 @@ import {
   quotaScriptProblems,
 } from "@/lib/quotaScript"
 import { cn, errorMessage, formatDateTime } from "@/lib/utils"
+import { applyDefaultKeyWeights, defaultKeyWeight } from "@/components/channels/keyFormWeights"
 
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const QUOTA_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
@@ -76,6 +77,8 @@ interface KeyForm {
   /** Empty on an existing row means "keep the stored secret". */
   key: string
   weight: number
+  /** Distinguishes an explicit zero from the default zero during strategy changes. */
+  weightTouched: boolean
   /** Last 4 chars of the stored secret, for telling rows apart. */
   hint: string
   /** 1 enabled / 2 disabled; display only, the form never submits it. */
@@ -101,6 +104,7 @@ function emptyKeyForm(weight = 0): KeyForm {
     label: "",
     key: "",
     weight,
+    weightTouched: false,
     hint: "",
     status: 1,
     disabled_until: null,
@@ -115,6 +119,7 @@ function keyFormsOf(stored: ChannelKey[] | undefined): KeyForm[] {
         label: k.label,
         key: "",
         weight: k.weight,
+        weightTouched: false,
         hint: k.hint,
         status: k.status,
         disabled_until: k.disabled_until,
@@ -281,8 +286,6 @@ const KEY_STRATEGIES: { value: KeyStrategy; label: string; desc: string }[] = [
   { value: "least_used", label: "最少并发", desc: "优先选择在途请求最少的密钥" },
 ]
 
-const WEIGHTED_STRATEGIES: KeyStrategy[] = ["weighted_round_robin", "weighted_random"]
-
 function parseModels(text: string): string[] {
   return [...new Set(text.split(/[\n,]/).map((s) => s.trim()).filter(Boolean))]
 }
@@ -319,14 +322,21 @@ export function ChannelFormDialog({
   const editing = channel !== undefined
   const queryClient = useQueryClient()
   const savedQuota = channel?.quota_config
+  const kp = defaultKeyPolicy(channel?.key_policy)
 
   const [name, setName] = useState(channel?.name ?? "")
   const [type, setType] = useState<ChannelType>(channel?.type ?? "openai")
   const [baseURL, setBaseURL] = useState(channel?.base_url ?? "")
   // Key pool: one row per upstream key, in rotation order. When editing, rows
   // start with an empty secret, which means "keep the stored one".
-  const [keyRows, setKeyRows] = useState<KeyForm[]>(() => keyFormsOf(channel?.keys))
-  const [initialKeyRows] = useState<KeyForm[]>(() => keyFormsOf(channel?.keys))
+  const [keyRows, setKeyRows] = useState<KeyForm[]>(() => {
+    const rows = keyFormsOf(channel?.keys)
+    return applyDefaultKeyWeights(rows, kp.strategy)
+  })
+  const [initialKeyRows] = useState<KeyForm[]>(() => {
+    const rows = keyFormsOf(channel?.keys)
+    return applyDefaultKeyWeights(rows, kp.strategy)
+  })
   const [modelsText, setModelsText] = useState(channel?.models.join("\n") ?? "")
   const [mappingText, setMappingText] = useState(mappingToText(channel?.model_mapping))
   const [priority, setPriority] = useState(String(channel?.priority ?? 0))
@@ -341,7 +351,6 @@ export function ChannelFormDialog({
   const [adCodes, setAdCodes] = useState((ad?.status_codes ?? []).join(", "))
   const [adKeywords, setAdKeywords] = useState((ad?.keywords ?? []).join("\n"))
 
-  const kp = defaultKeyPolicy(channel?.key_policy)
   const [keyStrategy, setKeyStrategy] = useState<KeyStrategy>(kp.strategy)
   const [keyAdEnabled, setKeyAdEnabled] = useState(kp.auto_disable.enabled)
   const [keyAdThreshold, setKeyAdThreshold] = useState(String(kp.auto_disable.threshold))
@@ -397,7 +406,7 @@ export function ChannelFormDialog({
   const protocol = PROTOCOLS.find((p) => p.value === type) ?? PROTOCOLS[0]
   const strategy = KEY_STRATEGIES.find((s) => s.value === keyStrategy) ?? KEY_STRATEGIES[0]
   const keysChanged = !sameKeyForms(initialKeyRows, keyRows)
-  const weightedStrategy = WEIGHTED_STRATEGIES.includes(keyStrategy)
+  const weightedStrategy = defaultKeyWeight(keyStrategy) > 0
   // Under a weighted strategy a zero-weight enabled key receives nothing as soon
   // as any other enabled key has a positive weight. Surface it without blocking
   // the save: zero can be a deliberate "do not route here". Disabled keys are
@@ -484,14 +493,18 @@ export function ChannelFormDialog({
 
   function updateKeyRow(index: number, patch: Partial<KeyForm>) {
     setKeyRows((current) =>
-      current.map((row, rowIndex) => (rowIndex === index ? { ...row, ...patch } : row)),
+      current.map((row, rowIndex) =>
+        rowIndex === index
+          ? { ...row, ...patch, ...(patch.weight !== undefined ? { weightTouched: true } : {}) }
+          : row,
+      ),
     )
   }
 
   function addKeyRow() {
     // A zero-weight key never receives traffic under weighted strategies, so
     // new rows start at 1 there instead of silently starving.
-    const weight = weightedStrategy ? 1 : 0
+    const weight = defaultKeyWeight(keyStrategy)
     setKeyRows((current) =>
       current.length >= MAX_KEYS ? current : [...current, emptyKeyForm(weight)],
     )
@@ -1065,7 +1078,11 @@ export function ChannelFormDialog({
             </p>
             <Select
               value={keyStrategy}
-              onValueChange={(v) => setKeyStrategy(v as KeyStrategy)}
+              onValueChange={(v) => {
+                const nextStrategy = v as KeyStrategy
+                setKeyStrategy(nextStrategy)
+                setKeyRows((current) => applyDefaultKeyWeights(current, nextStrategy))
+              }}
             >
               <SelectTrigger>
                 <SelectValue />
