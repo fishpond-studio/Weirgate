@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -540,4 +541,33 @@ func TestChannelCreate_MappingAliasOutsideModels(t *testing.T) {
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+}
+
+// The documented limit is characters, not bytes: a Chinese label or keyword
+// must not be rejected just because UTF-8 makes it three times longer.
+func TestValidateKeys_LabelLengthCountsRunes(t *testing.T) {
+	t.Parallel()
+
+	keys := []channelKeyInput{{Label: strings.Repeat("主", 128), Key: "sk-12345678"}}
+	require.NoError(t, validateKeys(keys, nil), "128 runes is 384 bytes and must still pass")
+
+	keys[0].Label = strings.Repeat("主", 129)
+	assert.Error(t, validateKeys(keys, nil))
+}
+
+func TestValidateKeyPolicy_KeywordLengthCountsRunes(t *testing.T) {
+	t.Parallel()
+
+	p := channel.KeyPolicy{
+		Strategy: channel.KeyStrategyRoundRobin,
+		AutoDisable: channel.KeyAutoDisable{
+			Enabled:   true,
+			Threshold: 3,
+			Keywords:  []string{strings.Repeat("密钥", 64)},
+		},
+	}
+	require.NoError(t, validateKeyPolicy(p), "128 runes is 384 bytes and must still pass")
+
+	p.AutoDisable.Keywords = []string{strings.Repeat("密钥", 65)}
+	assert.Error(t, validateKeyPolicy(p))
 }

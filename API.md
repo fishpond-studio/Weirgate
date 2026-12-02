@@ -591,7 +591,7 @@ GET /api/channels?type=openai&model=gpt-4o&status=1&mine=1&page=1&page_size=50
 |---|---|
 | `name` / `type` / `models` / `priority` / `weight` / `status` / `health` / `base_url` / `model_mapping` / `quota_config` / `quota_key_configured` / `quota` | ✅ |
 | `key_policy` / `keys_enabled` | ✅（所有可见该渠道的用户均返回） |
-| `keys` | ✅（仅渠道 owner 或 admin，权限门与 `base_url` / `model_mapping` 一致；无权限时**字段缺失**，不是空数组） |
+| `keys` | ✅（权限门 `canEditChannel` 与 `base_url` / `model_mapping` 一致；本节接口要求 admin，故实际仅 admin 可见。无权限时**字段缺失**，不是空数组） |
 | `keys[].key` / `api_key` / `quota_key` | ❌（永远不返回；`keys[].hint` 仅为末 4 位，`quota_key_configured` 仅表示是否已保存独立额度凭据） |
 
 `can_edit` 表示当前用户是否有权修改（admin 恒为 `true`）。
@@ -609,6 +609,10 @@ GET /api/channels?type=openai&model=gpt-4o&status=1&mine=1&page=1&page_size=50
 | `disabled_until` | 冷却到期时刻；`cooldown_minutes = 0`（只能人工恢复）时为 `null` |
 
 密钥池的落库结构、调度策略与密钥级自动摘除规则见 `POST /api/channels` 下的说明。渠道视图（`GET /api/channels`、`GET /api/channels/:id`，以及创建/更新/删除与密钥启停端点的响应 `data`）字段一致。
+
+#### GET /api/channels/:id
+
+admin。返回单个渠道，响应 `data` 的字段与 `GET /api/channels` 的列表项完全一致（含 `key_policy` / `keys_enabled` / `keys`）。渠道不存在返回 HTTP 404 `not_found`。
 
 #### POST /api/channels
 
@@ -696,7 +700,7 @@ admin 添加渠道，渠道进入共享池。
 
 #### PUT /api/channels/:id
 
-owner 或 admin。字段同 POST，但所有字段可选。原单数 `api_key` 字段**已移除**。
+admin。字段同 POST，但所有字段可选。原单数 `api_key` 字段**已移除**。
 
 **特殊规则（`keys` 全量同步）**：`keys` 的语义是**全量同步**，不是增量修改。
 
@@ -712,11 +716,11 @@ owner 或 admin。字段同 POST，但所有字段可选。原单数 `api_key` �
 
 #### POST /api/channels/:id/keys/:keyId/enable
 
-admin（渠道 owner 或 admin 可调用），无请求体。人工启用一个被自动摘除或人工停用的密钥（`status` 置 1，清除 `disabled_at` / `disabled_until`）。
+admin，无请求体。人工启用一个被自动摘除或人工停用的密钥（`status` 置 1，清除 `disabled_at` / `disabled_until`）。
 
 #### POST /api/channels/:id/keys/:keyId/disable
 
-admin（渠道 owner 或 admin 可调用），无请求体。人工停用一个密钥（`status` 置 2），停用后该密钥不参与调度。
+admin，无请求体。人工停用一个密钥（`status` 置 2），停用后该密钥不参与调度。
 
 两个端点的响应 shape 与既有渠道端点一致：`{"success":true,"data":<渠道视图>}`。成功后触发路由缓存重建，并分别写 `channel_key.enable` / `channel_key.disable` 审计。**错误**：渠道不存在 → 404 `not_found`；`keyId` 不属于该渠道 → 404 `not_found`（消息 `channel key not found`）；非 owner/admin → 403 `forbidden`。人工启用密钥**不会**连带把已停用的渠道启用回来。
 

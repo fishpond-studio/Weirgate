@@ -832,7 +832,7 @@ func validateAutoDisable(ad channel.AutoDisable) error {
 		return errors.New("auto_disable.keywords accepts at most 50 entries")
 	}
 	for _, kw := range ad.Keywords {
-		if strings.TrimSpace(kw) == "" || len(kw) > 128 {
+		if strings.TrimSpace(kw) == "" || utf8.RuneCountInString(kw) > 128 {
 			return errors.New("auto_disable.keywords entries must be 1-128 non-blank characters")
 		}
 	}
@@ -902,7 +902,7 @@ func validateKeyPolicy(p channel.KeyPolicy) error {
 		return errors.New("key_policy.auto_disable.keywords accepts at most 50 entries")
 	}
 	for _, kw := range p.AutoDisable.Keywords {
-		if strings.TrimSpace(kw) == "" || len(kw) > 128 {
+		if strings.TrimSpace(kw) == "" || utf8.RuneCountInString(kw) > 128 {
 			return errors.New("key_policy.auto_disable.keywords entries must be 1-128 non-blank characters")
 		}
 	}
