@@ -205,19 +205,25 @@ func ResolveModel(cache *channel.Cache, requestedModel string) (string, bool) {
 //
 // usage_logs is idempotent on (request_id, created_at). An empty id turns
 // that key into a timestamp alone, so two requests finishing in the same
-// microsecond silently collapse into one row — losing billing data. The
-// HTTP layer normally supplies the id via the RequestID middleware, but
-// relay must not depend on that wiring to keep its writes correct.
-func ensureRequestID(meta CallerMeta) CallerMeta {
+// microsecond silently collapse into one row — losing billing data. Empty
+// ids are also skipped outright by fallback replay (see Recorder.recoverFile),
+// so a crash before the flush would drop them permanently.
+//
+// The HTTP layer normally supplies the id via the RequestID middleware, but
+// relay must not depend on that wiring to keep its writes correct. A minted
+// id is echoed on the response so the id stored in usage_logs is one the
+// caller can actually quote when reporting a problem.
+func ensureRequestID(w http.ResponseWriter, meta CallerMeta) CallerMeta {
 	if meta.RequestID == "" {
 		meta.RequestID = uuid.NewString()
+		w.Header().Set("X-Request-Id", meta.RequestID)
 	}
 	return meta
 }
 
 // ServeOpenAIChat handles POST /v1/chat/completions.
 func (r *Relay) ServeOpenAIChat(w http.ResponseWriter, req *http.Request, meta CallerMeta) {
-	meta = ensureRequestID(meta)
+	meta = ensureRequestID(w, meta)
 	opts := r.options()
 	raw, gwErr := readRequestBody(w, req, opts.maxRequestBodyBytes)
 	if gwErr != nil {
@@ -265,7 +271,7 @@ func (r *Relay) ServeOpenAIChat(w http.ResponseWriter, req *http.Request, meta C
 
 // ServeClaudeMessages handles POST /v1/messages.
 func (r *Relay) ServeClaudeMessages(w http.ResponseWriter, req *http.Request, meta CallerMeta) {
-	meta = ensureRequestID(meta)
+	meta = ensureRequestID(w, meta)
 	opts := r.options()
 	raw, gwErr := readRequestBody(w, req, opts.maxRequestBodyBytes)
 	if gwErr != nil {
@@ -318,7 +324,7 @@ func (r *Relay) ServeClaudeMessages(w http.ResponseWriter, req *http.Request, me
 // already-configured upstream can serve it. Response retention features
 // (store, previous_response_id) are therefore unavailable.
 func (r *Relay) ServeOpenAIResponses(w http.ResponseWriter, req *http.Request, meta CallerMeta) {
-	meta = ensureRequestID(meta)
+	meta = ensureRequestID(w, meta)
 	opts := r.options()
 	raw, gwErr := readRequestBody(w, req, opts.maxRequestBodyBytes)
 	if gwErr != nil {
@@ -366,7 +372,7 @@ func (r *Relay) ServeOpenAIResponses(w http.ResponseWriter, req *http.Request, m
 
 // ServeOpenAIEmbeddings handles POST /v1/embeddings.
 func (r *Relay) ServeOpenAIEmbeddings(w http.ResponseWriter, req *http.Request, meta CallerMeta) {
-	meta = ensureRequestID(meta)
+	meta = ensureRequestID(w, meta)
 	opts := r.options()
 	raw, gwErr := readRequestBody(w, req, opts.maxRequestBodyBytes)
 	if gwErr != nil {
