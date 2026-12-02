@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/fishpond-studio/Weirgate/internal/auth"
@@ -86,8 +87,14 @@ func TestUpsertNotifySetting_InsertThenUpdate(t *testing.T) {
 SELECT before, after FROM audit_logs
 WHERE object_type = 'notify_setting' AND object_id = 'error_rate:feishu'
 ORDER BY id DESC LIMIT 1`).Scan(&beforeJSON, &afterJSON))
-	assert.JSONEq(t, `{"scene":"error_rate","channel":"feishu","enabled":true,"config":{"threshold":0.1}}`, beforeJSON)
-	assert.JSONEq(t, `{"scene":"error_rate","channel":"feishu","enabled":false,"config":{"threshold":0.25}}`, afterJSON)
+	// Both snapshots carry updated_by: Before shows who made the *previous*
+	// change, which is the one thing an audit reader cannot get elsewhere.
+	assert.JSONEq(t, fmt.Sprintf(
+		`{"scene":"error_rate","channel":"feishu","enabled":true,"config":{"threshold":0.1},"updated_by":%d}`, admin.ID),
+		beforeJSON)
+	assert.JSONEq(t, fmt.Sprintf(
+		`{"scene":"error_rate","channel":"feishu","enabled":false,"config":{"threshold":0.25},"updated_by":%d}`, admin.ID),
+		afterJSON)
 }
 
 func TestUpsertNotifySetting_AuditSharesTransaction(t *testing.T) {
