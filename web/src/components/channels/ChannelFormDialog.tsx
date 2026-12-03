@@ -53,7 +53,7 @@ import {
   quotaScriptProblems,
 } from "@/lib/quotaScript"
 import { cn, errorMessage, formatDateTime } from "@/lib/utils"
-import { applyDefaultKeyWeights, defaultKeyWeight } from "@/components/channels/keyFormWeights"
+import { isWeightedStrategy, resolveKeyWeight } from "@/components/channels/keyFormWeights"
 
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const QUOTA_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/
@@ -98,15 +98,15 @@ function nextKeyRowUid(): number {
   return keyRowSeq
 }
 
-function emptyKeyForm(weight = 0): KeyForm {
+function emptyKeyForm(): KeyForm {
   return {
     uid: nextKeyRowUid(),
     label: "",
     key: "",
-    weight,
+    weight: 0,
     weightTouched: false,
     hint: "",
-    status: 1,
+    status: KEY_STATUS_ENABLED,
     disabled_until: null,
   }
 }
@@ -145,12 +145,15 @@ function sameKeyForms(a: KeyForm[], b: KeyForm[]): boolean {
   )
 }
 
-function keyInputsOf(rows: KeyForm[]): ChannelKeyInput[] {
+// The weight default is resolved here, at the submit boundary, so form state
+// always holds exactly what the admin typed. Bumping rows on strategy change
+// used to leave a residual weight behind when switching back (issue #30).
+function keyInputsOf(rows: KeyForm[], strategy: string): ChannelKeyInput[] {
   return rows.map((row) => ({
     ...(row.id !== undefined ? { id: row.id } : {}),
     label: row.label.trim(),
     key: row.key.trim(),
-    weight: row.weight,
+    weight: resolveKeyWeight(row, strategy, row.weightTouched),
   }))
 }
 
@@ -329,14 +332,8 @@ export function ChannelFormDialog({
   const [baseURL, setBaseURL] = useState(channel?.base_url ?? "")
   // Key pool: one row per upstream key, in rotation order. When editing, rows
   // start with an empty secret, which means "keep the stored one".
-  const [keyRows, setKeyRows] = useState<KeyForm[]>(() => {
-    const rows = keyFormsOf(channel?.keys)
-    return applyDefaultKeyWeights(rows, kp.strategy)
-  })
-  const [initialKeyRows] = useState<KeyForm[]>(() => {
-    const rows = keyFormsOf(channel?.keys)
-    return applyDefaultKeyWeights(rows, kp.strategy)
-  })
+  const [keyRows, setKeyRows] = useState<KeyForm[]>(() => keyFormsOf(channel?.keys))
+  const [initialKeyRows] = useState<KeyForm[]>(() => keyFormsOf(channel?.keys))
   const [modelsText, setModelsText] = useState(channel?.models.join("\n") ?? "")
   const [mappingText, setMappingText] = useState(mappingToText(channel?.model_mapping))
   const [priority, setPriority] = useState(String(channel?.priority ?? 0))
@@ -406,16 +403,18 @@ export function ChannelFormDialog({
   const protocol = PROTOCOLS.find((p) => p.value === type) ?? PROTOCOLS[0]
   const strategy = KEY_STRATEGIES.find((s) => s.value === keyStrategy) ?? KEY_STRATEGIES[0]
   const keysChanged = !sameKeyForms(initialKeyRows, keyRows)
-  const weightedStrategy = defaultKeyWeight(keyStrategy) > 0
+  const weightedStrategy = isWeightedStrategy(keyStrategy)
   // Under a weighted strategy a zero-weight enabled key receives nothing as soon
   // as any other enabled key has a positive weight. Surface it without blocking
   // the save: zero can be a deliberate "do not route here". Disabled keys are
   // ignored because they never take part in scheduling.
+  // Weights are read as they are shown and submitted (both go through
+  // resolveKeyWeight), so the warning always matches the numbers on screen.
   const zeroWeightWarning = (() => {
     if (!weightedStrategy) return ""
     const weights = keyRows
       .filter((row) => row.status === KEY_STATUS_ENABLED)
-      .map((row) => row.weight)
+      .map((row) => resolveKeyWeight(row, keyStrategy, row.weightTouched))
     return weights.some((w) => w === 0) && weights.some((w) => w > 0)
       ? "加权策略下权重为 0 的启用密钥不会分配流量；如需其参与调度，请为其设置正权重。"
       : ""
@@ -502,11 +501,8 @@ export function ChannelFormDialog({
   }
 
   function addKeyRow() {
-    // A zero-weight key never receives traffic under weighted strategies, so
-    // new rows start at 1 there instead of silently starving.
-    const weight = defaultKeyWeight(keyStrategy)
     setKeyRows((current) =>
-      current.length >= MAX_KEYS ? current : [...current, emptyKeyForm(weight)],
+      current.length >= MAX_KEYS ? current : [...current, emptyKeyForm()],
     )
   }
 
@@ -819,10 +815,10 @@ export function ChannelFormDialog({
         return updateChannel(channel.id, {
           ...common,
           // keys is a full sync, so an untouched pool is left out entirely.
-          ...(keysChanged ? { keys: keyInputsOf(keyRows) } : {}),
+          ...(keysChanged ? { keys: keyInputsOf(keyRows, keyStrategy) } : {}),
         })
       }
-      return createChannel({ ...common, type, keys: keyInputsOf(keyRows) })
+      return createChannel({ ...common, type, keys: keyInputsOf(keyRows, keyStrategy) })
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["channels"] })
@@ -1042,7 +1038,10 @@ export function ChannelFormDialog({
                       type="number"
                       min="0"
                       max="1000"
-                      value={row.weight}
+                      // Show the weight as it will be submitted, so the box and
+                      // the persisted value never disagree (a weighted new row
+                      // displays 1, not a stale untouched 0).
+                      value={resolveKeyWeight(row, keyStrategy, row.weightTouched)}
                       onChange={(e) => {
                         const next = Number(e.target.value)
                         updateKeyRow(index, { weight: Number.isFinite(next) ? next : 0 })
@@ -1078,11 +1077,7 @@ export function ChannelFormDialog({
             </p>
             <Select
               value={keyStrategy}
-              onValueChange={(v) => {
-                const nextStrategy = v as KeyStrategy
-                setKeyStrategy(nextStrategy)
-                setKeyRows((current) => applyDefaultKeyWeights(current, nextStrategy))
-              }}
+              onValueChange={(v) => setKeyStrategy(v as KeyStrategy)}
             >
               <SelectTrigger>
                 <SelectValue />
