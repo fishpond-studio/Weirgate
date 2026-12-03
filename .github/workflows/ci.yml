@@ -13,12 +13,24 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          # 22 is the LTS line and the floor for running .ts tests natively
+          # (type stripping is on by default from 23.6, available behind
+          # --experimental-strip-types from 22.6). Node 20 reached end of
+          # maintenance in 2026-04. Vite 6 supports ^18 || ^20 || >=22.
+          node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
 
       - name: Build frontend
         run: make web
+
+      # Type checking is not execution: without this step the panel's tests
+      # compile but never run, so a regression in them goes unnoticed. The
+      # runner also fails when no test file matches, because `node --test`
+      # exits 0 on an empty glob and would otherwise reintroduce the no-op.
+      - name: Test frontend
+        run: npm test
+        working-directory: web
 
       # The embedded assets must compile into the binary; .gitkeep alone keeps
       # Go green even when the panel is broken, so build again after embedding.
