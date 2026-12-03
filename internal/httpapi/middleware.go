@@ -30,11 +30,44 @@ func withRequestID(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, ctxKeyRequestID, id)
 }
 
+// requestIDMaxLen bounds the client-supplied id so it fits the log and
+// usage_logs.request_id (TEXT) columns without truncation.
+const requestIDMaxLen = 128
+
+// validRequestID reports whether a client-supplied id is safe to echo.
+//
+// The id flows into access/panic logs and into usage_logs.request_id, which is
+// part of the (request_id, created_at) idempotency key. Restricting it to an
+// unambiguous ASCII set keeps control characters and newlines out of logs and
+// stops callers from smuggling look-alike separators into the key. Anything
+// else is rejected and the server mints its own id instead (issue #34).
+func validRequestID(id string) bool {
+	if id == "" || len(id) > requestIDMaxLen {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		switch {
+		case c >= 'a' && c <= 'z',
+			c >= 'A' && c <= 'Z',
+			c >= '0' && c <= '9',
+			c == '.', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // RequestID assigns or echoes X-Request-Id.
+//
+// A client id is only echoed when it passes validRequestID; otherwise a fresh
+// server-side uuid replaces it, so logs and the usage idempotency key never
+// carry caller-chosen junk.
 func RequestID(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id := r.Header.Get("X-Request-Id")
-		if id == "" || len(id) > 128 {
+		if !validRequestID(id) {
 			id = uuid.NewString()
 		}
 		w.Header().Set("X-Request-Id", id)
