@@ -133,7 +133,13 @@ func TestM5UsageEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 
 	health := usage.NewHealthSnapshot(store, nil, nil, logger, nil)
-	gw := httptest.NewServer(NewRouter(RouterConfig{
+	// Wrap with the RequestID middleware exactly as production does
+	// (cmd/weirgate/main.go). Without it every usage row carries an empty
+	// request_id, and because usage_logs dedupes on (request_id, created_at),
+	// two requests finishing in the same microsecond collapse into one row --
+	// the intermittent "expected 4, actual 3" in issue #28. The middleware
+	// mints a distinct id per request, so the idempotency key can never collide.
+	gw := httptest.NewServer(RequestID(NewRouter(RouterConfig{
 		Health: &HealthHandler{DB: store, Redis: okPinger{}, CacheAge: cacheMgr.Age, Version: "m5", StartedAt: time.Now()},
 		Auth:   &AuthHandler{Users: store, Session: sessions},
 		AI:     &AIHandler{Models: store, Relay: rly},
@@ -145,7 +151,7 @@ func TestM5UsageEndToEnd(t *testing.T) {
 		SessionMiddleware: SessionMiddleware(sessions, store),
 		TokenMiddleware:   AuthMiddleware(auth.NewAuthenticator(store)),
 		PublicOrigin:      "https://gw.example.com",
-	}))
+	})))
 	t.Cleanup(gw.Close)
 
 	chat := func(token, model string) int {
