@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -306,6 +307,55 @@ func TestRequestID_GeneratesWhenAbsent(t *testing.T) {
 
 	assert.NotEmpty(t, got)
 	assert.Equal(t, got, rec.Header().Get("X-Request-Id"))
+}
+
+// A client id that fails the charset/length guard must be replaced, not echoed,
+// so logs and the usage_logs idempotency key never carry caller junk (issue #34).
+func TestRequestID_ReplacesInvalidClientHeader(t *testing.T) {
+	invalid := []string{
+		"bad id",                 // space
+		"line\nbreak",            // newline -> log injection
+		"ctl\x00byte",            // control byte
+		"colon:sep",              // look-alike separator
+		"unicode-中文",             // non-ASCII
+		strings.Repeat("a", 129), // too long
+		"",
+	}
+
+	for _, id := range invalid {
+		t.Run(id, func(t *testing.T) {
+			var got string
+			h := RequestID(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				got = RequestIDFrom(r.Context())
+			}))
+
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set("X-Request-Id", id)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			assert.NotEqual(t, id, got, "invalid id must not be echoed")
+			assert.NotEmpty(t, got)
+			assert.Equal(t, got, rec.Header().Get("X-Request-Id"))
+		})
+	}
+}
+
+func TestRequestID_AcceptsConservativeCharset(t *testing.T) {
+	for _, id := range []string{"abc-123", "A.b_c-9", strings.Repeat("a", 128)} {
+		t.Run(id, func(t *testing.T) {
+			var got string
+			h := RequestID(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				got = RequestIDFrom(r.Context())
+			}))
+
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.Header.Set("X-Request-Id", id)
+			h.ServeHTTP(httptest.NewRecorder(), req)
+
+			assert.Equal(t, id, got, "valid client id must be preserved verbatim")
+		})
+	}
 }
 
 func TestStatusRecorder_Flush(t *testing.T) {

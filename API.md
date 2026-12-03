@@ -48,7 +48,7 @@ Cookie: weirgate_session=<opaque-session-id>
 | `x-api-key` | `/v1/messages` 可选 | Anthropic SDK 兼容鉴权头，传 `<token>` |
 | `Cookie` | `/api/*` 必需 | 会话 Cookie |
 | `Content-Type` | ✅ | `application/json` |
-| `X-Request-Id` | ❌ | 客户端可自带；不传则服务端生成 |
+| `X-Request-Id` | ❌ | 客户端可自带；仅接受 `[A-Za-z0-9._-]{1,128}`，否则服务端生成 |
 | `X-CSRF-Token` | 写操作二选一 | 与 CSRF Cookie 一致 |
 
 ### 响应头
