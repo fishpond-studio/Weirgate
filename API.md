@@ -1147,7 +1147,7 @@ admin。按 `(scene, channel)` upsert。
 | 字段 | 规则 |
 |---|---|
 | `enabled` | 必填，布尔 |
-| `config` | 必填，JSON object，≤ 4KB；内部字段不校验（各场景字段语义随发送实现落地），但必须是 object，不能是 `null` / 数组 / 标量 |
+| `config` | 必填，JSON object，请求体中 ≤ 4KB（按原始 JSON 字节计，非落库后的 JSONB 体积）；内部字段不校验（各场景字段语义随发送实现落地），但必须是 object，不能是 `null` / 数组 / 标量 |
 | `id` | 只读。GET 返回；PUT 请求体中忽略 |
 | `updated_by` | 只读。最后修改者的用户 ID；行从未被写过时为 `null`（`users` 行被删后亦回落 `null`） |
 
@@ -1362,7 +1362,7 @@ GET /api/audit-logs?actor_user_id=1&object_type=channel&object_id=1&start=...&en
 
 返回管理操作记录（谁、何时、对什么、改前改后）。`before` / `after` 中的 `api_key` 等敏感字段已脱敏。
 
-`object_type` 取值含 `channel`、`channel_key`（后者的 `object_id` 为密钥 ID）与 `notify_setting`。通知配置（`object_type=notify_setting`）的动作为 `notify_setting.update`，其 `object_id` 是 `scene:channel` 复合串（如 `error_rate:feishu`）而非数字 ID —— 该表按 `(scene, channel)` upsert，复合串比 row id 更稳定；`before` / `after` 只含 `scene`、`channel`、`enabled`、`config`。**`before` 有两种例外形态**：首次创建时为 `null`（无前像）；两个管理员并发首次写同一 `(scene, channel)` 时，败者的 `before` 记为 `{"concurrent_create": true}` —— 该事务的前像已被对方的写入覆盖且不可恢复，故以此标记如实记录竞态，而非伪造字段值。审计消费方按固定字段清单解析 `before` 时需容忍这两种形态。密钥级动作清单：`channel_key.auto_disable`（连续失败自动摘除，actor 为系统/NULL）、`channel_key.enable`、`channel_key.disable`（人工启停）；渠道级另有 `channel.auto_enable`（冷却到期使全灭渠道自愈，actor 为系统/NULL）；其 `before` / `after` 只有 `label`、`weight`、`status`、`disabled_at`、`disabled_until`，**绝不含密钥明文或密文**。渠道（`object_type=channel`）的审计视图另外新增 `key_policy`（策略名）、`key_auto_disable`（布尔）、`keys_total`、`keys_enabled`、`disabled_reason` 五个字段。
+`object_type` 取值含 `channel`、`channel_key`（后者的 `object_id` 为密钥 ID）与 `notify_setting`。通知配置（`object_type=notify_setting`）的动作为 `notify_setting.update`，其 `object_id` 是 `scene:channel` 复合串（如 `error_rate:feishu`）而非数字 ID —— 该表按 `(scene, channel)` upsert，复合串比 row id 更稳定；`before` / `after` 只含 `scene`、`channel`、`enabled`、`config`、`updated_by` —— 其中 `before.updated_by` 是「上一次是谁改的」，这个信息在别处读不到。**注意这里区分两个语义**：`notify_settings.updated_by` 是带 `ON DELETE SET NULL` 外键的当前值，用户被删后该行回落 `null`；而 `audit_logs.before` / `after` 是写入时固化的 JSONB 快照，没有外键约束，**用户删除后历史快照中的 `updated_by` 数字原样保留**，不会级联改写或匿名化。审计消费方若需把快照里的 ID 解析成当前用户名，须自行容忍「用户已不存在」的情况。不含 `id`（对象身份见 `object_id`）与 `updated_at`（审计行自身的 `created_at` 已记录同一时刻）。**`before` 有两种例外形态**：首次创建时为 `null`（无前像）；两个管理员并发首次写同一 `(scene, channel)` 时，败者的 `before` 记为 `{"concurrent_create": true}` —— 该事务的前像已被对方的写入覆盖且不可恢复，故以此标记如实记录竞态，而非伪造字段值。审计消费方按固定字段清单解析 `before` 时需容忍这两种形态。密钥级动作清单：`channel_key.auto_disable`（连续失败自动摘除，actor 为系统/NULL）、`channel_key.enable`、`channel_key.disable`（人工启停）；渠道级另有 `channel.auto_enable`（冷却到期使全灭渠道自愈，actor 为系统/NULL）；其 `before` / `after` 只有 `label`、`weight`、`status`、`disabled_at`、`disabled_until`，**绝不含密钥明文或密文**。渠道（`object_type=channel`）的审计视图另外新增 `key_policy`（策略名）、`key_auto_disable`（布尔）、`keys_total`、`keys_enabled`、`disabled_reason` 五个字段。
 
 ### 5.8 健康检查与指标
 
@@ -1501,3 +1501,5 @@ X-RateLimit-Reset: 1762300030
 | 2026-12-02 | 渠道密钥池：新增 `channel_keys` 表与迁移 0006（删除 `channels.api_key_enc`，存量单密钥迁为池内第一行）；`POST` / `PUT /api/channels` 请求体的 `api_key` 改为 `keys`（`PUT` 为全量同步，数组顺序即池内顺序）；渠道视图新增 `key_policy` / `keys_enabled`（所有人可见）与 `keys`（仅 owner 或 admin，`hint` 为末 4 位）；新增五种调度策略与密钥级自动摘除（无耗时条件、可选冷却、末位密钥被摘除时连带停用渠道）；新增 `POST /api/channels/:id/keys/:keyId/enable|disable`；三个带外探测接口新增可选 `key_id`；审计新增 `channel_key` 对象类型与三个动作 |
 | 2026-12-02 | 落地 `GET/PUT /api/notify-settings`：补充 PUT 响应体、`id` 只读语义与 `config` 必须为 object 的校验口径 |
 | 2026-12-03 | notify-settings 评审跟进：视图与文档补 `updated_by`（只读，从未写过为 `null`）；`config` 加 4KB 上限；审计取值清单登记 `notify_setting` 类型、`notify_setting.update` 动作与 `scene:channel` 复合 `object_id`；补记 `before` 的两种例外形态（首次创建为 `null`、并发创建竞态为 `{"concurrent_create":true}`） |
+| 2026-12-03 | notify-settings 第二轮评审跟进：审计 `before` / `after` 增列 `updated_by`（原先该赋值不进审计视图，为死代码），并写明不含 `id` / `updated_at` 的理由；`config` 上限澄清为「请求体原始字节」而非落库体积 |
+| 2026-12-03 | 更正：区分 `notify_settings.updated_by`（外键 `ON DELETE SET NULL`，用户删除后回落 `null`）与 `audit_logs.before/after` 的 JSONB 快照（无外键，历史 ID 原样保留、不级联匿名化） |
