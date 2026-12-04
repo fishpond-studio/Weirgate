@@ -130,6 +130,15 @@ React 19 + Vite + shadcn/ui,构建后 `go:embed` 进二进制。浅色 / 深色 
 
 非 admin 的所有用量查询接口强制过滤为本人数据;渠道与系统管理为 admin 专属。
 
+### 前端测试
+
+面板用 vitest 跑测试,`web/` 下 `npm test`:
+
+- **纯函数测试**(默认 `node` 环境):直接 import 被测模块,无 DOM 开销。
+- **组件渲染测试**:文件首行加 `// @vitest-environment jsdom`,用 `@testing-library/react` 渲染真实组件,断言用户可见的输出(输入框值、文案、禁用态)。需要 jsdom 缺失的浏览器 API 时在 [web/src/test/setup.ts](web/src/test/setup.ts) 里补桩,不要在每个测试文件里重复。
+
+渲染断言优先写成**行为断言**(渲染后读值/交互),而不是读源码做正则匹配——源码正则拦不住「值对了但渲染错了」,只作为没有渲染环境时的兜底。`vitest` 配置了 `passWithNoTests: false`:测试文件被改名或移走后 CI 会红,而不是静默通过。
+
 ---
 
 ## 配置
@@ -188,7 +197,7 @@ API.md                 接口契约(仓库内唯一规格文档)
 | Go | 1.26.10+(补丁版要求见 `govulncheck`) |
 | PostgreSQL | 16+(分区表必须真实 PG 验证) |
 | Redis | 7+ |
-| Node.js | 20+(仅构建面板需要) |
+| Node.js | 22+(构建与测试面板;vitest 3 需 ≥18) |
 | Docker | 24+ |
 
 ```bash
