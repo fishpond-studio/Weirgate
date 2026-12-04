@@ -236,6 +236,7 @@ func run() error {
 	handler = httpapi.Chain(handler,
 		httpapi.Recovery(logger),
 		httpapi.RequestID,
+		httpapi.ClientIP(env.TrustProxy),
 		httpapi.Metrics(reg),
 		httpapi.AccessLog(logger),
 	)

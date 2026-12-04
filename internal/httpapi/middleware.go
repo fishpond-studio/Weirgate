@@ -16,6 +16,7 @@ const (
 	ctxKeyRequestID ctxKey = "request_id"
 	ctxKeyUser      ctxKey = "user"
 	ctxKeySession   ctxKey = "session"
+	ctxKeyClientIP  ctxKey = "client_ip"
 )
 
 // RequestIDFrom returns the request ID stored in ctx, if any.
@@ -73,6 +74,25 @@ func RequestID(next http.Handler) http.Handler {
 		w.Header().Set("X-Request-Id", id)
 		next.ServeHTTP(w, r.WithContext(withRequestID(r.Context(), id)))
 	})
+}
+
+// ClientIPFrom returns the client address resolved by the ClientIP middleware.
+func ClientIPFrom(ctx context.Context) (string, bool) {
+	v, ok := ctx.Value(ctxKeyClientIP).(string)
+	return v, ok
+}
+
+// ClientIP resolves the caller's address once per request and stores it in the
+// context, so rate limiting, usage records, and audit entries all use the same
+// value. Resolving it per call site let the audit trail disagree with the rest
+// of the system under a trusted proxy.
+func ClientIP(trustedProxy bool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ip := clientIP(r, trustedProxy)
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKeyClientIP, ip)))
+		})
+	}
 }
 
 // Recovery turns panics into 500 responses.

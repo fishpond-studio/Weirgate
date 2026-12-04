@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -166,7 +167,14 @@ func RateLimitLogin(limiter RateLimiter, cfg RateLimitConfig, trustedProxy bool)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			limit := cfg.Settings().Auth.LoginIPPerMinute
-			key := "login:" + clientIP(r, trustedProxy)
+			// Prefer the address the ClientIP middleware resolved so the limit
+			// key matches the IP recorded elsewhere; fall back to resolving it
+			// here for callers that mount this outside that middleware.
+			ip, ok := ClientIPFrom(r.Context())
+			if !ok {
+				ip = clientIP(r, trustedProxy)
+			}
+			key := "login:" + ip
 			allowed, remaining, err := limiter.Allow(r.Context(), key, limit, time.Minute)
 			if err != nil {
 				next.ServeHTTP(w, r)
@@ -184,16 +192,23 @@ func RateLimitLogin(limiter RateLimiter, cfg RateLimitConfig, trustedProxy bool)
 
 // clientIP resolves the caller address, honoring X-Forwarded-For only when
 // the deployment declares a trusted proxy.
+//
+// When X-Forwarded-For is honored, the rightmost entry is used: that is the
+// address the trusted proxy appended for the client. Any entries to its left
+// were supplied by the caller and cannot be trusted — reading the leftmost (as
+// before) let a client prepend an arbitrary value and evade the per-IP login
+// rate limit or forge the IP recorded in usage and audit rows.
 func clientIP(r *http.Request, trustedProxy bool) string {
 	if trustedProxy {
 		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
-			// The first entry is the original client.
-			for i := 0; i < len(fwd); i++ {
-				if fwd[i] == ',' {
-					return trimSpace(fwd[:i])
+			if i := strings.LastIndexByte(fwd, ','); i >= 0 {
+				if ip := trimSpace(fwd[i+1:]); ip != "" {
+					return ip
 				}
 			}
-			return trimSpace(fwd)
+			if ip := trimSpace(fwd); ip != "" {
+				return ip
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

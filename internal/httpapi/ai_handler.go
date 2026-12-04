@@ -39,9 +39,13 @@ func (h *AIHandler) RegisterRoutes(mux *http.ServeMux) {
 }
 
 func (h *AIHandler) callerMeta(r *http.Request) relay.CallerMeta {
+	ip, ok := ClientIPFrom(r.Context())
+	if !ok {
+		ip = clientIP(r, h.TrustedProxy)
+	}
 	meta := relay.CallerMeta{
 		RequestID: RequestIDFrom(r.Context()),
-		ClientIP:  clientIP(r, h.TrustedProxy),
+		ClientIP:  ip,
 	}
 	if tok, ok := TokenFrom(r.Context()); ok {
 		meta.UserID = tok.UserID
