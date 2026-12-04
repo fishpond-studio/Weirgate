@@ -9,3 +9,5 @@ internal/webdist/assets/*
 deploy/.env
 deploy/data/
 deploy/data-dev/
+# Redis snapshots (may contain sessions/login state) — never commit.
+dump.rdb
