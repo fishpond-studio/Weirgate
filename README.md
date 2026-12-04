@@ -212,6 +212,17 @@ make lint && make vet && make fmt
 
 CI 在 Linux 上跑 `-race`(需要 CGO 与 C 编译器;Windows 本地装 MinGW-w64,没装就只跑 `make test`)。
 
+### 跳过 CI
+
+纯文档或无代码影响的改动,可以在 **commit message 或 PR 标题**里写 `[ci skip]`(`[skip ci]`、`[no ci]` 等价,大小写不敏感,分隔符可用空格、`-`、`_`)跳过重量级作业。只有 PR 的**标题和 head commit** 参与判断——PR 正文常引用含该字样的 issue 讨论,故不读;分支历史里的旧提交也不读,否则标记会一直生效。
+
+`ci-policy` 作业始终运行,并在 step summary 与 notice 里写明本次是「跳过(原因)」还是「完整 CI」。这样:
+
+- **有 `ci-policy` 且显示跳过** = 有意跳过
+- **完全没有 check** = 可能是一次未触发的 run(如 webhook 故障),需要人工确认或补跑
+
+跳过时 `web` / `test` / `test-windows` 显示为 `skipped`,GitHub 将其视为通过,不会卡住将来开启的必需检查。需要补跑时用 Actions 页面上的 **Run workflow**(`workflow_dispatch`),它总是跑完整 CI,忽略跳过标记。
+
 **改接口前先改 [API.md](API.md)**:路径与字段是对外契约,客户端依赖它。该文件末尾的变更记录表随每次契约变动追加一行。
 
 ---

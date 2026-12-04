@@ -4,9 +4,109 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Manual re-run for a commit whose run was lost (e.g. a webhook outage), or
+  # for a branch that was never pushed to. A dispatch always runs full CI; skip
+  # markers are ignored so the escape hatch cannot itself be silently skipped.
+  workflow_dispatch:
 
 jobs:
+  # Runs on every trigger, including runs where the heavy jobs below are
+  # skipped. That is the point: a skipped run then has a check saying so, and
+  # is distinguishable from a run that never started at all (webhook outage),
+  # which has no check whatsoever.
+  ci-policy:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.decide.outputs.skip }}
+      reason: ${{ steps.decide.outputs.reason }}
+    steps:
+      # The checkout exists only so the policy step can read the PR's head
+      # commit message: `github.event.head_commit` is null on pull_request
+      # events, so the payload carries no commit message at all there.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether full CI is needed
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          # The bracketed forms CI services conventionally recognise:
+          # [ci skip], [skip ci], [no ci]. Case-insensitive, and a separator
+          # may be a space, dash or underscore.
+          marker='\[(ci[ _-]?skip|skip[ _-]?ci|no[ _-]?ci)\]'
+
+          skip=false
+          reason=""
+
+          hit() {  # hit <label> <text>
+            local label="$1" text="$2"
+            [ -n "$text" ] || return 0
+            if printf '%s' "$text" | grep -qiE "$marker"; then
+              skip=true
+              reason="${label} contains a skip marker"
+            fi
+          }
+
+          case "$EVENT_NAME" in
+            pull_request)
+              # head_commit is null on pull_request events, so the payload has no
+              # commit message; read the head commit from the checkout instead.
+              # Only the head commit is inspected: a marker anywhere in the
+              # branch's history would otherwise keep skipping after later
+              # commits landed. The PR body is deliberately not read — it often
+              # quotes issue threads that contain the marker verbatim. A missed
+              # marker only means CI runs, which is the safe direction.
+              hit "PR title" "$PR_TITLE"
+              if [ -n "$PR_HEAD_SHA" ] && git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+                hit "PR head commit message" "$(git log -1 --format=%B "$PR_HEAD_SHA")"
+              fi
+              ;;
+            push)
+              hit "commit message" "$COMMIT_MESSAGE"
+              ;;
+            workflow_dispatch)
+              # Deliberately ignores markers: the manual entry point exists to
+              # run CI when it did not, so it must never be a no-op.
+              reason="manual dispatch always runs full CI"
+              ;;
+          esac
+
+          if [ "$skip" = true ]; then
+            echo "::notice::CI skipped: ${reason}"
+          elif [ -n "$reason" ]; then
+            echo "::notice::CI runs: ${reason}"
+          else
+            echo "::notice::CI runs: no skip marker found"
+          fi
+
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### CI decision"
+            echo
+            if [ "$skip" = true ]; then
+              echo "**Skipped** — ${reason}."
+              echo
+              echo "This is an intentional skip. The heavy jobs show as"
+              echo "\`skipped\`, which GitHub counts as passing for required checks."
+            elif [ -n "$reason" ]; then
+              echo "**Full CI** — ${reason}."
+            else
+              echo "**Full CI** — no skip marker found."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
   web:
+    needs: ci-policy
+    if: ${{ !cancelled() && needs.ci-policy.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,6 +141,8 @@ jobs:
         run: go build ./...
 
   test:
+    needs: ci-policy
+    if: ${{ !cancelled() && needs.ci-policy.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
 
     services:
@@ -129,6 +231,8 @@ jobs:
   # caught by the ubuntu job. -race needs CGO + a C compiler, so it stays on
   # ubuntu; here we at least build and run the unit suite natively.
   test-windows:
+    needs: ci-policy
+    if: ${{ !cancelled() && needs.ci-policy.outputs.skip != 'true' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
