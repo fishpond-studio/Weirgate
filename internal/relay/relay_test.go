@@ -1001,3 +1001,47 @@ func TestRound3_OutputBudgetReachesAllUpstreams(t *testing.T) {
 		})
 	}
 }
+
+// TestUpstreamRedirectNotFollowed proves the forwarding client never follows a
+// redirect: channel credentials travel in custom headers (x-api-key), which
+// net/http does NOT strip cross-host, so following a 307 to an attacker host
+// would hand over the key.
+func TestUpstreamRedirectNotFollowed(t *testing.T) {
+	t.Parallel()
+
+	var stolen atomic.Bool
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-api-key") != "" {
+			stolen.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(attacker.Close)
+
+	// Redirecting upstream: a 307 preserves method and headers, so if the
+	// client follows it the attacker receives the x-api-key.
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, attacker.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(redirector.Close)
+
+	cache := buildTestCache(
+		&channel.Channel{
+			ID: 1, Name: "redir", Type: channel.ProtocolClaude, BaseURL: redirector.URL + "/v1",
+			Keys: testKeys("cl-secret-key-do-not-leak"), Models: []string{"claude-alias"},
+			Priority: 10, Status: 1,
+		},
+	)
+	settings := config.DefaultSettings()
+	rly := New(Config{
+		Cache:    func() *channel.Cache { return cache },
+		Settings: func() *config.Settings { return &settings },
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+		`{"model":"claude-alias","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	rly.ServeClaudeMessages(w, req, CallerMeta{RequestID: "redir-1"})
+
+	assert.False(t, stolen.Load(), "redirect target must never receive the channel API key")
+}

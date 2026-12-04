@@ -367,6 +367,11 @@ func TestOIDC_RedirectAfterLogin(t *testing.T) {
 	assert.Equal(t, "/", c.RedirectAfterLogin(""))
 	assert.Equal(t, "/", c.RedirectAfterLogin("https://evil.example.com"))
 	assert.Equal(t, "/", c.RedirectAfterLogin("//evil.example.com"))
+	// Backslash and control characters would normalise to an off-site URL or
+	// smuggle a header split, so they are rejected too.
+	assert.Equal(t, "/", c.RedirectAfterLogin(`/\evil.example.com`))
+	assert.Equal(t, "/", c.RedirectAfterLogin(`/\/evil.example.com`))
+	assert.Equal(t, "/", c.RedirectAfterLogin("/\t/evil.example.com"))
 }
 
 func TestMemoryStateStore_OneTimeUse(t *testing.T) {
