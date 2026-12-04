@@ -48,6 +48,10 @@ type Env struct {
 
 	// DataDir holds local state such as usage fallback files.
 	DataDir string
+
+	// MetricsToken, when set, requires this bearer token on GET /metrics.
+	// Empty leaves the endpoint open (the compose stack binds it to loopback).
+	MetricsToken string
 }
 
 // LoadEnv reads and validates configuration from the process environment.
@@ -71,6 +75,7 @@ func loadEnv(get func(string) string) (*Env, error) {
 		LogLevel:            getOrDefault(get, "WEIRGATE_LOG_LEVEL", "info"),
 		LogFormat:           getOrDefault(get, "WEIRGATE_LOG_FORMAT", "json"),
 		DataDir:             getOrDefault(get, "WEIRGATE_DATA_DIR", "/var/lib/weirgate"),
+		MetricsToken:        strings.TrimSpace(get("WEIRGATE_METRICS_TOKEN")),
 	}
 
 	var missing []string

@@ -230,12 +230,13 @@ func run() error {
 		LoginRateLimit:    httpapi.RateLimitLogin(limiter, rateCfg, env.TrustProxy),
 		PublicOrigin:      env.PublicBaseURL,
 		Static:            staticHandler(),
-		Metrics:           reg.Handler(),
+		Metrics:           metricsHandler(reg, env.MetricsToken),
 	})
 
 	handler = httpapi.Chain(handler,
 		httpapi.Recovery(logger),
 		httpapi.RequestID,
+		httpapi.SecurityHeaders,
 		httpapi.Metrics(reg),
 		httpapi.AccessLog(logger),
 	)
@@ -246,6 +247,11 @@ func run() error {
 		Addr:              env.HTTPAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		// Bounds a slow client that dribbles its request body (requests are
+		// JSON, never streamed). WriteTimeout stays 0 on purpose: SSE responses
+		// legitimately stream for far longer than any fixed write deadline.
+		ReadTimeout: 60 * time.Second,
+		IdleTimeout: 120 * time.Second,
 	}
 
 	errCh := make(chan error, 1)
@@ -332,6 +338,16 @@ func dirWritable(dir string) bool {
 	_ = f.Close()
 	_ = os.Remove(f.Name())
 	return true
+}
+
+// metricsHandler exposes /metrics, requiring a bearer token when one is
+// configured so an operator can safely expose it beyond loopback.
+func metricsHandler(reg *metrics.Registry, token string) http.Handler {
+	h := reg.Handler()
+	if token == "" {
+		return h
+	}
+	return httpapi.RequireBearer(token, h)
 }
 
 // staticHandler serves the embedded frontend build when present.
