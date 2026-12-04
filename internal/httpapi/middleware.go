@@ -116,7 +116,7 @@ func RequireBearer(token string, h http.Handler) http.Handler {
 // needs to be framed or loaded as a document type other than HTML, so
 // denying framing (clickjacking) and MIME sniffing is safe. The CSP allows the
 // inline theme bootstrap script in index.html and same-origin fetches; it is a
-// fallback defence, not a substitute for escaping.
+// fallback defense, not a substitute for escaping.
 func SecurityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
