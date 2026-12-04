@@ -20,4 +20,7 @@ type TokenInfo struct {
 	Status    int
 	ExpiresAt *time.Time
 	CreatedAt time.Time
+	// DailyTokenLimit caps prompt+completion tokens per UTC day. 0 means
+	// unlimited.
+	DailyTokenLimit int64
 }

@@ -166,6 +166,31 @@ func flushWriter(w http.ResponseWriter) {
 	}
 }
 
+// sseKeepaliveInterval is how long an idle downstream stream waits before the
+// gateway emits a comment frame. A reasoning model can spend far longer than a
+// proxy's default idle timeout thinking before its first token, and nginx's
+// proxy_read_timeout defaults to 60s; dropping well under that keeps the
+// connection alive without adding noticeable traffic (a 15s ping is ~9 bytes).
+//
+// It is a var, not a const, only so tests can shorten it; production never
+// writes it. Effective keepalives require relay.stream_idle_timeout to exceed
+// this value (its minimum is 10s), otherwise the upstream-idle path ends the
+// stream first — which is the operator's deliberate choice.
+var sseKeepaliveInterval = 15 * time.Second
+
+// writeSSEKeepalive emits a comment frame. Per the SSE spec a line beginning
+// with ':' is a comment, so every conforming client parser skips it. It keeps
+// intermediaries from closing an idle connection while the upstream is still
+// working, and is not a data event: callers must not count it as a chunk or
+// reset the upstream idle timer, or a stuck upstream would never time out.
+func writeSSEKeepalive(w http.ResponseWriter) error {
+	if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+		return err
+	}
+	flushWriter(w)
+	return nil
+}
+
 // estimateStreamTokens provides a conservative non-zero fallback token count
 // when a stream terminates (e.g. client_gone or incomplete) before the upstream
 // emits its final usage block.
@@ -223,6 +248,11 @@ func relayCanonStream(
 	idleTimer := time.NewTimer(idleTimeout)
 	defer idleTimer.Stop()
 
+	// The keepalive fires only while the downstream is quiet; any event we
+	// forward resets it so we never interleave a comment into an event.
+	keepalive := time.NewTimer(sseKeepaliveInterval)
+	defer keepalive.Stop()
+
 	var observedUsage *canon.Usage
 	recordUsage := func(u *canon.Usage) {
 		if u == nil {
@@ -261,6 +291,18 @@ func relayCanonStream(
 			snap := status.Snapshot()
 			return resolveStreamUsage(observedUsage, snap.ChunksReceived)
 
+		case <-keepalive.C:
+			// Upstream is still working but has not produced a forwardable
+			// event; keep the downstream connection alive. Do NOT touch
+			// idleTimer or RecordChunk — this is not upstream progress.
+			if err := writeSSEKeepalive(w); err != nil {
+				status.MarkClientGone()
+				cancelUpstream()
+				snap := status.Snapshot()
+				return resolveStreamUsage(observedUsage, snap.ChunksReceived)
+			}
+			keepalive.Reset(sseKeepaliveInterval)
+
 		case evt, ok := <-events:
 			if !ok {
 				status.Finalize()
@@ -268,6 +310,7 @@ func relayCanonStream(
 				return resolveStreamUsage(observedUsage, snap.ChunksReceived)
 			}
 			resetTimer(idleTimer, idleTimeout)
+			resetTimer(keepalive, sseKeepaliveInterval)
 			recordUsage(evt.Usage)
 
 			payload, terminal, err := renderer.Render(evt)
@@ -361,6 +404,9 @@ func relayPassthroughStream(
 	idleTimer := time.NewTimer(idleTimeout)
 	defer idleTimer.Stop()
 
+	keepalive := time.NewTimer(sseKeepaliveInterval)
+	defer keepalive.Stop()
+
 	var observedUsage *canon.Usage
 	var currentEvent string
 
@@ -378,6 +424,17 @@ func relayPassthroughStream(
 			snap := status.Snapshot()
 			return resolveStreamUsage(observedUsage, snap.ChunksReceived)
 
+		case <-keepalive.C:
+			// Same rule as relayCanonStream: a comment frame keeps the
+			// downstream alive without counting as upstream progress.
+			if wErr := writeSSEKeepalive(w); wErr != nil {
+				status.MarkClientGone()
+				cancelUpstream()
+				snap := status.Snapshot()
+				return resolveStreamUsage(observedUsage, snap.ChunksReceived)
+			}
+			keepalive.Reset(sseKeepaliveInterval)
+
 		case item, ok := <-lines:
 			if !ok {
 				status.Finalize()
@@ -391,6 +448,7 @@ func relayPassthroughStream(
 				return resolveStreamUsage(observedUsage, snap.ChunksReceived)
 			}
 			resetTimer(idleTimer, idleTimeout)
+			resetTimer(keepalive, sseKeepaliveInterval)
 			line := item.line
 
 			switch entry {

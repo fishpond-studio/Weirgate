@@ -17,8 +17,9 @@ import (
 type TokenRepository interface {
 	ListTokens(ctx context.Context, userID int64) ([]auth.TokenInfo, error)
 	GetToken(ctx context.Context, id int64) (*auth.TokenInfo, error)
-	CreateTokenWithAudit(ctx context.Context, userID int64, hash, name string, expiresAt *time.Time, audit channel.AuditEntry) (int64, error)
+	CreateTokenWithAudit(ctx context.Context, userID int64, hash, name string, expiresAt *time.Time, dailyTokenLimit int64, audit channel.AuditEntry) (int64, error)
 	DeleteToken(ctx context.Context, id int64, audit channel.AuditEntry) error
+	UpdateTokenDailyLimit(ctx context.Context, id int64, limit int64, audit channel.AuditEntry) (*auth.TokenInfo, error)
 }
 
 // TokenHandler serves the token management endpoints.
@@ -31,6 +32,7 @@ func (h *TokenHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/tokens", h.list)
 	mux.HandleFunc("POST /api/tokens", h.create)
 	mux.HandleFunc("DELETE /api/tokens/{id}", h.remove)
+	mux.HandleFunc("PATCH /api/tokens/{id}", h.update)
 }
 
 // tokenView is the wire shape; the hash and plaintext never appear here.
@@ -41,15 +43,18 @@ type tokenView struct {
 	Status    int     `json:"status"`
 	ExpiresAt *string `json:"expires_at"`
 	CreatedAt string  `json:"created_at"`
+	// DailyTokenLimit is 0 for unlimited.
+	DailyTokenLimit int64 `json:"daily_token_limit"`
 }
 
 func newTokenView(info *auth.TokenInfo) tokenView {
 	v := tokenView{
-		ID:        info.ID,
-		UserID:    info.UserID,
-		Name:      info.Name,
-		Status:    info.Status,
-		CreatedAt: info.CreatedAt.UTC().Format(time.RFC3339),
+		ID:              info.ID,
+		UserID:          info.UserID,
+		Name:            info.Name,
+		Status:          info.Status,
+		CreatedAt:       info.CreatedAt.UTC().Format(time.RFC3339),
+		DailyTokenLimit: info.DailyTokenLimit,
 	}
 	if info.ExpiresAt != nil {
 		s := info.ExpiresAt.UTC().Format(time.RFC3339)
@@ -99,6 +104,9 @@ type createTokenRequest struct {
 	Name      string  `json:"name"`
 	ExpiresAt *string `json:"expires_at"`
 	UserID    *int64  `json:"user_id"`
+	// DailyTokenLimit caps prompt+completion tokens per UTC day. Omitted or
+	// 0 means unlimited.
+	DailyTokenLimit *int64 `json:"daily_token_limit"`
 }
 
 func (h *TokenHandler) create(w http.ResponseWriter, r *http.Request) {
@@ -134,6 +142,15 @@ func (h *TokenHandler) create(w http.ResponseWriter, r *http.Request) {
 		expiresAt = &t
 	}
 
+	var dailyLimit int64
+	if req.DailyTokenLimit != nil {
+		if *req.DailyTokenLimit < 0 {
+			writeAdminError(w, http.StatusBadRequest, "invalid_request", "daily_token_limit must be >= 0")
+			return
+		}
+		dailyLimit = *req.DailyTokenLimit
+	}
+
 	userID := viewer.ID
 	if req.UserID != nil {
 		if *req.UserID != viewer.ID && !viewer.IsAdmin() {
@@ -149,7 +166,7 @@ func (h *TokenHandler) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id, err := h.Tokens.CreateTokenWithAudit(r.Context(), userID, hash, name, expiresAt, auditEntry(r, viewer, "token.create"))
+	id, err := h.Tokens.CreateTokenWithAudit(r.Context(), userID, hash, name, expiresAt, dailyLimit, auditEntry(r, viewer, "token.create"))
 	switch {
 	case errors.Is(err, auth.ErrUserNotFound):
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", "user_id does not reference an active user")
@@ -168,10 +185,11 @@ func (h *TokenHandler) create(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"success": true,
 		"data": map[string]any{
-			"id":         id,
-			"key":        plain,
-			"name":       name,
-			"expires_at": expiresView,
+			"id":                id,
+			"key":               plain,
+			"name":              name,
+			"expires_at":        expiresView,
+			"daily_token_limit": dailyLimit,
 		},
 	})
 }
@@ -211,4 +229,65 @@ func (h *TokenHandler) remove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeAdminOK(w, nil)
+}
+
+type updateTokenRequest struct {
+	// DailyTokenLimit is required: PATCH on this endpoint only changes the
+	// daily ceiling, so a missing field is a caller error rather than "keep".
+	DailyTokenLimit *int64 `json:"daily_token_limit"`
+}
+
+// update changes a token's daily token ceiling. The plaintext key and hash
+// never change; only the budget does, so there is no re-issue path.
+func (h *TokenHandler) update(w http.ResponseWriter, r *http.Request) {
+	viewer, ok := UserFrom(r.Context())
+	if !ok {
+		writeAdminError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	id, ok := pathID(r)
+	if !ok {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "invalid token id")
+		return
+	}
+
+	var req updateTokenRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "malformed JSON body")
+		return
+	}
+	if req.DailyTokenLimit == nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "daily_token_limit is required")
+		return
+	}
+	if *req.DailyTokenLimit < 0 {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "daily_token_limit must be >= 0")
+		return
+	}
+
+	info, err := h.Tokens.GetToken(r.Context(), id)
+	switch {
+	case errors.Is(err, auth.ErrTokenNotFound):
+		writeAdminError(w, http.StatusNotFound, "not_found", "token not found")
+		return
+	case err != nil:
+		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to load token")
+		return
+	}
+	if info.UserID != viewer.ID && !viewer.IsAdmin() {
+		writeAdminError(w, http.StatusForbidden, "forbidden", "only the token owner or an admin can change this token")
+		return
+	}
+
+	updated, err := h.Tokens.UpdateTokenDailyLimit(r.Context(), id, *req.DailyTokenLimit,
+		auditEntry(r, viewer, "token.limit"))
+	if errors.Is(err, auth.ErrTokenNotFound) {
+		writeAdminError(w, http.StatusNotFound, "not_found", "token not found")
+		return
+	}
+	if err != nil {
+		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to update token")
+		return
+	}
+	writeAdminOK(w, newTokenView(updated))
 }
