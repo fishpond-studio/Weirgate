@@ -100,6 +100,11 @@ function HealthIndicator() {
         )}
       />
       {data === undefined ? "状态未知" : ok ? "服务正常" : "服务降级"}
+      {data?.version && (
+        <span className="ml-1 font-mono text-[10px] text-muted-foreground/70">
+          {data.version}
+        </span>
+      )}
     </span>
   )
 }

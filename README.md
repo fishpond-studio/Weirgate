@@ -157,6 +157,8 @@ React 19 + Vite + shadcn/ui,构建后 `go:embed` 进二进制。浅色 / 深色 
 | `WEIRGATE_REDIS_ADDR` / `_PASSWORD` / `_DB` | | 限流、并发计数、冷却、会话 |
 | `WEIRGATE_TRUST_PROXY` | | 反向代理后方可信 `X-Forwarded-*`。**只支持一层可信代理**:取自 `X-Forwarded-For` 最右条目(由直连本机的那一跳代理追加),更左侧条目视为调用方可控、不采信。多层代理(如 CDN → nginx → 网关)下记录的会是内层代理地址,而非最终客户端。malformed 值回落到 `RemoteAddr` |
 | `WEIRGATE_METRICS_TOKEN` | | 设置后 `/metrics` 需 `Authorization: Bearer <token>`;留空则不校验(compose 默认绑 127.0.0.1) |
+| `WEIRGATE_ENCRYPTION_KEY_PREVIOUS` | | 密钥轮换期间保留的旧密钥(逗号分隔 32 字节 hex,仅解密用);详见「运维」 |
+| `WEIRGATE_DB_MAX_OPEN_CONNS` / `_MAX_IDLE_CONNS` | | PostgreSQL 连接池上限,默认 25 / 10 |
 | `WEIRGATE_DATA_DIR` | | 用量落盘兜底目录,默认 `/var/lib/weirgate` |
 | `WEIRGATE_LOG_LEVEL` / `_LOG_FORMAT` | | 日志;格式 `json` 或 `text` |
 
@@ -243,6 +245,52 @@ N 取 0–9,其余标签形态会被拒绝并提示下一个该打的 tag。`lat
 ```bash
 git tag -s v1.0.0 -m "release v1.0.0" && git push origin v1.0.0
 ```
+
+---
+
+## 运维
+
+### 升级
+
+1. **备份**(见下),新版本迁移不可逆时尤其重要。
+2. 拉取新镜像或替换二进制,重启。迁移在启动时自动执行,只前进不回退:本仓库的 `.down.sql` 不随二进制执行。
+3. 迁移失败网关会拒绝启动(而非带残缺 schema 运行),看日志里的 `migration` 行定位。
+4. 回滚:`git checkout` 旧 tag 重启即可,但**只有该版本之后的迁移都没有破坏性变更时**才安全——涉及 `DROP COLUMN` 的版本(如 0006)回滚会丢数据。回滚前先看对应 `migrations/*.up.sql`。
+
+### 备份
+
+数据全部在 PostgreSQL(渠道密钥密文、用量、审计、配置),Redis 只存限流计数、会话与冷却状态,可丢。
+
+```bash
+# 逻辑备份(推荐,跨版本可恢复)
+pg_dump "$WEIRGATE_DB_DSN" -Fc -f weirgate-$(date +%F).dump
+
+# 恢复
+pg_restore -d "$WEIRGATE_DB_DSN" --clean --if-exists weirgate-2026-12-05.dump
+```
+
+**备份要连同 `WEIRGATE_ENCRYPTION_KEY` 一起保管**:没有密钥,`pg_restore` 出来的渠道密钥全是无法解密的密文。建议把密钥放进密码管理器,而不是和备份文件放同一处。
+
+### 加密密钥轮换
+
+换 `WEIRGATE_ENCRYPTION_KEY` 会让库里所有渠道密钥、额度凭据解不开。用三步轮换,期间**不停机**:
+
+```bash
+# 1. 新密钥设为当前,旧密钥放进 PREVIOUS(逗号分隔可放多个)。重启网关。
+WEIRGATE_ENCRYPTION_KEY=<new-hex>
+WEIRGATE_ENCRYPTION_KEY_PREVIOUS=<old-hex>
+
+# 2. 把所有存量密文改写到新密钥。幂等,可重复跑。
+/weirgate -reencrypt-secrets
+
+# 3. 确认日志 rotated 数符合预期后,移除 PREVIOUS 再重启。
+```
+
+第 1 步后旧密文靠 PREVIOUS 兜底仍能解密,所以网关照常服务;第 3 步之后旧密钥彻底失效。若第 2 步报某个 `id` 无法解密,说明该行用了更早的、已不在 ring 里的密钥——把那个旧密钥也加进 PREVIOUS 重试。
+
+### 连接池
+
+`WEIRGATE_DB_MAX_OPEN_CONNS` / `WEIRGATE_DB_MAX_IDLE_CONNS` 默认 25 / 10。多实例部署时把两者按实例数摊开,别一起超过 PostgreSQL 的 `max_connections`。
 
 ---
 

@@ -1,5 +1,6 @@
 import { lazy, Suspense } from "react"
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom"
+import { ErrorBoundary } from "@/components/ErrorBoundary"
 import { AppLayout } from "@/components/layout/AppLayout"
 import { RequireAdmin } from "@/components/layout/RequireAdmin"
 import { RequireAuth } from "@/components/layout/RequireAuth"
@@ -54,21 +55,24 @@ export default function App() {
     <BrowserRouter>
       <Suspense fallback={<PageFallback />}>
         <Routes>
+          {/* Route-level boundaries: a crash in one page keeps the shell and
+              navigation usable, and navigating to another route mounts a fresh
+              boundary. */}
           <Route path="/login" element={<LoginPage />} />
           <Route element={<RequireAuth />}>
             <Route element={<AppLayout />}>
-              <Route index element={<DashboardPage />} />
-              <Route path="/models" element={<ModelsPage />} />
-              <Route path="/ranking" element={<RankingPage />} />
-              <Route path="/heatmap" element={<HeatmapPage />} />
-              <Route path="/tokens" element={<TokensPage />} />
-              <Route path="/usage" element={<UsageLogsPage />} />
+              <Route index element={<ErrorBoundary><DashboardPage /></ErrorBoundary>} />
+              <Route path="/models" element={<ErrorBoundary><ModelsPage /></ErrorBoundary>} />
+              <Route path="/ranking" element={<ErrorBoundary><RankingPage /></ErrorBoundary>} />
+              <Route path="/heatmap" element={<ErrorBoundary><HeatmapPage /></ErrorBoundary>} />
+              <Route path="/tokens" element={<ErrorBoundary><TokensPage /></ErrorBoundary>} />
+              <Route path="/usage" element={<ErrorBoundary><UsageLogsPage /></ErrorBoundary>} />
               <Route element={<RequireAdmin />}>
-                <Route path="/channels" element={<ChannelsPage />} />
-                <Route path="/analytics" element={<AnalyticsPage />} />
-                <Route path="/users" element={<UsersPage />} />
-                <Route path="/settings" element={<SettingsPage />} />
-                <Route path="/audit" element={<AuditLogsPage />} />
+                <Route path="/channels" element={<ErrorBoundary><ChannelsPage /></ErrorBoundary>} />
+                <Route path="/analytics" element={<ErrorBoundary><AnalyticsPage /></ErrorBoundary>} />
+                <Route path="/users" element={<ErrorBoundary><UsersPage /></ErrorBoundary>} />
+                <Route path="/settings" element={<ErrorBoundary><SettingsPage /></ErrorBoundary>} />
+                <Route path="/audit" element={<ErrorBoundary><AuditLogsPage /></ErrorBoundary>} />
               </Route>
             </Route>
           </Route>

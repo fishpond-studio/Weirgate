@@ -38,10 +38,20 @@ var version = "dev"
 
 func main() {
 	healthCheck := flag.Bool("health-check", false, "probe /health and exit")
+	reencrypt := flag.Bool("reencrypt-secrets", false,
+		"re-encrypt stored channel secrets under WEIRGATE_ENCRYPTION_KEY and exit")
 	flag.Parse()
 
 	if *healthCheck {
 		os.Exit(runHealthCheck())
+	}
+
+	if *reencrypt {
+		if err := runReencrypt(); err != nil {
+			slog.Error("re-encrypt secrets failed", "err", err)
+			os.Exit(1)
+		}
+		return
 	}
 
 	if err := run(); err != nil {
@@ -63,7 +73,10 @@ func run() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	db, err := postgres.Open(ctx, env.DBDSN)
+	db, err := postgres.OpenWithPool(ctx, env.DBDSN, postgres.PoolConfig{
+		MaxOpen: env.DBMaxOpenConns,
+		MaxIdle: env.DBMaxIdleConns,
+	})
 	if err != nil {
 		return err
 	}
@@ -117,7 +130,10 @@ func run() error {
 		BootstrapEmail: env.BootstrapAdminEmail,
 	}
 
-	cipher, err := cryptox.NewCipher(env.EncryptionKey)
+	// The keyring encrypts with WEIRGATE_ENCRYPTION_KEY and can still open
+	// blobs sealed under any WEIRGATE_ENCRYPTION_KEY_PREVIOUS key, so an
+	// operator can rotate without a downtime window where old rows fail.
+	cipher, err := cryptox.NewKeyring(env.EncryptionKey, env.EncryptionKeyPrevious...)
 	if err != nil {
 		return err
 	}
@@ -177,11 +193,14 @@ func run() error {
 	recorderDone := make(chan struct{})
 	go func() { defer close(recorderDone); recorder.Run(recorderCtx) }()
 
+	// Daily token budgets: the gate blocks before the relay runs, and the
+	// recorder mirrors each request's spend into the same Redis counter.
+	dailyQuota := redisstore.NewDailyQuota(rdb)
 	rly := relay.New(relay.Config{
 		Cache:       channelCache.Get,
 		Settings:    settings.Get,
 		Rules:       relay.NewRuleEngineAdapter(ruleEngine),
-		Recorder:    usage.RelayRecorder{Recorder: recorder},
+		Recorder:    httpapi.NewQuotaRecorder(usage.RelayRecorder{Recorder: recorder}, dailyQuota, logger),
 		Logger:      logger,
 		Disabler:    store,
 		NotifyCache: channelCache.NotifyChange,
@@ -201,6 +220,7 @@ func run() error {
 			Models:       store,
 			Relay:        rly,
 			TrustedProxy: env.TrustProxy,
+			Quota:        dailyQuota,
 		},
 		Channel: &httpapi.ChannelHandler{
 			Channels:  store,

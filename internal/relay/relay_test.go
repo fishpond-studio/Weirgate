@@ -1162,3 +1162,47 @@ func TestServeOpenAIChat_KeepaliveThroughRealHTTP(t *testing.T) {
 	assert.Contains(t, body, "late", "the answer must arrive after the stall")
 	assert.Contains(t, body, "data: [DONE]")
 }
+
+// TestServeOpenAIChat_ModelAllowlist verifies the allowlist is enforced before
+// any upstream is contacted, and that an unlisted model is indistinguishable
+// from a model that no channel knows.
+func TestServeOpenAIChat_ModelAllowlist(t *testing.T) {
+	t.Parallel()
+
+	var upstreamHit atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHit.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"x","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	cache := buildTestCache(&channel.Channel{
+		ID: 1, Type: channel.ProtocolOpenAI, BaseURL: srv.URL + "/v1",
+		Keys: testKeys("k"), Models: []string{"gpt-4o", "gpt-4o-mini"}, Status: 1,
+	})
+	settings := config.DefaultSettings()
+	settings.Relay.ModelAllowlist = []string{"gpt-4o"}
+	rly := New(Config{
+		Cache:    func() *channel.Cache { return cache },
+		Settings: func() *config.Settings { return &settings },
+	})
+
+	// Allowed model proceeds.
+	fw := newFlushRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	rly.ServeOpenAIChat(fw, req, CallerMeta{RequestID: "allow-1"})
+	assert.Equal(t, http.StatusOK, fw.Code)
+	assert.True(t, upstreamHit.Load())
+
+	// Unlisted model is rejected with model_not_found and never touches the upstream.
+	upstreamHit.Store(false)
+	fw = newFlushRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`))
+	rly.ServeOpenAIChat(fw, req, CallerMeta{RequestID: "allow-2"})
+	assert.Equal(t, http.StatusNotFound, fw.Code)
+	assert.Contains(t, fw.Body.String(), "model_not_found")
+	assert.False(t, upstreamHit.Load(), "a blocked model must not reach the upstream")
+}

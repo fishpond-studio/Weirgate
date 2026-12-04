@@ -27,6 +27,8 @@ type AIHandler struct {
 	Models       ModelLister
 	Relay        AIRelayer
 	TrustedProxy bool
+	// Quota enforces per-token daily ceilings. Nil disables the check.
+	Quota DailyQuotaGate
 }
 
 // RegisterRoutes mounts AI endpoints.
@@ -54,7 +56,38 @@ func (h *AIHandler) callerMeta(r *http.Request) relay.CallerMeta {
 	return meta
 }
 
+// quotaBlocked checks the token's daily ceiling. It returns true when the
+// request must be rejected (and has already written the response). A Redis
+// error fails open: the budget check must not take the gateway down, and
+// usage_logs still records the spend for later reconciliation.
+func (h *AIHandler) quotaBlocked(w http.ResponseWriter, r *http.Request, claude bool) bool {
+	if h.Quota == nil {
+		return false
+	}
+	tok, ok := TokenFrom(r.Context())
+	if !ok || tok.DailyTokenLimit <= 0 {
+		return false
+	}
+	exhausted, err := h.Quota.Exhausted(r.Context(), tok.TokenID, tok.DailyTokenLimit)
+	if err != nil {
+		return false
+	}
+	if !exhausted {
+		return false
+	}
+	msg := "daily token limit exceeded for this token"
+	if claude {
+		writeClaudeError(w, http.StatusTooManyRequests, "rate_limit_error", msg)
+	} else {
+		writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", msg)
+	}
+	return true
+}
+
 func (h *AIHandler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+	if h.quotaBlocked(w, r, false) {
+		return
+	}
 	if h.Relay == nil {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "channel_unavailable",
 			relay.Safe5xxMessage)
@@ -64,6 +97,9 @@ func (h *AIHandler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AIHandler) responses(w http.ResponseWriter, r *http.Request) {
+	if h.quotaBlocked(w, r, false) {
+		return
+	}
 	if h.Relay == nil {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "channel_unavailable",
 			relay.Safe5xxMessage)
@@ -73,6 +109,9 @@ func (h *AIHandler) responses(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AIHandler) embeddings(w http.ResponseWriter, r *http.Request) {
+	if h.quotaBlocked(w, r, false) {
+		return
+	}
 	if h.Relay == nil {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "server_error", "channel_unavailable",
 			relay.Safe5xxMessage)
@@ -82,6 +121,9 @@ func (h *AIHandler) embeddings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AIHandler) claudeMessages(w http.ResponseWriter, r *http.Request) {
+	if h.quotaBlocked(w, r, true) {
+		return
+	}
 	if h.Relay == nil {
 		writeClaudeError(w, http.StatusServiceUnavailable, "api_error", relay.Safe5xxMessage)
 		return

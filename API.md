@@ -1041,11 +1041,14 @@ admin。返回当前 `abilities` 中启用的对外模型列表，供面板的�
 ```json
 {
   "name": "prod-key",
-  "expires_at": "2027-01-01T00:00:00Z"
+  "expires_at": "2027-01-01T00:00:00Z",
+  "daily_token_limit": 1000000
 }
 ```
 
 admin 可以额外传 `user_id` 为他人创建。
+
+`daily_token_limit` 可选,单位是 prompt+completion token 数,按 **UTC 日** 计,0 或省略表示不限。超限的 token 在其后当天的 `/v1/*` 请求返回 429 `rate_limited`。计数存 Redis,不是账本——usage_logs 仍是计费与审计的准绳。
 
 **响应**（唯一一次返回明文 key）
 
@@ -1056,12 +1059,23 @@ admin 可以额外传 `user_id` 为他人创建。
     "id": 1,
     "key": "sk-abcdef123456...",
     "name": "prod-key",
-    "expires_at": "2027-01-01T00:00:00Z"
+    "expires_at": "2027-01-01T00:00:00Z",
+    "daily_token_limit": 1000000
   }
 }
 ```
 
 **实现要点**：生成 32 字节随机串 → 拼成 `sk-` 前缀 → 计算 SHA-256 → 存哈希。明文只在响应中出现一次，**不落库、不写日志**。
+
+#### PATCH /api/tokens/:id
+
+本人或 admin。只改每日 token 上限,不改 key。
+
+```json
+{"daily_token_limit": 2000000}
+```
+
+`daily_token_limit` 必填,`>= 0`,0 表示不限。响应为更新后的 token 视图。
 
 #### DELETE /api/tokens/:id
 
@@ -1106,6 +1120,8 @@ GET /api/users?role=admin&status=1&page=1&page_size=50
 ```
 
 **校验**：key 必须在白名单内；value 按配置项类型校验；写入前校验，非法拒绝。写入后写 `audit_logs` 并立即重载配置快照（不等 30s）。
+
+**模型白名单**：`relay.model_allowlist`（字符串数组）非空时，网关只服务其中的模型名，其余模型的 `/v1/*` 请求在渠道选择前返回 `model_not_found`（与「模型不存在」不可区分，不泄露上游存在性）。空数组表示允许全部，这是默认值。匹配对的是解析后的**公开模型名**，因此渠道 `model_mapping` 暴露的别名照常可用。
 
 #### GET /api/notify-settings
 
@@ -1512,3 +1528,7 @@ X-RateLimit-Reset: 1762300030
 | 2026-12-05 | 明确转发链路不跟随上游 3xx：自定义密钥头（`x-api-key` / `x-goog-api-key`）在跨主机重定向时不会被 `net/http` 剥离，跟随跳转等于泄露渠道密钥；3xx 原样返回，依赖 30x 做负载均衡的上游需在 `base_url` 配到最终地址 |
 | 2026-12-05 | 标注 `GET/PUT /api/notify-settings` 当前仅存储不发送：Notifier 与规则引擎事件出口尚未接入，`enabled` 不驱动任何行为 |
 | 2026-12-05 | 客户端 IP 口径：`X-Forwarded-For` 仅采信最右一跳（直连代理追加），左侧条目视为调用方可控；非法值（空段、尾逗号、主机名、IPv6 zone）回落到 `RemoteAddr`，避免 `audit_logs.ip` 的 `INET` 转换失败导致管理操作 500。仅支持一层可信代理 |
+| 2026-12-05 | 新增 `PATCH /api/tokens/:id` 与 `POST /api/tokens` 的 `daily_token_limit`：按 UTC 日的每 token 用量上限，超限返回 429；计数存 Redis，`usage_logs` 仍是账本 |
+| 2026-12-05 | 新增 `relay.model_allowlist` 配置：非空时只服务列出的公开模型名，其余在渠道选择前返回 `model_not_found`，不泄露上游存在性 |
+| 2026-12-05 | 新增 `WEIRGATE_ENCRYPTION_KEY_PREVIOUS` 与 `weirgate -reencrypt-secrets`：支持不停机加密密钥轮换，旧密文经 ring 兜底解密后改写为新密钥 |
+| 2026-12-05 | 用量明细页新增按当前过滤条件导出 CSV（全部分页，UTF-8 BOM，公式注入转义） |

@@ -84,6 +84,11 @@ type runtimeOptions struct {
 	nonStreamTimeout       time.Duration
 	streamIdleTimeout      time.Duration
 	maxRequestBodyBytes    int64
+	// modelAllowlist, when non-empty, is the set of requestable model names.
+	// Membership is checked on the requested name resolved through model
+	// mappings, so an alias exposed in the allowlist works even when the
+	// public name differs from the upstream one.
+	modelAllowlist []string
 }
 
 // New constructs a Relay with sensible defaults for optional dependencies.
@@ -186,6 +191,7 @@ func (r *Relay) options() runtimeOptions {
 		nonStreamTimeout:       nonStreamTimeout,
 		streamIdleTimeout:      s.Relay.StreamIdleTimeout.Std(),
 		maxRequestBodyBytes:    s.Relay.MaxRequestBodyBytes,
+		modelAllowlist:         s.Relay.ModelAllowlist,
 	}
 }
 
@@ -475,6 +481,16 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 	}
 	resolvedModel, ok := ResolveModel(cache, reqCtx.RequestedModel)
 	if !ok {
+		WriteProtocolError(w, reqCtx.EntryProtocol, &GatewayError{
+			Code:    "model_not_found",
+			Status:  http.StatusNotFound,
+			Message: fmt.Sprintf("model %q is not available", reqCtx.RequestedModel),
+		})
+		return
+	}
+	if !modelAllowed(opts.modelAllowlist, resolvedModel) {
+		// An allowlisted gateway must not reveal that the model exists
+		// upstream, so the response matches "unknown model" exactly.
 		WriteProtocolError(w, reqCtx.EntryProtocol, &GatewayError{
 			Code:    "model_not_found",
 			Status:  http.StatusNotFound,
@@ -972,4 +988,20 @@ func (r *Relay) TestChannel(ctx context.Context, ch *channel.Channel, publicMode
 		UpstreamModel: upstreamModel,
 		Error:         nil,
 	}
+}
+
+// modelAllowed reports whether model may be served. An empty allowlist allows
+// everything (the default). Membership is exact: aliases go through
+// ResolveModel first, so the allowlist names the public model a client asks
+// for rather than the upstream name it routes to.
+func modelAllowed(allowlist []string, model string) bool {
+	if len(allowlist) == 0 {
+		return true
+	}
+	for _, allowed := range allowlist {
+		if allowed == model {
+			return true
+		}
+	}
+	return false
 }

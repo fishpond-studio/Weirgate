@@ -28,7 +28,7 @@ func (s *Store) DB() *sql.DB { return s.db }
 // FindTokenByHash implements auth.TokenStore.
 func (s *Store) FindTokenByHash(ctx context.Context, hash string) (*auth.TokenRecord, error) {
 	const q = `
-SELECT t.id, t.user_id, t.expires_at,
+SELECT t.id, t.user_id, t.expires_at, t.daily_token_limit,
        u.id, u.name, COALESCE(u.email, ''), u.role
 FROM tokens t
 JOIN users u ON u.id = t.user_id
@@ -40,7 +40,7 @@ LIMIT 1`
 	var email string
 
 	err := s.db.QueryRowContext(ctx, q, hash).Scan(
-		&rec.TokenID, &rec.UserID, &expires,
+		&rec.TokenID, &rec.UserID, &expires, &rec.DailyTokenLimit,
 		&rec.User.ID, &rec.User.Name, &email, &rec.User.Role,
 	)
 	if errors.Is(err, sql.ErrNoRows) {

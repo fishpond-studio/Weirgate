@@ -1,6 +1,6 @@
 import { useState } from "react"
 import { keepPreviousData, useQuery } from "@tanstack/react-query"
-import { Search } from "lucide-react"
+import { Download, Search } from "lucide-react"
 import { PageHeader } from "@/components/layout/PageHeader"
 import { Badge } from "@/components/ui/Badge"
 import { Button } from "@/components/ui/Button"
@@ -15,6 +15,8 @@ import {
   SelectValue,
 } from "@/components/ui/Select"
 import { Skeleton } from "@/components/ui/Skeleton"
+import { downloadCSV, usageLogsToCSV } from "@/lib/csv"
+import { toast } from "sonner"
 import {
   Table,
   TableBody,
@@ -24,6 +26,7 @@ import {
   TableRow,
 } from "@/components/ui/Table"
 import { useAuth } from "@/hooks/useAuth"
+import type { UsageLog } from "@/lib/api/types"
 import { usageLogs } from "@/lib/api/usage"
 import { errorMessage, formatDateTime, formatNumber } from "@/lib/utils"
 
@@ -86,6 +89,7 @@ export function UsageLogsPage() {
   const [applied, setApplied] = useState<Filters>(defaultFilters)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
+  const [exporting, setExporting] = useState(false)
 
   const problem = validate(draft, isAdmin)
   const appliedProblem = validate(applied, isAdmin)
@@ -121,9 +125,68 @@ export function UsageLogsPage() {
     setPage(1)
   }
 
+  // Export walks every page of the current filter, not just the visible one,
+  // so the file is a complete answer to what the user filtered on. The server
+  // caps page_size at 1000; a bounded loop stops a runaway range from pulling
+  // silently forever.
+  const exportCSV = async () => {
+    if (appliedProblem !== "") return
+    setExporting(true)
+    try {
+      const rows: UsageLog[] = []
+      const pageSize = 1000
+      let current = 1
+      let total = 0
+      do {
+        const res = await usageLogs({
+          start: new Date(applied.start).toISOString(),
+          end: new Date(applied.end).toISOString(),
+          request_id: applied.requestID.trim() || undefined,
+          model: applied.model.trim() || undefined,
+          channel_id:
+            applied.channelID.trim() === "" ? undefined : Number(applied.channelID.trim()),
+          status: applied.status === "all" ? undefined : (applied.status as "success" | "error"),
+          user_id:
+            isAdmin && applied.userID.trim() !== "" ? Number(applied.userID.trim()) : undefined,
+          page: current,
+          page_size: pageSize,
+        })
+        total = res.total
+        rows.push(...res.items)
+        current += 1
+        if (res.items.length === 0) break
+      } while (rows.length < total && current <= 100)
+
+      if (rows.length < total) {
+        toast.error(`数据量超过 10 万条，仅导出前 ${rows.length} 条，请缩小时间范围`)
+      }
+      const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")
+      downloadCSV(`usage-logs-${stamp}.csv`, usageLogsToCSV(rows))
+      toast.success(`已导出 ${rows.length} 条记录`)
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "导出失败")
+    } finally {
+      setExporting(false)
+    }
+  }
+
   return (
     <div>
-      <PageHeader title="用量明细" description="逐条请求记录与过滤查询" />
+      <PageHeader
+        title="用量明细"
+        description="逐条请求记录与过滤查询"
+        actions={
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={appliedProblem !== "" || exporting}
+            onClick={exportCSV}
+          >
+            <Download className="mr-1.5 size-4" />
+            {exporting ? "导出中…" : "导出 CSV"}
+          </Button>
+        }
+      />
 
       <Card>
         <CardContent className="space-y-4">
