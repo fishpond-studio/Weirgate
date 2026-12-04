@@ -1093,10 +1093,16 @@ func validateModels(models []string, mapping map[string]string) error {
 }
 
 func auditEntry(r *http.Request, u *auth.User, action string) channel.AuditEntry {
+	// Prefer the address resolved once by the ClientIP middleware so the audit
+	// trail matches rate limiting and usage records under a trusted proxy.
+	ip, ok := ClientIPFrom(r.Context())
+	if !ok {
+		ip = clientIP(r, false)
+	}
 	return channel.AuditEntry{
 		ActorUserID: u.ID,
 		Action:      action,
-		IP:          clientIP(r, false),
+		IP:          ip,
 	}
 }
 

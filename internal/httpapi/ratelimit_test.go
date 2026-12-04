@@ -196,10 +196,37 @@ func TestRateLimitLogin_KeysByIP(t *testing.T) {
 func TestClientIP_TrustedProxyUsesForwardedFor(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.RemoteAddr = "10.0.0.9:1234"
+	// The trusted proxy appends the real client to the right; anything to its
+	// left was supplied by the caller.
 	req.Header.Set("X-Forwarded-For", "203.0.113.5, 10.0.0.9")
 
-	assert.Equal(t, "203.0.113.5", clientIP(req, true))
+	assert.Equal(t, "10.0.0.9", clientIP(req, true), "rightmost entry is the trusted one")
 	assert.Equal(t, "10.0.0.9", clientIP(req, false))
+}
+
+// A caller must not be able to spoof its address by prepending an XFF entry:
+// the trusted proxy's appended value (rightmost) wins.
+func TestClientIP_ProxySpoofIgnored(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "10.0.0.9:1234"
+	req.Header.Set("X-Forwarded-For", "1.2.3.4, 198.51.100.7")
+
+	assert.Equal(t, "198.51.100.7", clientIP(req, true))
+}
+
+// The ClientIP middleware stores its resolution in context so every consumer
+// reads the same value.
+func TestClientIPMiddleware_PopulatesContext(t *testing.T) {
+	var got string
+	h := ClientIP(true)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, _ = ClientIPFrom(r.Context())
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "10.0.0.9:1234"
+	req.Header.Set("X-Forwarded-For", "1.2.3.4, 198.51.100.7")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+
+	assert.Equal(t, "198.51.100.7", got)
 }
 
 func TestRateLimit_FailsOpenOnLimiterError(t *testing.T) {
