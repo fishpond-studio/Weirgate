@@ -42,6 +42,15 @@ func TestLoadEnv_Defaults(t *testing.T) {
 	assert.Len(t, e.SessionSecret, 32)
 	assert.Equal(t, "admin@example.com", e.BootstrapAdminEmail)
 	assert.Equal(t, 0, e.RedisDB)
+	assert.Empty(t, e.MetricsToken)
+}
+
+func TestLoadEnv_MetricsToken(t *testing.T) {
+	m := baseEnv()
+	m["WEIRGATE_METRICS_TOKEN"] = "  secret-token  "
+	e, err := loadEnv(envGetter(m))
+	require.NoError(t, err)
+	assert.Equal(t, "secret-token", e.MetricsToken)
 }
 
 func TestLoadEnv_RedisDB(t *testing.T) {

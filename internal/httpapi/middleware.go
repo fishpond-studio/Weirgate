@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/fishpond-studio/Weirgate/internal/cryptox"
 )
 
 type ctxKey string
@@ -111,6 +113,42 @@ func Recovery(logger *slog.Logger) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// RequireBearer wraps h so it is reachable only with a matching
+// "Authorization: Bearer <token>" header. It protects operator endpoints such
+// as /metrics when they are exposed beyond loopback.
+func RequireBearer(token string, h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plain, ok := bearerToken(r)
+		if !ok || !cryptox.SecureCompare(plain, token) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="metrics"`)
+			writeAdminError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// SecurityHeaders sets baseline hardening headers on every response.
+//
+// The management panel is a same-origin SPA that renders JSON data and never
+// needs to be framed or loaded as a document type other than HTML, so
+// denying framing (clickjacking) and MIME sniffing is safe. The CSP allows the
+// inline theme bootstrap script in index.html and same-origin fetches; it is a
+// fallback defense, not a substitute for escaping.
+func SecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "same-origin")
+		h.Set("Content-Security-Policy",
+			"default-src 'self'; script-src 'self' 'unsafe-inline'; "+
+				"style-src 'self' 'unsafe-inline'; img-src 'self' data:; "+
+				"connect-src 'self'; frame-ancestors 'none'; base-uri 'self'")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // AccessLog records method, path, status, and duration for every request.

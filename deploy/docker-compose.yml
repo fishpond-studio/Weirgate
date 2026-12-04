@@ -26,6 +26,7 @@ services:
       WEIRGATE_HTTP_ADDR: ":8080"
       WEIRGATE_PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?set PUBLIC_BASE_URL in deploy/.env}
       WEIRGATE_TRUST_PROXY: ${TRUST_PROXY:-true}
+      WEIRGATE_METRICS_TOKEN: ${METRICS_TOKEN:-}
       WEIRGATE_DB_DSN: postgres://weirgate:${PG_PASSWORD:?set PG_PASSWORD in deploy/.env}@postgres:5432/weirgate?sslmode=disable
       WEIRGATE_REDIS_ADDR: redis:6379
       WEIRGATE_REDIS_PASSWORD: ${REDIS_PASSWORD:-}

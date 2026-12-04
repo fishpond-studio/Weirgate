@@ -156,6 +156,7 @@ React 19 + Vite + shadcn/ui,构建后 `go:embed` 进二进制。浅色 / 深色 
 | `WEIRGATE_BOOTSTRAP_ADMIN_EMAIL` | ✅ | 首个管理员邮箱 |
 | `WEIRGATE_REDIS_ADDR` / `_PASSWORD` / `_DB` | | 限流、并发计数、冷却、会话 |
 | `WEIRGATE_TRUST_PROXY` | | 反向代理后方可信 `X-Forwarded-*` |
+| `WEIRGATE_METRICS_TOKEN` | | 设置后 `/metrics` 需 `Authorization: Bearer <token>`;留空则不校验(compose 默认绑 127.0.0.1) |
 | `WEIRGATE_DATA_DIR` | | 用量落盘兜底目录,默认 `/var/lib/weirgate` |
 | `WEIRGATE_LOG_LEVEL` / `_LOG_FORMAT` | | 日志;格式 `json` 或 `text` |
 
