@@ -237,6 +237,7 @@ func run() error {
 		httpapi.Recovery(logger),
 		httpapi.RequestID,
 		httpapi.SecurityHeaders,
+		httpapi.ClientIP(env.TrustProxy),
 		httpapi.Metrics(reg),
 		httpapi.AccessLog(logger),
 	)
