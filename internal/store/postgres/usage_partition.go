@@ -95,3 +95,25 @@ func (s *Store) DeleteExpiredDefaultUsageLogs(ctx context.Context, cutoff time.T
 	}
 	return n, nil
 }
+
+// DeleteExpiredUsageHourly removes pre-aggregated buckets older than cutoff.
+//
+// usage_hourly is a plain table (not partitioned), so it grows forever without
+// this. The cutoff must match the one applied to usage_logs: UsageHourlyGapStart
+// compares usage_hourly against usage_logs hour by hour and treats a missing
+// bucket as a gap to re-aggregate. Deleting hourly rows whose source usage_logs
+// still exist would make every cleanup pass look like a gap and trigger a full
+// re-aggregation of the retained window on the next startup. Because the
+// partition manager uses the same cutoff for both, an hour is only dropped
+// after its usage_logs partition is gone.
+func (s *Store) DeleteExpiredUsageHourly(ctx context.Context, cutoff time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM usage_hourly WHERE bucket < $1`, cutoff.UTC())
+	if err != nil {
+		return 0, fmt.Errorf("delete expired usage hourly: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("delete expired usage hourly rows affected: %w", err)
+	}
+	return n, nil
+}

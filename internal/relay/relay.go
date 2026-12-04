@@ -128,7 +128,17 @@ func New(cfg Config) *Relay {
 	}
 
 	if cfg.HTTPClient != nil {
-		r.httpClient = cfg.HTTPClient
+		// The upstream request carries channel credentials in custom headers
+		// (x-api-key / x-goog-api-key) that net/http does not strip on a
+		// cross-host redirect, so an injected client must not be allowed to
+		// follow one either. Clone rather than mutate the caller's client, and
+		// only fill CheckRedirect when the caller left it unset — a caller that
+		// set its own redirect policy keeps it.
+		injected := *cfg.HTTPClient
+		if injected.CheckRedirect == nil {
+			injected.CheckRedirect = noRedirect
+		}
+		r.httpClient = &injected
 	} else {
 		r.httpClient = &http.Client{
 			// Never follow redirects: the request carries channel credentials

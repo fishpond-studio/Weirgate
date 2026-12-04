@@ -155,7 +155,7 @@ React 19 + Vite + shadcn/ui,构建后 `go:embed` 进二进制。浅色 / 深色 
 | `WEIRGATE_OIDC_ISSUER_URL` / `_CLIENT_ID` / `_CLIENT_SECRET` | ✅ | OIDC 提供方 |
 | `WEIRGATE_BOOTSTRAP_ADMIN_EMAIL` | ✅ | 首个管理员邮箱 |
 | `WEIRGATE_REDIS_ADDR` / `_PASSWORD` / `_DB` | | 限流、并发计数、冷却、会话 |
-| `WEIRGATE_TRUST_PROXY` | | 反向代理后方可信 `X-Forwarded-*` |
+| `WEIRGATE_TRUST_PROXY` | | 反向代理后方可信 `X-Forwarded-*`。**只支持一层可信代理**:取自 `X-Forwarded-For` 最右条目(由直连本机的那一跳代理追加),更左侧条目视为调用方可控、不采信。多层代理(如 CDN → nginx → 网关)下记录的会是内层代理地址,而非最终客户端。malformed 值回落到 `RemoteAddr` |
 | `WEIRGATE_METRICS_TOKEN` | | 设置后 `/metrics` 需 `Authorization: Bearer <token>`;留空则不校验(compose 默认绑 127.0.0.1) |
 | `WEIRGATE_DATA_DIR` | | 用量落盘兜底目录,默认 `/var/lib/weirgate` |
 | `WEIRGATE_LOG_LEVEL` / `_LOG_FORMAT` | | 日志;格式 `json` 或 `text` |
@@ -256,7 +256,7 @@ git tag -s v1.0.0 -m "release v1.0.0" && git push origin v1.0.0
 | M4 | 规则引擎:六类规则、租约释放、状态上报、熔断冷却 | ✅ |
 | M5 | 统计:异步落库与恢复、分区、预聚合、查询 API、渠道健康 | ✅ |
 | M6 | 面板:React 管理面板、管理 API 补齐、自动禁用、缓存计量、看板与排行榜、出站代理 | ✅ |
-| M7 | 上线:Dockerfile 与 compose ✅ / 额度查询 ✅ / IM 通知 ⬜ / 压测 ⬜ | 🚧 |
+| M7 | 上线:Dockerfile 与 compose ✅ / 额度查询 ✅ / IM 通知 🚧(仅配置存储,发送未接入) / 压测 ⬜ / 安全加固 ✅ | 🚧 |
 
 ## License
 
