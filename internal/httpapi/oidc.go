@@ -202,9 +202,23 @@ func (c *OIDCClient) CompleteLogin(ctx context.Context, code, state string) (aut
 }
 
 // RedirectAfterLogin only allows same-site relative paths.
+//
+// A leading "//" or a backslash is rejected: browsers treat "\" as "/" in a
+// URL path, so "/\evil.com" and "/\/evil.com" would normalise to
+// "//evil.com" and redirect off-site. Control characters (which could smuggle
+// a header split or further normalisation) are rejected for the same reason.
 func (c *OIDCClient) RedirectAfterLogin(redirect string) string {
-	if redirect == "" || !strings.HasPrefix(redirect, "/") || strings.HasPrefix(redirect, "//") {
+	if redirect == "" || redirect[0] != '/' {
 		return "/"
+	}
+	if len(redirect) > 1 && redirect[1] == '/' {
+		return "/"
+	}
+	for i := 0; i < len(redirect); i++ {
+		ch := redirect[i]
+		if ch == '\\' || ch < 0x20 || ch == 0x7f {
+			return "/"
+		}
 	}
 	return redirect
 }

@@ -12,8 +12,11 @@ import {
 } from "@/components/ui/Card"
 
 function safeRedirect(raw: string | null): string {
-  if (raw && raw.startsWith("/") && !raw.startsWith("//")) return raw
-  return "/"
+  if (!raw || !raw.startsWith("/") || raw.startsWith("//")) return "/"
+  // Browsers normalise "\" to "/" in a path, so "/\evil.com" would become
+  // "//evil.com" and redirect off-site. Reject any backslash too.
+  if (raw.includes("\\")) return "/"
+  return raw
 }
 
 export function LoginPage() {

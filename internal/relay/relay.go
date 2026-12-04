@@ -131,6 +131,13 @@ func New(cfg Config) *Relay {
 		r.httpClient = cfg.HTTPClient
 	} else {
 		r.httpClient = &http.Client{
+			// Never follow redirects: the request carries channel credentials
+			// (x-api-key / x-goog-api-key), which net/http does not strip on a
+			// cross-host redirect, so a malicious or compromised upstream could
+			// redirect to an attacker host and harvest the key. A redirect is
+			// surfaced as the upstream response instead. Mirrors the probe
+			// clients (channel_probe.go, channelquota/client.go).
+			CheckRedirect: noRedirect,
 			Transport: &http.Transport{
 				Proxy: http.ProxyFromEnvironment,
 				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
