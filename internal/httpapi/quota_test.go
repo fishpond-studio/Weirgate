@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -149,7 +150,15 @@ func TestQuotaRecorder_MirrorsSpendAndForwards(t *testing.T) {
 	r.Enqueue(relay.UsageRecord{TokenID: 0, PromptTokens: 10})                     // system/unknown token
 
 	assert.Len(t, inner.records, 3, "every record must still reach the wrapped recorder")
-	require.Len(t, q.adds, 1, "only the request with real spend and a token id is counted")
+	// The quota write is queued to a worker, so poll instead of asserting
+	// immediately.
+	require.Eventually(t, func() bool {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		return len(q.adds) == 1
+	}, time.Second, 5*time.Millisecond, "only the request with real spend and a token id is counted")
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	assert.Equal(t, int64(7), q.adds[0].tokenID)
 	assert.Equal(t, int64(150), q.adds[0].tokens)
 }
@@ -248,4 +257,45 @@ func TestTokenList_IncludesDailyLimit(t *testing.T) {
 	items := decodeData(t, rec)["items"].([]any)
 	require.Len(t, items, 1)
 	assert.EqualValues(t, 1234, items[0].(map[string]any)["daily_token_limit"])
+}
+
+// TestListModels_RespectsAllowlist pins that the public model list cannot
+// disclose a model the dispatch path would reject. Without this the
+// "model_not_found is indistinguishable from unknown" claim in API.md is false
+// for anyone who calls GET /v1/models.
+func TestListModels_RespectsAllowlist(t *testing.T) {
+	h := &AIHandler{
+		Models:    staticModels{"gpt-4o", "secret-fine-tune", "claude-sonnet-4-6"},
+		Allowlist: func() []string { return []string{"gpt-4o", "claude-sonnet-4-6"} },
+	}
+	rec := httptest.NewRecorder()
+	h.listModels(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	body := rec.Body.String()
+	assert.Contains(t, body, "gpt-4o")
+	assert.Contains(t, body, "claude-sonnet-4-6")
+	assert.NotContains(t, body, "secret-fine-tune", "an allowlisted-out model must not be listed")
+
+	// An empty allowlist lists everything, matching dispatch.
+	h.Allowlist = func() []string { return nil }
+	rec = httptest.NewRecorder()
+	h.listModels(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	assert.Contains(t, rec.Body.String(), "secret-fine-tune")
+
+	// A nil Allowlist (not wired) also lists everything.
+	h.Allowlist = nil
+	rec = httptest.NewRecorder()
+	h.listModels(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	assert.Contains(t, rec.Body.String(), "secret-fine-tune")
+}
+
+// TestListModels_DoesNotMutateSource guards against filtering the slice
+// returned by ListModels in place, which could corrupt a shared cache.
+func TestListModels_DoesNotMutateSource(t *testing.T) {
+	src := staticModels{"gpt-4o", "hidden"}
+	h := &AIHandler{Models: src, Allowlist: func() []string { return []string{"gpt-4o"} }}
+
+	h.listModels(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	assert.Equal(t, staticModels{"gpt-4o", "hidden"}, src, "the source slice must be untouched")
 }

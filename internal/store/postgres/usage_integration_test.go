@@ -690,3 +690,43 @@ func TestDeleteExpiredUsageHourly(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, found, "a pruned hourly bucket whose rows are also gone is not a gap")
 }
+
+// TestDeleteExpiredUsageHourly_KeepsCutoffMonth pins the cleanup granularity:
+// usage_logs partitions are dropped a whole month at a time, so a bucket in
+// the cutoff month whose rows live in a surviving partition must be kept.
+// Before the month-aligned fix this case deleted the bucket, and gap detection
+// then re-aggregated the month on the next startup.
+func TestDeleteExpiredUsageHourly_KeepsCutoffMonth(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+
+	// Give the cutoff month a real partition so its rows do not land in
+	// DEFAULT (where per-row retention uses the day-level cutoff).
+	cutoff := time.Date(2026, 9, 6, 0, 0, 0, 0, time.UTC)
+	require.NoError(t, s.EnsureUsagePartitions(ctx, cutoff, 1))
+
+	earlier := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC) // same month, before cutoff
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{
+		usageTestRecord("cutoff-month", 1, 1, "m", earlier, 200, "done", 1, 1, 1),
+	}))
+	require.NoError(t, s.AggregateUsageHourly(ctx, earlier, earlier.Add(time.Hour)))
+
+	// Run the same three steps Cleanup performs, in order.
+	_, err := s.DropUsagePartitionsBefore(ctx, cutoff)
+	require.NoError(t, err)
+	_, err = s.DeleteExpiredDefaultUsageLogs(ctx, cutoff)
+	require.NoError(t, err)
+	deleted, err := s.DeleteExpiredUsageHourly(ctx, cutoff)
+	require.NoError(t, err)
+	assert.Zero(t, deleted, "a bucket in the cutoff month belongs to a surviving partition")
+
+	var hourly int
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FROM usage_hourly WHERE bucket = $1`, earlier.Truncate(time.Hour)).Scan(&hourly))
+	assert.Equal(t, 1, hourly, "the bucket must survive cleanup")
+
+	_, found, err := s.UsageHourlyGapStart(ctx, earlier.Add(2*time.Hour))
+	require.NoError(t, err)
+	assert.False(t, found, "no gap may be reported for a retained bucket")
+}

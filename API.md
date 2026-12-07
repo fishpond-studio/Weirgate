@@ -1529,6 +1529,6 @@ X-RateLimit-Reset: 1762300030
 | 2026-12-05 | 标注 `GET/PUT /api/notify-settings` 当前仅存储不发送：Notifier 与规则引擎事件出口尚未接入，`enabled` 不驱动任何行为 |
 | 2026-12-05 | 客户端 IP 口径：`X-Forwarded-For` 仅采信最右一跳（直连代理追加），左侧条目视为调用方可控；非法值（空段、尾逗号、主机名、IPv6 zone）回落到 `RemoteAddr`，避免 `audit_logs.ip` 的 `INET` 转换失败导致管理操作 500。仅支持一层可信代理 |
 | 2026-12-05 | 新增 `PATCH /api/tokens/:id` 与 `POST /api/tokens` 的 `daily_token_limit`：按 UTC 日的每 token 用量上限，超限返回 429；计数存 Redis，`usage_logs` 仍是账本 |
-| 2026-12-05 | 新增 `relay.model_allowlist` 配置：非空时只服务列出的公开模型名，其余在渠道选择前返回 `model_not_found`，不泄露上游存在性 |
+| 2026-12-05 | 新增 `relay.model_allowlist` 配置：非空时只服务列出的公开模型名，其余在渠道选择前返回 `model_not_found`；`GET /v1/models` 同样按白名单过滤，列表不会暴露被拒模型 |
 | 2026-12-05 | 新增 `WEIRGATE_ENCRYPTION_KEY_PREVIOUS` 与 `weirgate -reencrypt-secrets`：支持不停机加密密钥轮换，旧密文经 ring 兜底解密后改写为新密钥 |
 | 2026-12-05 | 用量明细页新增按当前过滤条件导出 CSV（全部分页，UTF-8 BOM，公式注入转义） |

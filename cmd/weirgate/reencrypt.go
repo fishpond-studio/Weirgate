@@ -55,27 +55,61 @@ func runReencrypt() error {
 		return err
 	}
 
-	var rotated, skipped int
+	var rotated, alreadyCurrent, changedDuring, failed int
+	var firstErr error
 	for _, sec := range secrets {
 		next, changed, err := keyring.Reencrypt(sec.Blob)
 		if err != nil {
 			// One unreadable blob must not abort the whole rotation: report it
-			// and keep going so the operator can repair that row by hand.
+			// and keep going. The command exits non-zero at the end so the
+			// operator never removes the previous key on a partial rotation —
+			// any un-rewritten row would become permanently unreadable.
 			logger.Error("cannot re-encrypt secret",
 				"table", sec.Table, "column", sec.Column, "id", sec.ID, "err", err)
-			return fmt.Errorf("%s.%s id %d: %w", sec.Table, sec.Column, sec.ID, err)
-		}
-		if !changed {
-			skipped++
+			failed++
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s.%s id %d: %w", sec.Table, sec.Column, sec.ID, err)
+			}
 			continue
 		}
-		if err := store.UpdateEncryptedSecret(ctx, sec, next); err != nil {
-			return err
+		if !changed {
+			alreadyCurrent++
+			continue
+		}
+		updated, err := store.UpdateEncryptedSecret(ctx, sec, next)
+		if err != nil {
+			logger.Error("cannot write re-encrypted secret",
+				"table", sec.Table, "column", sec.Column, "id", sec.ID, "err", err)
+			failed++
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if !updated {
+			// The row changed between the read and the write — typically an
+			// admin saved a new secret during the sweep. The writer already
+			// encrypted it under the current key, so there is nothing to do.
+			// Counted separately so a re-run can confirm a clean sweep.
+			logger.Info("secret changed during rotation, left as written",
+				"table", sec.Table, "column", sec.Column, "id", sec.ID)
+			changedDuring++
+			continue
 		}
 		rotated++
 	}
 
-	logger.Info("re-encryption complete",
-		"rotated", rotated, "already_current", skipped, "total", len(secrets))
+	logger.Info("re-encryption summary",
+		"rotated", rotated,
+		"already_current", alreadyCurrent,
+		"changed_during", changedDuring,
+		"failed", failed,
+		"total", len(secrets))
+
+	if failed > 0 {
+		return fmt.Errorf("%d secret(s) could not be re-encrypted; keep "+
+			"WEIRGATE_ENCRYPTION_KEY_PREVIOUS and re-run after repairing them (%d rotated, %d already current, %d changed during): %w",
+			failed, rotated, alreadyCurrent, changedDuring, firstErr)
+	}
 	return nil
 }

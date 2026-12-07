@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"log/slog"
+	"sync"
 
 	"github.com/fishpond-studio/Weirgate/internal/relay"
 )
@@ -21,6 +22,17 @@ type DailyQuotaWriter interface {
 	Add(ctx context.Context, tokenID int64, tokens int64) error
 }
 
+// quotaQueueSize bounds the pending quota writes. A full queue drops the
+// update: the budget check is best-effort by design (usage_logs is the
+// ledger), and dropping a counter update is always preferable to stalling a
+// request.
+const quotaQueueSize = 1024
+
+type quotaAdd struct {
+	tokenID int64
+	tokens  int64
+}
+
 // quotaRecorder wraps a relay usage recorder and mirrors each record's token
 // spend into the daily quota counter.
 //
@@ -28,13 +40,22 @@ type DailyQuotaWriter interface {
 // chat, responses, embeddings, messages, streaming or not — is covered once.
 // The counter drives admission only; usage_logs stays the accounting source of
 // truth, so a Redis failure here degrades the budget check, never the record.
+//
+// Enqueue never touches Redis: it hands the update to a background worker
+// through a buffered channel. The usage Recorder contract says Enqueue must
+// not block the request path, and a synchronous round trip here would stall
+// a request goroutine (and hold a connection) whenever Redis is slow.
 type quotaRecorder struct {
 	inner  relay.UsageRecorder
-	quota  DailyQuotaWriter
 	logger *slog.Logger
+	ch     chan quotaAdd
+	once   sync.Once
 }
 
-// NewQuotaRecorder wraps inner so token spend also feeds q.
+// NewQuotaRecorder wraps inner so token spend also feeds q. The worker starts
+// lazily on the first accepted record and lives for the process lifetime;
+// pending updates at shutdown are dropped, which is acceptable for a budget
+// counter that usage_logs can reconcile.
 func NewQuotaRecorder(inner relay.UsageRecorder, q DailyQuotaWriter, logger *slog.Logger) relay.UsageRecorder {
 	if q == nil || inner == nil {
 		return inner
@@ -42,7 +63,11 @@ func NewQuotaRecorder(inner relay.UsageRecorder, q DailyQuotaWriter, logger *slo
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &quotaRecorder{inner: inner, quota: q, logger: logger}
+	r := &quotaRecorder{inner: inner, logger: logger, ch: make(chan quotaAdd, quotaQueueSize)}
+	r.once.Do(func() {
+		go r.run(q)
+	})
+	return r
 }
 
 func (r *quotaRecorder) Enqueue(rec relay.UsageRecord) {
@@ -56,10 +81,21 @@ func (r *quotaRecorder) Enqueue(rec relay.UsageRecord) {
 	if spent <= 0 {
 		return
 	}
-	// The request context is being torn down by the time the record enqueues
-	// in some paths; use a background context so the counter write is not
-	// canceled mid-flight. Redis is fast and the write is fire-and-forget.
-	if err := r.quota.Add(context.Background(), rec.TokenID, spent); err != nil {
-		r.logger.Warn("daily quota write failed", "token_id", rec.TokenID, "err", err)
+	select {
+	case r.ch <- quotaAdd{tokenID: rec.TokenID, tokens: spent}:
+	default:
+		// Queue full: drop rather than block. The next request's spend is
+		// still recorded, so the budget can under-count but never stall.
+		r.logger.Warn("daily quota queue full, dropping update", "token_id", rec.TokenID)
+	}
+}
+
+func (r *quotaRecorder) run(q DailyQuotaWriter) {
+	for add := range r.ch {
+		// The request context is gone by the time the worker runs; the
+		// background context keeps a teardown from canceling the write.
+		if err := q.Add(context.Background(), add.tokenID, add.tokens); err != nil {
+			r.logger.Warn("daily quota write failed", "token_id", add.tokenID, "err", err)
+		}
 	}
 }

@@ -89,20 +89,6 @@ func (k *Keyring) Decrypt(data []byte) (string, error) {
 // data is corrupt or it was encrypted under a key that was dropped too early.
 var ErrDecryptFailed = errors.New("decrypt failed: no key in the ring matches")
 
-// NeedsRotation reports whether the blob was opened by a previous key rather
-// than the current one, i.e. it still has to be re-encrypted.
-func (k *Keyring) NeedsRotation(data []byte) bool {
-	if _, err := k.current.Decrypt(data); err == nil {
-		return false
-	}
-	for _, c := range k.previous {
-		if _, err := c.Decrypt(data); err == nil {
-			return true
-		}
-	}
-	return false
-}
-
 // Reencrypt opens a blob with whichever key matches and seals it under the
 // current key. It returns the new blob and whether a change was needed.
 func (k *Keyring) Reencrypt(data []byte) ([]byte, bool, error) {

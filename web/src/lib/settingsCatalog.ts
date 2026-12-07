@@ -1,4 +1,4 @@
-export type SettingKind = "int" | "duration" | "map"
+export type SettingKind = "int" | "duration" | "map" | "list"
 
 export interface SettingDef {
   key: string
@@ -145,6 +145,13 @@ export const SETTING_GROUPS: SettingGroup[] = [
         hint: "1024 - 104857600",
         default: "10485760",
       },
+      {
+        key: "relay.model_allowlist",
+        label: "模型白名单",
+        kind: "list",
+        hint: "每行一个公开模型名；留空表示不限制。被排除的模型对 /v1/* 与 /v1/models 均不可见",
+        default: "",
+      },
     ],
   },
   {
@@ -260,6 +267,10 @@ export function parseDurationMs(s: string): number | null {
 }
 
 export function formatSettingValue(kind: SettingKind, value: unknown): string {
+  if (kind === "list") {
+    if (Array.isArray(value)) return value.map((v) => String(v)).join("\n")
+    return ""
+  }
   if (kind === "map") {
     if (value && typeof value === "object") {
       return Object.entries(value as Record<string, number>)
@@ -290,6 +301,19 @@ export function parseSettingInput(
     if (def.min !== undefined && ms < def.min) return { error: `不能小于 ${def.hint} 的下限` }
     if (def.max !== undefined && ms > def.max) return { error: `不能大于 ${def.hint} 的上限` }
     return { value: text }
+  }
+  if (def.kind === "list") {
+    if (text === "") return { value: [] }
+    const items: string[] = []
+    const seen = new Set<string>()
+    for (const line of text.split("\n")) {
+      const item = line.trim()
+      if (item === "") continue
+      if (seen.has(item)) return { error: `重复的条目「${item}」` }
+      seen.add(item)
+      items.push(item)
+    }
+    return { value: items }
   }
   const out: Record<string, number> = {}
   if (text !== "") {

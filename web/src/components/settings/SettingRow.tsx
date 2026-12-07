@@ -57,11 +57,11 @@ export function SettingRow({ def, stored }: SettingRowProps) {
         </p>
       </div>
       <div className="min-w-52 flex-1 space-y-1">
-        {def.kind === "map" ? (
+        {def.kind === "map" || def.kind === "list" ? (
           <Textarea
-            rows={3}
+            rows={4}
             className="font-mono text-xs"
-            placeholder="gpt-4o=60"
+            placeholder={def.kind === "map" ? "gpt-4o=60" : "gpt-4o\nclaude-sonnet-4-6"}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
           />

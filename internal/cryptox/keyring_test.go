@@ -57,25 +57,6 @@ func TestKeyring_UnknownKeyFailsCleanly(t *testing.T) {
 	require.ErrorIs(t, err, ErrDecryptFailed)
 }
 
-func TestKeyring_NeedsRotation(t *testing.T) {
-	old, cur := testKey(0x11), testKey(0x22)
-	ring, err := NewKeyring(cur, old)
-	require.NoError(t, err)
-
-	underCurrent, err := ring.Encrypt("current")
-	require.NoError(t, err)
-	assert.False(t, ring.NeedsRotation(underCurrent))
-
-	oldCipher, err := NewCipher(old)
-	require.NoError(t, err)
-	underOld, err := oldCipher.Encrypt("old")
-	require.NoError(t, err)
-	assert.True(t, ring.NeedsRotation(underOld))
-
-	// Corrupt data is neither "current" nor rotatable.
-	assert.False(t, ring.NeedsRotation([]byte("garbage")))
-}
-
 func TestKeyring_Reencrypt(t *testing.T) {
 	old, cur := testKey(0x11), testKey(0x22)
 	ring, err := NewKeyring(cur, old)
@@ -132,7 +113,9 @@ func TestKeyring_MultiplePreviousKeys(t *testing.T) {
 		got, err := ring.Decrypt(blob)
 		require.NoError(t, err)
 		assert.Equal(t, "secret", got)
-		assert.True(t, ring.NeedsRotation(blob))
+		_, changed, err := ring.Reencrypt(blob)
+		require.NoError(t, err)
+		assert.True(t, changed, "a blob under a previous key still needs rewriting")
 	}
 }
 

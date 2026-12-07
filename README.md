@@ -283,10 +283,11 @@ WEIRGATE_ENCRYPTION_KEY_PREVIOUS=<old-hex>
 # 2. 把所有存量密文改写到新密钥。幂等,可重复跑。
 /weirgate -reencrypt-secrets
 
-# 3. 确认日志 rotated 数符合预期后,移除 PREVIOUS 再重启。
+# 3. 确认日志 summary 里 failed=0(rotated + already_current + changed_during
+#    等于 total)后,移除 PREVIOUS 再重启。
 ```
 
-第 1 步后旧密文靠 PREVIOUS 兜底仍能解密,所以网关照常服务;第 3 步之后旧密钥彻底失效。若第 2 步报某个 `id` 无法解密,说明该行用了更早的、已不在 ring 里的密钥——把那个旧密钥也加进 PREVIOUS 重试。
+第 1 步后旧密文靠 PREVIOUS 兜底仍能解密,所以网关照常服务;第 3 步之后旧密钥彻底失效。若第 2 步退出码非零,说明有行解不开(日志里带 `id`)——把对应的旧密钥也加进 PREVIOUS 后重跑;**在 failed 归零前不要移除 PREVIOUS**。`changed_during` 是轮换期间管理员改过的行,按当前密钥写入,无需处理。
 
 ### 连接池
 

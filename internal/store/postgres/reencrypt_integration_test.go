@@ -75,7 +75,7 @@ func TestUpdateEncryptedSecret_RejectsUnknownTarget(t *testing.T) {
 	db := newTestSchema(t)
 	store := NewStore(db)
 
-	err := store.UpdateEncryptedSecret(context.Background(),
+	_, err := store.UpdateEncryptedSecret(context.Background(),
 		EncryptedSecret{Table: "users", Column: "email", ID: 1}, []byte("x"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unknown secret column")
@@ -118,7 +118,9 @@ func TestKeyRotation_EndToEnd(t *testing.T) {
 		if !changed {
 			continue
 		}
-		require.NoError(t, store.UpdateEncryptedSecret(ctx, s, next))
+		updated, err := store.UpdateEncryptedSecret(ctx, s, next)
+		require.NoError(t, err)
+		require.True(t, updated, "the sweep read the row itself, so the swap must apply")
 		rotated++
 	}
 	assert.Greater(t, rotated, 0, "at least the primary key must have been rewritten")
@@ -131,10 +133,63 @@ func TestKeyRotation_EndToEnd(t *testing.T) {
 	for _, s := range after {
 		_, err := cipherB.Decrypt(s.Blob)
 		require.NoError(t, err, "%s.%s must now be readable with the new key alone", s.Table, s.Column)
-		assert.False(t, ring.NeedsRotation(s.Blob))
+		_, changed, err := ring.Reencrypt(s.Blob)
+		require.NoError(t, err)
+		assert.False(t, changed, "no blob may still need rewriting after a clean sweep")
 	}
 
 	// The old key alone can no longer read the rewritten primary key.
 	_, err = cipherA.Decrypt(after[0].Blob)
 	assert.Error(t, err)
+}
+
+// TestUpdateEncryptedSecret_CompareAndSwap pins the optimistic lock: a sweep
+// that read a row, then lost it to an admin edit, must not overwrite the newer
+// value. This is the case that silently reverted a freshly saved key.
+func TestUpdateEncryptedSecret_CompareAndSwap(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+
+	key := testKeyBytes(0x33)
+	cipher, err := cryptox.NewCipher(key)
+	require.NoError(t, err)
+
+	admin := seedManagedUser(t, store, "admin-1", auth.RoleAdmin, 1)
+	primary, err := cipher.Encrypt("sk-original")
+	require.NoError(t, err)
+	_, err = store.CreateChannel(ctx, channel.CreateParams{
+		OwnerID: admin.ID, Name: "cas", Type: "openai", BaseURL: "https://api.example.com/v1",
+		Keys:   []channel.KeyChange{{KeyEncrypted: primary, Weight: 1}},
+		Models: []string{"m"}, Status: channel.StatusEnabled,
+		Audit: channel.AuditEntry{ActorUserID: admin.ID, Action: "channel.create"},
+	})
+	require.NoError(t, err)
+
+	// The sweep reads the current blob.
+	secrets, err := store.AllEncryptedSecrets(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, secrets)
+	target := secrets[0]
+
+	// The admin saves a new secret while the sweep is in flight.
+	newBlob, err := cipher.Encrypt("sk-NEW-upstream-key")
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx,
+		`UPDATE channel_keys SET key_enc = $2 WHERE id = $1`, target.ID, newBlob)
+	require.NoError(t, err)
+
+	// The sweep tries to write back its stale re-encryption.
+	staleBlob, err := cipher.Encrypt("sk-original")
+	require.NoError(t, err)
+	updated, err := store.UpdateEncryptedSecret(ctx, target, staleBlob)
+	require.NoError(t, err)
+	assert.False(t, updated, "a row changed since the read must not be overwritten")
+
+	var stored []byte
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT key_enc FROM channel_keys WHERE id = $1`, target.ID).Scan(&stored))
+	plain, err := cipher.Decrypt(stored)
+	require.NoError(t, err)
+	assert.Equal(t, "sk-NEW-upstream-key", plain, "the admin's newer key must survive")
 }

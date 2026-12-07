@@ -78,18 +78,34 @@ func appendBlobs(ctx context.Context, rows *sql.Rows, out []EncryptedSecret, tab
 	return out, nil
 }
 
-// UpdateEncryptedSecret writes one rotated blob back. table and column are
-// checked against the same allow-list AllEncryptedSecrets uses, so the
-// interpolated statement can only ever name a known ciphertext column.
-func (s *Store) UpdateEncryptedSecret(ctx context.Context, sec EncryptedSecret, rotated []byte) error {
+// UpdateEncryptedSecret writes one rotated blob back, but only if the row
+// still holds the blob that was read (compare-and-swap on the column itself).
+//
+// Without the compare, a rotation that runs concurrently with an admin edit
+// would silently revert that edit: the sweep read the old ciphertext, the
+// admin wrote a new key re-encrypted under the current key, and the sweep then
+// overwrites it with the old value. The boolean reports whether the row was
+// still the one read: false means it changed in the meantime and was left
+// alone — it is already encrypted under whatever key the writer used, so no
+// rotation is needed for it.
+//
+// table and column are checked against the same allow-list AllEncryptedSecrets
+// uses, so the interpolated statement can only ever name a known ciphertext
+// column.
+func (s *Store) UpdateEncryptedSecret(ctx context.Context, sec EncryptedSecret, rotated []byte) (bool, error) {
 	if !allowedSecretTarget(sec.Table, sec.Column) {
-		return fmt.Errorf("refusing to update unknown secret column %s.%s", sec.Table, sec.Column)
+		return false, fmt.Errorf("refusing to update unknown secret column %s.%s", sec.Table, sec.Column)
 	}
-	q := fmt.Sprintf(`UPDATE %s SET %s = $2 WHERE id = $1`, sec.Table, sec.Column)
-	if _, err := s.db.ExecContext(ctx, q, sec.ID, rotated); err != nil {
-		return fmt.Errorf("update %s.%s id %d: %w", sec.Table, sec.Column, sec.ID, err)
+	q := fmt.Sprintf(`UPDATE %s SET %s = $3 WHERE id = $1 AND %s = $2`, sec.Table, sec.Column, sec.Column)
+	res, err := s.db.ExecContext(ctx, q, sec.ID, sec.Blob, rotated)
+	if err != nil {
+		return false, fmt.Errorf("update %s.%s id %d: %w", sec.Table, sec.Column, sec.ID, err)
 	}
-	return nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("update %s.%s id %d rows affected: %w", sec.Table, sec.Column, sec.ID, err)
+	}
+	return n == 1, nil
 }
 
 // allowedSecretTarget is the SQL-interpolation allow-list. Migration 0006

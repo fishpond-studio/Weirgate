@@ -96,18 +96,24 @@ func (s *Store) DeleteExpiredDefaultUsageLogs(ctx context.Context, cutoff time.T
 	return n, nil
 }
 
-// DeleteExpiredUsageHourly removes pre-aggregated buckets older than cutoff.
+// DeleteExpiredUsageHourly removes pre-aggregated buckets whose whole month
+// lies before cutoff.
 //
-// usage_hourly is a plain table (not partitioned), so it grows forever without
-// this. The cutoff must match the one applied to usage_logs: UsageHourlyGapStart
-// compares usage_hourly against usage_logs hour by hour and treats a missing
-// bucket as a gap to re-aggregate. Deleting hourly rows whose source usage_logs
-// still exist would make every cleanup pass look like a gap and trigger a full
-// re-aggregation of the retained window on the next startup. Because the
-// partition manager uses the same cutoff for both, an hour is only dropped
-// after its usage_logs partition is gone.
+// The cutoff is deliberately aligned to the month, not the day: the source
+// usage_logs partitions are dropped a whole month at a time (a partition goes
+// only when its upper bound is at or before cutoff), so a bucket in the
+// cutoff month whose rows still exist must be kept. Deleting by hour would
+// remove a bucket whose month partition survives, and UsageHourlyGapStart —
+// which re-aggregates any hour present in usage_logs but missing from
+// usage_hourly — would then recompute that month on the next startup, either
+// every restart or only after the gap check happens to run second.
+//
+// The bucket comparison is on TIMESTAMPTZ, i.e. absolute instants, so the
+// session timezone cannot shift which month a row belongs to.
 func (s *Store) DeleteExpiredUsageHourly(ctx context.Context, cutoff time.Time) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM usage_hourly WHERE bucket < $1`, cutoff.UTC())
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM usage_hourly WHERE bucket < date_trunc('month', $1::timestamptz)`,
+		cutoff.UTC())
 	if err != nil {
 		return 0, fmt.Errorf("delete expired usage hourly: %w", err)
 	}
