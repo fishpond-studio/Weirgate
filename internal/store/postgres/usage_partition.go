@@ -95,3 +95,31 @@ func (s *Store) DeleteExpiredDefaultUsageLogs(ctx context.Context, cutoff time.T
 	}
 	return n, nil
 }
+
+// DeleteExpiredUsageHourly removes pre-aggregated buckets whose whole month
+// lies before cutoff.
+//
+// The cutoff is deliberately aligned to the month, not the day: the source
+// usage_logs partitions are dropped a whole month at a time (a partition goes
+// only when its upper bound is at or before cutoff), so a bucket in the
+// cutoff month whose rows still exist must be kept. Deleting by hour would
+// remove a bucket whose month partition survives, and UsageHourlyGapStart —
+// which re-aggregates any hour present in usage_logs but missing from
+// usage_hourly — would then recompute that month on the next startup, either
+// every restart or only after the gap check happens to run second.
+//
+// The bucket comparison is on TIMESTAMPTZ, i.e. absolute instants, so the
+// session timezone cannot shift which month a row belongs to.
+func (s *Store) DeleteExpiredUsageHourly(ctx context.Context, cutoff time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM usage_hourly WHERE bucket < date_trunc('month', $1::timestamptz)`,
+		cutoff.UTC())
+	if err != nil {
+		return 0, fmt.Errorf("delete expired usage hourly: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("delete expired usage hourly rows affected: %w", err)
+	}
+	return n, nil
+}

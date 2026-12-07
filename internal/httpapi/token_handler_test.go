@@ -29,9 +29,10 @@ type fakeTokens struct {
 	getErr     error
 	deleteErr  error
 	lastCreate struct {
-		userID    int64
-		name      string
-		expiresAt *time.Time
+		userID     int64
+		name       string
+		expiresAt  *time.Time
+		dailyLimit int64
 	}
 }
 
@@ -77,7 +78,7 @@ func (f *fakeTokens) GetToken(_ context.Context, id int64) (*auth.TokenInfo, err
 	return info, nil
 }
 
-func (f *fakeTokens) CreateTokenWithAudit(_ context.Context, userID int64, hash, name string, expiresAt *time.Time, audit channel.AuditEntry) (int64, error) {
+func (f *fakeTokens) CreateTokenWithAudit(_ context.Context, userID int64, hash, name string, expiresAt *time.Time, dailyTokenLimit int64, audit channel.AuditEntry) (int64, error) {
 	if f.createErr != nil {
 		return 0, f.createErr
 	}
@@ -85,7 +86,8 @@ func (f *fakeTokens) CreateTokenWithAudit(_ context.Context, userID int64, hash,
 		return 0, auth.ErrUserNotFound
 	}
 	info := &auth.TokenInfo{
-		ID: f.nextID, UserID: userID, Name: name, Status: 1, ExpiresAt: expiresAt, CreatedAt: time.Now(),
+		ID: f.nextID, UserID: userID, Name: name, Status: 1, ExpiresAt: expiresAt,
+		CreatedAt: time.Now(), DailyTokenLimit: dailyTokenLimit,
 	}
 	f.nextID++
 	f.infos[info.ID] = info
@@ -94,7 +96,18 @@ func (f *fakeTokens) CreateTokenWithAudit(_ context.Context, userID int64, hash,
 	f.lastCreate.userID = userID
 	f.lastCreate.name = name
 	f.lastCreate.expiresAt = expiresAt
+	f.lastCreate.dailyLimit = dailyTokenLimit
 	return info.ID, nil
+}
+
+func (f *fakeTokens) UpdateTokenDailyLimit(_ context.Context, id int64, limit int64, audit channel.AuditEntry) (*auth.TokenInfo, error) {
+	info, ok := f.infos[id]
+	if !ok {
+		return nil, auth.ErrTokenNotFound
+	}
+	info.DailyTokenLimit = limit
+	f.audits = append(f.audits, audit)
+	return info, nil
 }
 
 func (f *fakeTokens) DeleteToken(_ context.Context, id int64, audit channel.AuditEntry) error {

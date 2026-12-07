@@ -32,7 +32,7 @@ func TestCreateTokenWithAudit(t *testing.T) {
 	require.NoError(t, err)
 	expiry := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
 
-	id, err := store.CreateTokenWithAudit(ctx, u.ID, hash, "prod", &expiry, channel.AuditEntry{
+	id, err := store.CreateTokenWithAudit(ctx, u.ID, hash, "prod", &expiry, 0, channel.AuditEntry{
 		ActorUserID: u.ID, Action: "token.create", IP: "127.0.0.1",
 	})
 	require.NoError(t, err)
@@ -66,12 +66,12 @@ func TestCreateTokenWithAudit_UnknownOrDisabledUser(t *testing.T) {
 	store := NewStore(db)
 	ctx := context.Background()
 
-	_, err := store.CreateTokenWithAudit(ctx, 999, "hash", "k", nil, channel.AuditEntry{ActorUserID: 1, Action: "token.create"})
+	_, err := store.CreateTokenWithAudit(ctx, 999, "hash", "k", nil, 0, channel.AuditEntry{ActorUserID: 1, Action: "token.create"})
 	assert.ErrorIs(t, err, auth.ErrUserNotFound)
 
 	u := seedTokenUser(t, store, "sub-1")
 	require.NoError(t, store.SetUserStatus(ctx, u.ID, 2))
-	_, err = store.CreateTokenWithAudit(ctx, u.ID, "hash", "k", nil, channel.AuditEntry{ActorUserID: 1, Action: "token.create"})
+	_, err = store.CreateTokenWithAudit(ctx, u.ID, "hash", "k", nil, 0, channel.AuditEntry{ActorUserID: 1, Action: "token.create"})
 	assert.ErrorIs(t, err, auth.ErrUserNotFound)
 
 	var count int

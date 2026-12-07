@@ -12,7 +12,7 @@ import (
 )
 
 const tokenSelect = `
-SELECT id, user_id, COALESCE(name, ''), status, expires_at, created_at
+SELECT id, user_id, COALESCE(name, ''), status, expires_at, created_at, daily_token_limit
 FROM tokens`
 
 // ListTokens returns every token owned by userID, newest first.
@@ -45,7 +45,7 @@ func (s *Store) GetToken(ctx context.Context, id int64) (*auth.TokenInfo, error)
 
 // CreateTokenWithAudit inserts a hashed token and its audit row in one
 // transaction. The target user must exist and be active.
-func (s *Store) CreateTokenWithAudit(ctx context.Context, userID int64, hash, name string, expiresAt *time.Time, audit channel.AuditEntry) (int64, error) {
+func (s *Store) CreateTokenWithAudit(ctx context.Context, userID int64, hash, name string, expiresAt *time.Time, dailyTokenLimit int64, audit channel.AuditEntry) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("begin create token: %w", err)
@@ -63,9 +63,9 @@ func (s *Store) CreateTokenWithAudit(ctx context.Context, userID int64, hash, na
 
 	var id int64
 	err = tx.QueryRowContext(ctx, `
-INSERT INTO tokens (user_id, key_hash, name, expires_at)
-VALUES ($1, $2, $3, $4) RETURNING id`,
-		userID, hash, nullString(name), expiresAt,
+INSERT INTO tokens (user_id, key_hash, name, expires_at, daily_token_limit)
+VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+		userID, hash, nullString(name), expiresAt, dailyTokenLimit,
 	).Scan(&id)
 	if err != nil {
 		return 0, fmt.Errorf("create token: %w", err)
@@ -73,7 +73,7 @@ VALUES ($1, $2, $3, $4) RETURNING id`,
 
 	audit.ObjectType = "token"
 	audit.ObjectID = fmt.Sprint(id)
-	audit.After = tokenAuditView(userID, name, expiresAt)
+	audit.After = tokenAuditView(userID, name, expiresAt, dailyTokenLimit)
 	if err := insertAudit(ctx, tx, audit); err != nil {
 		return 0, err
 	}
@@ -107,7 +107,7 @@ func (s *Store) DeleteToken(ctx context.Context, id int64, audit channel.AuditEn
 
 	audit.ObjectType = "token"
 	audit.ObjectID = fmt.Sprint(id)
-	audit.Before = tokenAuditView(info.UserID, info.Name, info.ExpiresAt)
+	audit.Before = tokenAuditView(info.UserID, info.Name, info.ExpiresAt, info.DailyTokenLimit)
 	if err := insertAudit(ctx, tx, audit); err != nil {
 		return err
 	}
@@ -121,7 +121,7 @@ func (s *Store) DeleteToken(ctx context.Context, id int64, audit channel.AuditEn
 func scanToken(row scanner) (*auth.TokenInfo, error) {
 	var info auth.TokenInfo
 	var expires sql.NullTime
-	err := row.Scan(&info.ID, &info.UserID, &info.Name, &info.Status, &expires, &info.CreatedAt)
+	err := row.Scan(&info.ID, &info.UserID, &info.Name, &info.Status, &expires, &info.CreatedAt, &info.DailyTokenLimit)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, err
@@ -137,14 +137,52 @@ func scanToken(row scanner) (*auth.TokenInfo, error) {
 
 // tokenAuditView is the redacted shape stored in audit_logs: never the key
 // or its hash.
-func tokenAuditView(userID int64, name string, expiresAt *time.Time) map[string]any {
+func tokenAuditView(userID int64, name string, expiresAt *time.Time, dailyTokenLimit int64) map[string]any {
 	v := map[string]any{
-		"user_id":    userID,
-		"name":       name,
-		"expires_at": nil,
+		"user_id":           userID,
+		"name":              name,
+		"expires_at":        nil,
+		"daily_token_limit": dailyTokenLimit,
 	}
 	if expiresAt != nil {
 		v["expires_at"] = expiresAt.UTC().Format(time.RFC3339)
 	}
 	return v
+}
+
+// UpdateTokenDailyLimit sets a token's per-day token ceiling and records the
+// change in the audit log. A limit of 0 means unlimited.
+func (s *Store) UpdateTokenDailyLimit(ctx context.Context, id int64, limit int64, audit channel.AuditEntry) (*auth.TokenInfo, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin update token limit: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	before, err := scanToken(tx.QueryRowContext(ctx, tokenSelect+` WHERE id = $1 FOR UPDATE`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, auth.ErrTokenNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE tokens SET daily_token_limit = $2 WHERE id = $1`, id, limit); err != nil {
+		return nil, fmt.Errorf("update token limit: %w", err)
+	}
+
+	audit.ObjectType = "token"
+	audit.ObjectID = fmt.Sprint(id)
+	audit.Before = tokenAuditView(before.UserID, before.Name, before.ExpiresAt, before.DailyTokenLimit)
+	audit.After = tokenAuditView(before.UserID, before.Name, before.ExpiresAt, limit)
+	if err := insertAudit(ctx, tx, audit); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit update token limit: %w", err)
+	}
+	before.DailyTokenLimit = limit
+	return before, nil
 }
