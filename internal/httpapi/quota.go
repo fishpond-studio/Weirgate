@@ -3,7 +3,7 @@ package httpapi
 import (
 	"context"
 	"log/slog"
-	"sync"
+	"time"
 
 	"github.com/fishpond-studio/Weirgate/internal/relay"
 )
@@ -26,7 +26,10 @@ type DailyQuotaWriter interface {
 // update: the budget check is best-effort by design (usage_logs is the
 // ledger), and dropping a counter update is always preferable to stalling a
 // request.
-const quotaQueueSize = 1024
+const (
+	quotaQueueSize    = 1024
+	quotaWriteTimeout = 5 * time.Second
+)
 
 type quotaAdd struct {
 	tokenID int64
@@ -49,13 +52,12 @@ type quotaRecorder struct {
 	inner  relay.UsageRecorder
 	logger *slog.Logger
 	ch     chan quotaAdd
-	once   sync.Once
 }
 
-// NewQuotaRecorder wraps inner so token spend also feeds q. The worker starts
-// lazily on the first accepted record and lives for the process lifetime;
-// pending updates at shutdown are dropped, which is acceptable for a budget
-// counter that usage_logs can reconcile.
+// NewQuotaRecorder wraps inner so token spend also feeds q. It starts a single
+// background worker for the process lifetime; pending updates at shutdown are
+// dropped, which is acceptable for a budget counter that usage_logs can
+// reconcile.
 func NewQuotaRecorder(inner relay.UsageRecorder, q DailyQuotaWriter, logger *slog.Logger) relay.UsageRecorder {
 	if q == nil || inner == nil {
 		return inner
@@ -64,9 +66,7 @@ func NewQuotaRecorder(inner relay.UsageRecorder, q DailyQuotaWriter, logger *slo
 		logger = slog.Default()
 	}
 	r := &quotaRecorder{inner: inner, logger: logger, ch: make(chan quotaAdd, quotaQueueSize)}
-	r.once.Do(func() {
-		go r.run(q)
-	})
+	go r.run(q)
 	return r
 }
 
@@ -92,9 +92,13 @@ func (r *quotaRecorder) Enqueue(rec relay.UsageRecord) {
 
 func (r *quotaRecorder) run(q DailyQuotaWriter) {
 	for add := range r.ch {
-		// The request context is gone by the time the worker runs; the
-		// background context keeps a teardown from canceling the write.
-		if err := q.Add(context.Background(), add.tokenID, add.tokens); err != nil {
+		// The request context is gone by the time the worker runs; derive a
+		// bounded context so a stalled Redis call cannot block the sole worker
+		// indefinitely and fill the queue.
+		ctx, cancel := context.WithTimeout(context.Background(), quotaWriteTimeout)
+		err := q.Add(ctx, add.tokenID, add.tokens)
+		cancel()
+		if err != nil {
 			r.logger.Warn("daily quota write failed", "token_id", add.tokenID, "err", err)
 		}
 	}

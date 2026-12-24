@@ -730,3 +730,47 @@ func TestDeleteExpiredUsageHourly_KeepsCutoffMonth(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, found, "no gap may be reported for a retained bucket")
 }
+
+// TestDeleteExpiredUsageHourly_NonUTCSessionTimezone verifies that the month
+// alignment stays in UTC even when the PostgreSQL session TimeZone is not UTC.
+// Two-argument date_trunc('month', timestamptz) would truncate in the session
+// zone and leave buckets behind in dropped UTC monthly partitions.
+func TestDeleteExpiredUsageHourly_NonUTCSessionTimezone(t *testing.T) {
+	db := newTestSchema(t)
+	s := NewStore(db)
+	ctx := context.Background()
+
+	// Switch the session timezone to UTC+8.
+	_, err := db.ExecContext(ctx, `SET TIME ZONE 'Asia/Shanghai'`)
+	require.NoError(t, err)
+
+	// 2026-08-31 20:00Z is 2026-09-01 04:00+08 in Asia/Shanghai, so a session-
+	// zone truncation of 2026-09-06Z would spare it even though the UTC
+	// August partition (upper bound 2026-09-01Z) is dropped.
+	lateAugUTC := time.Date(2026, 8, 31, 20, 0, 0, 0, time.UTC)
+	earlySepUTC := time.Date(2026, 9, 1, 2, 0, 0, 0, time.UTC)
+	cutoff := time.Date(2026, 9, 6, 0, 0, 0, 0, time.UTC)
+
+	require.NoError(t, s.EnsureUsagePartitions(ctx, lateAugUTC, 2))
+	require.NoError(t, s.InsertUsageLogs(ctx, []usage.Record{
+		usageTestRecord("tz-aug", 1, 1, "m", lateAugUTC, 200, "done", 1, 1, 1),
+		usageTestRecord("tz-sep", 1, 1, "m", earlySepUTC, 200, "done", 1, 1, 1),
+	}))
+	require.NoError(t, s.AggregateUsageHourly(ctx, lateAugUTC, earlySepUTC.Add(time.Hour)))
+
+	dropped, err := s.DropUsagePartitionsBefore(ctx, cutoff)
+	require.NoError(t, err)
+	assert.Contains(t, dropped, "usage_logs_2026_08")
+
+	deleted, err := s.DeleteExpiredUsageHourly(ctx, cutoff)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), deleted, "only the UTC August bucket should be removed")
+
+	var augCount, sepCount int
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FROM usage_hourly WHERE bucket = $1`, lateAugUTC).Scan(&augCount))
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FROM usage_hourly WHERE bucket = $1`, earlySepUTC).Scan(&sepCount))
+	assert.Equal(t, 0, augCount, "late-August UTC bucket belongs to the dropped partition")
+	assert.Equal(t, 1, sepCount, "early-September UTC bucket belongs to the surviving partition")
+}

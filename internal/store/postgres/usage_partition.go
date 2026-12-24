@@ -108,12 +108,16 @@ func (s *Store) DeleteExpiredDefaultUsageLogs(ctx context.Context, cutoff time.T
 // usage_hourly — would then recompute that month on the next startup, either
 // every restart or only after the gap check happens to run second.
 //
-// The bucket comparison is on TIMESTAMPTZ, i.e. absolute instants, so the
-// session timezone cannot shift which month a row belongs to.
+// The cutoff is aligned to the first instant of the UTC month in Go rather than
+// via two-argument date_trunc('month', timestamptz) in SQL, which depends on
+// the session TimeZone and would diverge from the UTC monthly partitions in
+// non-UTC sessions.
 func (s *Store) DeleteExpiredUsageHourly(ctx context.Context, cutoff time.Time) (int64, error) {
+	c := cutoff.UTC()
+	monthStart := time.Date(c.Year(), c.Month(), 1, 0, 0, 0, 0, time.UTC)
 	res, err := s.db.ExecContext(ctx,
-		`DELETE FROM usage_hourly WHERE bucket < date_trunc('month', $1::timestamptz)`,
-		cutoff.UTC())
+		`DELETE FROM usage_hourly WHERE bucket < $1`,
+		monthStart)
 	if err != nil {
 		return 0, fmt.Errorf("delete expired usage hourly: %w", err)
 	}
