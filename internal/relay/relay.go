@@ -84,6 +84,11 @@ type runtimeOptions struct {
 	nonStreamTimeout       time.Duration
 	streamIdleTimeout      time.Duration
 	maxRequestBodyBytes    int64
+	// modelAllowlist, when non-empty, is the set of requestable model names.
+	// Membership is checked on the requested name resolved through model
+	// mappings, so an alias exposed in the allowlist works even when the
+	// public name differs from the upstream one.
+	modelAllowlist []string
 }
 
 // New constructs a Relay with sensible defaults for optional dependencies.
@@ -128,7 +133,17 @@ func New(cfg Config) *Relay {
 	}
 
 	if cfg.HTTPClient != nil {
-		r.httpClient = cfg.HTTPClient
+		// The upstream request carries channel credentials in custom headers
+		// (x-api-key / x-goog-api-key) that net/http does not strip on a
+		// cross-host redirect, so an injected client must not be allowed to
+		// follow one either. Clone rather than mutate the caller's client, and
+		// only fill CheckRedirect when the caller left it unset — a caller that
+		// set its own redirect policy keeps it.
+		injected := *cfg.HTTPClient
+		if injected.CheckRedirect == nil {
+			injected.CheckRedirect = noRedirect
+		}
+		r.httpClient = &injected
 	} else {
 		r.httpClient = &http.Client{
 			// Never follow redirects: the request carries channel credentials
@@ -176,6 +191,7 @@ func (r *Relay) options() runtimeOptions {
 		nonStreamTimeout:       nonStreamTimeout,
 		streamIdleTimeout:      s.Relay.StreamIdleTimeout.Std(),
 		maxRequestBodyBytes:    s.Relay.MaxRequestBodyBytes,
+		modelAllowlist:         s.Relay.ModelAllowlist,
 	}
 }
 
@@ -465,6 +481,16 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 	}
 	resolvedModel, ok := ResolveModel(cache, reqCtx.RequestedModel)
 	if !ok {
+		WriteProtocolError(w, reqCtx.EntryProtocol, &GatewayError{
+			Code:    "model_not_found",
+			Status:  http.StatusNotFound,
+			Message: fmt.Sprintf("model %q is not available", reqCtx.RequestedModel),
+		})
+		return
+	}
+	if !modelAllowed(opts.modelAllowlist, resolvedModel) {
+		// An allowlisted gateway must not reveal that the model exists
+		// upstream, so the response matches "unknown model" exactly.
 		WriteProtocolError(w, reqCtx.EntryProtocol, &GatewayError{
 			Code:    "model_not_found",
 			Status:  http.StatusNotFound,
@@ -962,4 +988,20 @@ func (r *Relay) TestChannel(ctx context.Context, ch *channel.Channel, publicMode
 		UpstreamModel: upstreamModel,
 		Error:         nil,
 	}
+}
+
+// modelAllowed reports whether model may be served. An empty allowlist allows
+// everything (the default). Membership is exact: aliases go through
+// ResolveModel first, so the allowlist names the public model a client asks
+// for rather than the upstream name it routes to.
+func modelAllowed(allowlist []string, model string) bool {
+	if len(allowlist) == 0 {
+		return true
+	}
+	for _, allowed := range allowlist {
+		if allowed == model {
+			return true
+		}
+	}
+	return false
 }

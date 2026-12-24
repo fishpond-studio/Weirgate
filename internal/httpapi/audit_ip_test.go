@@ -37,3 +37,56 @@ func TestAuditEntry_FallsBackToRemoteAddr(t *testing.T) {
 	entry := auditEntry(req, &auth.User{ID: 1}, "channel.delete")
 	assert.Equal(t, "203.0.113.9", entry.IP)
 }
+
+// A malformed X-Forwarded-For must never reach audit_logs.ip: the column is
+// INET, so a value like "1.2.3.4," would fail the insert and turn an admin
+// action into a 500. The resolver drops it and falls back to RemoteAddr.
+func TestClientIP_MalformedForwardedForFallsBack(t *testing.T) {
+	cases := []struct {
+		name string
+		xff  string
+	}{
+		{"trailing comma", "1.2.3.4, "},
+		{"single trailing comma", "1.2.3.4,"},
+		{"hostname", "proxy.internal"},
+		{"junk", "not-an-ip"},
+		{"empty entries", " , "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = "10.0.0.9:1234"
+			req.Header.Set("X-Forwarded-For", tc.xff)
+
+			assert.Equal(t, "10.0.0.9", clientIP(req, true),
+				"invalid XFF must fall back to the peer, never the bad value")
+		})
+	}
+}
+
+// A valid rightmost entry is still preferred over RemoteAddr.
+func TestClientIP_ValidRightmostWins(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "10.0.0.9:1234"
+	req.Header.Set("X-Forwarded-For", "6.6.6.6, 1.2.3.4, 198.51.100.7")
+
+	assert.Equal(t, "198.51.100.7", clientIP(req, true))
+}
+
+// IPv6 literals are valid INET values and must pass through unchanged.
+func TestClientIP_IPv6Literal(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "10.0.0.9:1234"
+	req.Header.Set("X-Forwarded-For", "2001:db8::1")
+
+	assert.Equal(t, "2001:db8::1", clientIP(req, true))
+}
+
+// A zone suffix is not accepted by Postgres INET; fall back rather than send it.
+func TestClientIP_IPv6ZoneRejected(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "10.0.0.9:1234"
+	req.Header.Set("X-Forwarded-For", "fe80::1%en0")
+
+	assert.Equal(t, "10.0.0.9", clientIP(req, true))
+}

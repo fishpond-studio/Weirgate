@@ -127,14 +127,57 @@ func loadMigrations(dir fs.FS) ([]migration, error) {
 
 // Open returns a database handle configured for this gateway.
 func Open(ctx context.Context, dsn string) (*sql.DB, error) {
+	return OpenWithPool(ctx, dsn, PoolConfig{})
+}
+
+// PoolConfig tunes the connection pool. Zero fields take the built-in
+// defaults, so an operator only sets what a load test shows they need.
+type PoolConfig struct {
+	// MaxOpen caps simultaneous connections. Too low serializes requests
+	// behind a slot; too high overruns Postgres' own max_connections.
+	MaxOpen int
+	// MaxIdle keeps warm connections for reuse; usually MaxOpen/2 is right.
+	MaxIdle int
+	// ConnMaxLifetime recycles connections so a failed-over or restarted
+	// Postgres does not keep serving stale ones.
+	ConnMaxLifetime time.Duration
+}
+
+// Defaults chosen for a single-instance gateway. The pool is per process, so a
+// multi-instance deployment must divide these against Postgres' limit.
+const (
+	defaultPoolMaxOpen     = 25
+	defaultPoolMaxIdle     = 10
+	defaultPoolMaxLifetime = time.Hour
+)
+
+// OpenWithPool is Open with an explicit pool configuration.
+func OpenWithPool(ctx context.Context, dsn string, pool PoolConfig) (*sql.DB, error) {
 	db, err := sql.Open("pgx", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open postgres: %w", err)
 	}
 
-	db.SetMaxOpenConns(25)
-	db.SetMaxIdleConns(10)
-	db.SetConnMaxLifetime(time.Hour)
+	maxOpen := pool.MaxOpen
+	if maxOpen <= 0 {
+		maxOpen = defaultPoolMaxOpen
+	}
+	maxIdle := pool.MaxIdle
+	if maxIdle <= 0 {
+		maxIdle = defaultPoolMaxIdle
+	}
+	if maxIdle > maxOpen {
+		// More idle than open is meaningless and database/sql rejects it.
+		maxIdle = maxOpen
+	}
+	lifetime := pool.ConnMaxLifetime
+	if lifetime <= 0 {
+		lifetime = defaultPoolMaxLifetime
+	}
+
+	db.SetMaxOpenConns(maxOpen)
+	db.SetMaxIdleConns(maxIdle)
+	db.SetConnMaxLifetime(lifetime)
 
 	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

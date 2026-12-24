@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -37,6 +38,10 @@ type Settings struct {
 		NonStreamTimeout         Duration `json:"non_stream_timeout"`
 		StreamIdleTimeout        Duration `json:"stream_idle_timeout"`
 		MaxRequestBodyBytes      int64    `json:"max_request_body_bytes"`
+		// ModelAllowlist, when non-empty, restricts the gateway to these model
+		// names. Requests for any other model are rejected with model_not_found
+		// before channel selection. Empty means every routed model is allowed.
+		ModelAllowlist []string `json:"model_allowlist"`
 	} `json:"relay"`
 
 	Rules struct {
@@ -106,6 +111,7 @@ func DefaultSettings() Settings {
 	s.Relay.NonStreamTimeout = Duration(5 * time.Minute)
 	s.Relay.StreamIdleTimeout = Duration(60 * time.Second)
 	s.Relay.MaxRequestBodyBytes = 10 * 1024 * 1024
+	s.Relay.ModelAllowlist = nil
 	s.Rules.UsageSnapshotInterval = Duration(60 * time.Second)
 	s.Rules.UsageSnapshotStaleAfter = Duration(5 * time.Minute)
 	s.Channel.HealthWindow = Duration(5 * time.Minute)
@@ -160,6 +166,16 @@ func (s *Settings) Validate() error {
 	}
 	if s.Relay.MaxRequestBodyBytes < 1024 || s.Relay.MaxRequestBodyBytes > 100*1024*1024 {
 		return errors.New("relay.max_request_body_bytes must be between 1024 and 104857600")
+	}
+	seenModel := make(map[string]struct{}, len(s.Relay.ModelAllowlist))
+	for _, m := range s.Relay.ModelAllowlist {
+		if strings.TrimSpace(m) == "" {
+			return errors.New("relay.model_allowlist must not contain empty entries")
+		}
+		if _, dup := seenModel[m]; dup {
+			return fmt.Errorf("relay.model_allowlist has a duplicate entry %q", m)
+		}
+		seenModel[m] = struct{}{}
 	}
 	if s.Rules.UsageSnapshotInterval.Std() < time.Second || s.Rules.UsageSnapshotInterval.Std() > time.Hour {
 		return errors.New("rules.usage_snapshot_interval must be between 1s and 1h")
@@ -297,6 +313,7 @@ func settingTargets(s *Settings) map[string]any {
 		"relay.non_stream_timeout":          &s.Relay.NonStreamTimeout,
 		"relay.stream_idle_timeout":         &s.Relay.StreamIdleTimeout,
 		"relay.max_request_body_bytes":      &s.Relay.MaxRequestBodyBytes,
+		"relay.model_allowlist":             &s.Relay.ModelAllowlist,
 		"rules.usage_snapshot_interval":     &s.Rules.UsageSnapshotInterval,
 		"rules.usage_snapshot_stale_after":  &s.Rules.UsageSnapshotStaleAfter,
 		"channel.health_window":             &s.Channel.HealthWindow,
