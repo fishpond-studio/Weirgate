@@ -15,7 +15,7 @@ RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine AS builder
 # Pinned to the CI patch level (govulncheck stdlib fixes); go.mod requires >= 1.26.10.
 ARG TARGETOS
 ARG TARGETARCH
