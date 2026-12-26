@@ -283,11 +283,13 @@ WEIRGATE_ENCRYPTION_KEY_PREVIOUS=<old-hex>
 # 2. 把所有存量密文改写到新密钥。幂等,可重复跑。
 /weirgate -reencrypt-secrets
 
-# 3. 确认日志 summary 里 failed=0(rotated + already_current + changed_during
-#    等于 total)后,移除 PREVIOUS 再重启。
+# 3. 命令退出码为 0(且 summary 中 failed=0、unrotated_after_scan=0)后,
+#    移除 PREVIOUS 再重启。
 ```
 
-第 1 步后旧密文靠 PREVIOUS 兜底仍能解密,所以网关照常服务;第 3 步之后旧密钥彻底失效。若第 2 步退出码非零,说明有行解不开(日志里带 `id`)——把对应的旧密钥也加进 PREVIOUS 后重跑;**在 failed 归零前不要移除 PREVIOUS**。`changed_during` 是轮换期间管理员改过的行,按当前密钥写入,无需处理。
+第 1 步后旧密文靠 PREVIOUS 兜底仍能解密,所以网关照常服务;第 3 步之后旧密钥彻底失效。第 2 步结束时还会做一次全量复查,确认库里没有残留旧密钥加密的密文。**只有退出码为 0 才能移除 PREVIOUS**;若退出码非零(有解不开的行、持续并发写入未收敛,或复查发现残留旧密文),先重跑 `-reencrypt-secrets`;若仍有个别行解不开(日志里带 `id`),把对应的旧密钥也加进 PREVIOUS 后再跑。
+
+`changed_during` 指轮换期间发生过并发修改的行:命令会重读最新密文确认它已用当前密钥加密(若是旧密钥加密的旧副本写入,会重试改写),只有确认已是当前密钥密文才会计入该项。若多实例滚动重启中仍有旧实例用旧密钥写库,命令会以非零退出并提示保留 PREVIOUS——等所有实例重启为新密钥后重跑即可,不要在失败状态下移除 PREVIOUS。
 
 ### 连接池
 

@@ -145,22 +145,35 @@ func TestQuotaRecorder_MirrorsSpendAndForwards(t *testing.T) {
 	q := &fakeQuotaWriter{}
 	r := NewQuotaRecorder(inner, q, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
-	r.Enqueue(relay.UsageRecord{TokenID: 7, PromptTokens: 100, CompletionTokens: 50})
-	r.Enqueue(relay.UsageRecord{TokenID: 7, PromptTokens: 0, CompletionTokens: 0}) // no usage
-	r.Enqueue(relay.UsageRecord{TokenID: 0, PromptTokens: 10})                     // system/unknown token
+	r.Enqueue(relay.UsageRecord{TokenID: 7, DailyTokenLimit: 1000, PromptTokens: 100, CompletionTokens: 50})
+	r.Enqueue(relay.UsageRecord{TokenID: 7, DailyTokenLimit: 1000, PromptTokens: 0, CompletionTokens: 0}) // no usage
+	r.Enqueue(relay.UsageRecord{TokenID: 0, DailyTokenLimit: 1000, PromptTokens: 10})                     // system/unknown token
+	r.Enqueue(relay.UsageRecord{TokenID: 8, DailyTokenLimit: 0, PromptTokens: 500})                       // unlimited token
 
-	assert.Len(t, inner.records, 3, "every record must still reach the wrapped recorder")
+	assert.Len(t, inner.records, 4, "every record must still reach the wrapped recorder")
 	// The quota write is queued to a worker, so poll instead of asserting
 	// immediately.
 	require.Eventually(t, func() bool {
 		q.mu.Lock()
 		defer q.mu.Unlock()
 		return len(q.adds) == 1
-	}, time.Second, 5*time.Millisecond, "only the request with real spend and a token id is counted")
+	}, time.Second, 5*time.Millisecond, "only limited tokens with real spend and a token id are counted")
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	assert.Equal(t, int64(7), q.adds[0].tokenID)
 	assert.Equal(t, int64(150), q.adds[0].tokens)
+}
+
+func TestCallerMeta_PropagatesDailyTokenLimit(t *testing.T) {
+	h := &AIHandler{}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req = req.WithContext(withTokenContext(req.Context(), &auth.TokenRecord{
+		TokenID: 9, DailyTokenLimit: 5000,
+	}))
+
+	meta := h.callerMeta(req)
+	assert.Equal(t, int64(9), meta.TokenID)
+	assert.Equal(t, int64(5000), meta.DailyTokenLimit, "limit must flow into UsageRecord so unlimited tokens skip Redis")
 }
 
 func TestQuotaRecorder_WriteErrorDoesNotDropRecord(t *testing.T) {
@@ -168,7 +181,7 @@ func TestQuotaRecorder_WriteErrorDoesNotDropRecord(t *testing.T) {
 	q := &fakeQuotaWriter{err: errors.New("redis down")}
 	r := NewQuotaRecorder(inner, q, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
-	r.Enqueue(relay.UsageRecord{TokenID: 7, PromptTokens: 10})
+	r.Enqueue(relay.UsageRecord{TokenID: 7, DailyTokenLimit: 100, PromptTokens: 10})
 
 	assert.Len(t, inner.records, 1, "accounting must not depend on the budget store")
 }

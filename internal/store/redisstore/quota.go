@@ -73,9 +73,9 @@ func (q *DailyQuota) Exhausted(ctx context.Context, tokenID int64, limit int64) 
 	return remaining <= 0, nil
 }
 
-// Add records tokens spent by a request. It is a no-op for unlimited budgets
-// and when tokens <= 0 (a request that reported no usage should not grow the
-// counter). The TTL is set on the first write of the day and covers the rest
+// Add records tokens spent by a request. Callers skip unlimited budgets
+// (limit <= 0) before calling Add; Add itself is a no-op when tokens <= 0 (a
+// request that reported no usage should not grow the counter). The TTL is set on the first write of the day and covers the rest
 // of the day plus one day of slack, so a late request cannot expire a counter
 // that is still in use.
 func (q *DailyQuota) Add(ctx context.Context, tokenID int64, tokens int64) error {

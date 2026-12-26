@@ -193,3 +193,43 @@ func TestUpdateEncryptedSecret_CompareAndSwap(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "sk-NEW-upstream-key", plain, "the admin's newer key must survive")
 }
+
+func TestFindEncryptedSecret(t *testing.T) {
+	db := newTestSchema(t)
+	store := NewStore(db)
+	ctx := context.Background()
+
+	cipher, err := cryptox.NewCipher(testKeyBytes(0x44))
+	require.NoError(t, err)
+	admin := seedManagedUser(t, store, "admin-find", auth.RoleAdmin, 1)
+	blob, err := cipher.Encrypt("sk-secret")
+	require.NoError(t, err)
+	_, err = store.CreateChannel(ctx, channel.CreateParams{
+		OwnerID: admin.ID, Name: "find-me", Type: "openai", BaseURL: "https://api.example.com/v1",
+		Keys:   []channel.KeyChange{{KeyEncrypted: blob, Weight: 1}},
+		Models: []string{"m"}, Status: channel.StatusEnabled,
+		Audit: channel.AuditEntry{ActorUserID: admin.ID, Action: "channel.create"},
+	})
+	require.NoError(t, err)
+
+	secrets, err := store.AllEncryptedSecrets(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, secrets)
+	target := secrets[0]
+
+	got, found, err := store.FindEncryptedSecret(ctx, target)
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Equal(t, blob, got)
+
+	// A row id that does not exist reports found=false rather than an error.
+	_, found, err = store.FindEncryptedSecret(ctx, EncryptedSecret{
+		Table: target.Table, Column: target.Column, ID: target.ID + 999999,
+	})
+	require.NoError(t, err)
+	assert.False(t, found)
+
+	// Unknown targets are refused by the allow-list.
+	_, _, err = store.FindEncryptedSecret(ctx, EncryptedSecret{Table: "users", Column: "email", ID: 1})
+	require.Error(t, err)
+}

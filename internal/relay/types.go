@@ -30,21 +30,22 @@ const (
 
 // RequestContext holds the immutable input constructed once per inbound request.
 type RequestContext struct {
-	RequestID      string
-	EntryProtocol  EntryProtocol
-	Capability     Capability
-	RawBody        []byte
-	Parsed         any // *dto.ChatRequest | *dto.EmbeddingRequest | *dto.ClaudeRequest
-	CanonChat      *canon.ChatRequest
-	CanonEmbed     *canon.EmbeddingRequest
-	RequestedModel string
-	Model          string // resolved public model in abilities
-	IsStream       bool
-	IsTest         bool // true for POST /api/channels/{id}/test
-	UserID         int64
-	TokenID        int64
-	ClientIP       string
-	StartedAt      time.Time
+	RequestID       string
+	EntryProtocol   EntryProtocol
+	Capability      Capability
+	RawBody         []byte
+	Parsed          any // *dto.ChatRequest | *dto.EmbeddingRequest | *dto.ClaudeRequest
+	CanonChat       *canon.ChatRequest
+	CanonEmbed      *canon.EmbeddingRequest
+	RequestedModel  string
+	Model           string // resolved public model in abilities
+	IsStream        bool
+	IsTest          bool // true for POST /api/channels/{id}/test
+	UserID          int64
+	TokenID         int64
+	DailyTokenLimit int64
+	ClientIP        string
+	StartedAt       time.Time
 }
 
 // AttemptState holds mutable state for a single upstream attempt.
@@ -82,6 +83,7 @@ type UsageRecord struct {
 	RequestID        string
 	UserID           int64
 	TokenID          int64
+	DailyTokenLimit  int64 // daily budget at request time; quota-only, not stored in usage_logs
 	ChannelID        int64
 	EntryProtocol    string
 	Kind             string

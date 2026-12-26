@@ -191,6 +191,20 @@ func writeSSEKeepalive(w http.ResponseWriter) error {
 	return nil
 }
 
+// writeSSEKeepaliveLine is for the passthrough path, which writes upstream
+// lines as they arrive and can therefore pause mid-event (after an `event:`
+// line or between multi-line `data:` fields). A bare comment line with a single
+// newline is processed and ignored as soon as the line ends: unlike
+// ": ping\n\n", its newline never completes a blank line that would dispatch
+// and reset the half-built SSE event on the client.
+func writeSSEKeepaliveLine(w http.ResponseWriter) error {
+	if _, err := io.WriteString(w, ": ping\n"); err != nil {
+		return err
+	}
+	flushWriter(w)
+	return nil
+}
+
 // estimateStreamTokens provides a conservative non-zero fallback token count
 // when a stream terminates (e.g. client_gone or incomplete) before the upstream
 // emits its final usage block.
@@ -310,7 +324,6 @@ func relayCanonStream(
 				return resolveStreamUsage(observedUsage, snap.ChunksReceived)
 			}
 			resetTimer(idleTimer, idleTimeout)
-			resetTimer(keepalive, sseKeepaliveInterval)
 			recordUsage(evt.Usage)
 
 			payload, terminal, err := renderer.Render(evt)
@@ -323,6 +336,10 @@ func relayCanonStream(
 					return resolveStreamUsage(observedUsage, snap.ChunksReceived)
 				}
 				flushWriter(w)
+				// Keepalive measures silence towards the downstream client,
+				// not upstream activity: thinking deltas or pings that render
+				// to zero bytes for this client must not postpone it.
+				resetTimer(keepalive, sseKeepaliveInterval)
 				if !terminal && evt.Type != canon.EventPing && evt.Type != canon.EventError {
 					status.RecordChunk(n, time.Now())
 				}
@@ -409,6 +426,7 @@ func relayPassthroughStream(
 
 	var observedUsage *canon.Usage
 	var currentEvent string
+	var midEvent bool
 
 	for {
 		select {
@@ -425,9 +443,17 @@ func relayPassthroughStream(
 			return resolveStreamUsage(observedUsage, snap.ChunksReceived)
 
 		case <-keepalive.C:
-			// Same rule as relayCanonStream: a comment frame keeps the
-			// downstream alive without counting as upstream progress.
-			if wErr := writeSSEKeepalive(w); wErr != nil {
+			// Same rule as relayCanonStream: a comment keeps the downstream
+			// alive without counting as upstream progress. Between events a
+			// standard blank-line frame is emitted; mid-event only a bare
+			// comment line so the half-built SSE event is never terminated.
+			var wErr error
+			if midEvent {
+				wErr = writeSSEKeepaliveLine(w)
+			} else {
+				wErr = writeSSEKeepalive(w)
+			}
+			if wErr != nil {
 				status.MarkClientGone()
 				cancelUpstream()
 				snap := status.Snapshot()
@@ -496,6 +522,7 @@ func relayPassthroughStream(
 						return resolveStreamUsage(observedUsage, snap.ChunksReceived)
 					}
 					flushWriter(w)
+					midEvent = true
 					status.RecordChunk(n, time.Now())
 					continue
 				}
@@ -506,6 +533,7 @@ func relayPassthroughStream(
 					snap := status.Snapshot()
 					return resolveStreamUsage(observedUsage, snap.ChunksReceived)
 				}
+				midEvent = line != ""
 				if line == "" {
 					flushWriter(w)
 				}
@@ -570,6 +598,7 @@ func relayPassthroughStream(
 						snap := status.Snapshot()
 						return resolveStreamUsage(observedUsage, snap.ChunksReceived)
 					}
+					midEvent = true
 					if currentEvent != "ping" {
 						status.RecordChunk(n, time.Now())
 					}
@@ -584,6 +613,7 @@ func relayPassthroughStream(
 					snap := status.Snapshot()
 					return resolveStreamUsage(observedUsage, snap.ChunksReceived)
 				}
+				midEvent = line != ""
 				if line == "" {
 					flushWriter(w)
 				}

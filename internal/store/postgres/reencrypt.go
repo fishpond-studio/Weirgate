@@ -78,6 +78,29 @@ func appendBlobs(ctx context.Context, rows *sql.Rows, out []EncryptedSecret, tab
 	return out, nil
 }
 
+// FindEncryptedSecret re-reads one ciphertext value by row id. found is false
+// when the row was deleted or its secret was cleared (NULL/empty).
+//
+// The rotation command uses this after a compare-and-swap miss to inspect what
+// is actually stored now: a concurrent writer may have sealed the new value
+// under an older key, so a CAS miss alone never proves a row is already
+// rotated.
+func (s *Store) FindEncryptedSecret(ctx context.Context, sec EncryptedSecret) (blob []byte, found bool, err error) {
+	if !allowedSecretTarget(sec.Table, sec.Column) {
+		return nil, false, fmt.Errorf("refusing to read unknown secret column %s.%s", sec.Table, sec.Column)
+	}
+	q := fmt.Sprintf(`SELECT %s FROM %s WHERE id = $1 AND %s IS NOT NULL AND length(%s) > 0`,
+		sec.Column, sec.Table, sec.Column, sec.Column)
+	err = s.db.QueryRowContext(ctx, q, sec.ID).Scan(&blob)
+	if err == sql.ErrNoRows {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("read %s.%s id %d: %w", sec.Table, sec.Column, sec.ID, err)
+	}
+	return blob, true, nil
+}
+
 // UpdateEncryptedSecret writes one rotated blob back, but only if the row
 // still holds the blob that was read (compare-and-swap on the column itself).
 //
@@ -85,9 +108,9 @@ func appendBlobs(ctx context.Context, rows *sql.Rows, out []EncryptedSecret, tab
 // would silently revert that edit: the sweep read the old ciphertext, the
 // admin wrote a new key re-encrypted under the current key, and the sweep then
 // overwrites it with the old value. The boolean reports whether the row was
-// still the one read: false means it changed in the meantime and was left
-// alone — it is already encrypted under whatever key the writer used, so no
-// rotation is needed for it.
+// still the one read: false means it changed (or was deleted) in the meantime
+// and was left alone. Callers must re-read on false rather than assume which
+// key the concurrent writer used.
 //
 // table and column are checked against the same allow-list AllEncryptedSecrets
 // uses, so the interpolated statement can only ever name a known ciphertext

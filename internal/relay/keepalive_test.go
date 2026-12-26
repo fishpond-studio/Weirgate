@@ -2,6 +2,7 @@ package relay
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -155,7 +156,110 @@ func TestWriteSSEKeepalive_IsCommentFrame(t *testing.T) {
 	assert.True(t, strings.HasPrefix(w.body(), ":"))
 }
 
+// TestRelayCanonStream_KeepaliveTracksDownstreamWrites verifies that upstream
+// events rendering to zero downstream bytes (e.g. thinking deltas converted to
+// an OpenAI Chat stream) do not reset the downstream keepalive timer.
+func TestRelayCanonStream_KeepaliveTracksDownstreamWrites(t *testing.T) {
+	shortKeepalive(t, 15*time.Millisecond)
+
+	events := make(chan canon.StreamEvent)
+	go func() {
+		defer close(events)
+		for i := 0; i < 40; i++ {
+			events <- canon.StreamEvent{Type: canon.EventThinkingDelta}
+			time.Sleep(3 * time.Millisecond)
+		}
+	}()
+
+	w := newKeepaliveRecorder()
+	relayCanonStream(
+		context.Background(), func() {}, w, events,
+		thinkingDropRenderer{}, NewStreamStatus(true),
+		2*time.Second, 1, 1,
+	)
+
+	assert.Contains(t, w.body(), ": ping",
+		"upstream thinking traffic that writes nothing downstream must still allow keepalives")
+	assert.NotContains(t, w.body(), "data: {",
+		"thinking deltas were expected to render to no payload")
+}
+
+// TestRelayPassthroughStream_KeepaliveDoesNotSplitEvent simulates an upstream
+// that flushes `event:` and pauses past the keepalive interval before sending
+// `data:`. The injected comment must not terminate or reset the half-built SSE
+// event on the client.
+func TestRelayPassthroughStream_KeepaliveDoesNotSplitEvent(t *testing.T) {
+	shortKeepalive(t, 15*time.Millisecond)
+
+	pr, pw := io.Pipe()
+	defer func() { _ = pr.Close() }()
+	go func() {
+		_, _ = io.WriteString(pw, "event: content_block_delta\n")
+		time.Sleep(70 * time.Millisecond)
+		_, _ = io.WriteString(pw, "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hi\"}}\n\n")
+		_ = pw.Close()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := newKeepaliveRecorder()
+	relayPassthroughStream(
+		ctx, ctx, cancel, w, EntryAnthropic, pr,
+		NewStreamStatus(true), 2*time.Second, 1, 1,
+	)
+
+	dispatched := parseSSEEvents(t, w.body())
+	require.Len(t, dispatched, 1, "expected exactly one intact SSE event, got body:\n%s", w.body())
+	assert.Equal(t, "content_block_delta", dispatched[0].event,
+		"keepalive must not clear the pending SSE event name")
+	assert.Contains(t, dispatched[0].data, `"hi"`)
+}
+
+type sseEventFrame struct{ event, data string }
+
+// parseSSEEvents applies the SSE spec's line-by-line processing to assert on
+// what a conforming client parser actually dispatches.
+func parseSSEEvents(t *testing.T, body string) []sseEventFrame {
+	t.Helper()
+	var (
+		out       []sseEventFrame
+		eventType string
+		dataLines []string
+	)
+	for _, raw := range strings.Split(body, "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		if line == "" {
+			if len(dataLines) > 0 {
+				out = append(out, sseEventFrame{event: eventType, data: strings.Join(dataLines, "\n")})
+			}
+			eventType, dataLines = "", nil
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		field, value, _ := strings.Cut(line, ":")
+		value = strings.TrimPrefix(value, " ")
+		switch field {
+		case "event":
+			eventType = value
+		case "data":
+			dataLines = append(dataLines, value)
+		}
+	}
+	return out
+}
+
 // --- minimal fakes ---------------------------------------------------------
+
+type thinkingDropRenderer struct{}
+
+func (thinkingDropRenderer) Render(evt canon.StreamEvent) ([]byte, bool, error) {
+	if evt.Type == canon.EventThinkingDelta {
+		return nil, false, nil
+	}
+	return []byte("data: {}\n\n"), false, nil
+}
 
 // stubRenderer renders each event as a fixed data line so relayCanonStream has
 // something to write when a test does emit an event.

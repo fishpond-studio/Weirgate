@@ -58,6 +58,7 @@ func (h *AIHandler) callerMeta(r *http.Request) relay.CallerMeta {
 	if tok, ok := TokenFrom(r.Context()); ok {
 		meta.UserID = tok.UserID
 		meta.TokenID = tok.TokenID
+		meta.DailyTokenLimit = tok.DailyTokenLimit
 	}
 	return meta
 }

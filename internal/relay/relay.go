@@ -34,10 +34,11 @@ var prngSeedCounter atomic.Uint64
 // CallerMeta carries identity and request metadata supplied by the HTTP layer
 // so relay does not import auth or httpapi.
 type CallerMeta struct {
-	RequestID string
-	UserID    int64
-	TokenID   int64
-	ClientIP  string
+	RequestID       string
+	UserID          int64
+	TokenID         int64
+	DailyTokenLimit int64
+	ClientIP        string
 }
 
 // Config wires dependencies into Relay.
@@ -276,18 +277,19 @@ func (r *Relay) ServeOpenAIChat(w http.ResponseWriter, req *http.Request, meta C
 	}
 
 	reqCtx := &RequestContext{
-		RequestID:      meta.RequestID,
-		EntryProtocol:  EntryOpenAI,
-		Capability:     CapabilityChat,
-		RawBody:        raw,
-		Parsed:         parsed,
-		CanonChat:      canonReq,
-		RequestedModel: canonReq.Model,
-		IsStream:       canonReq.Stream,
-		UserID:         meta.UserID,
-		TokenID:        meta.TokenID,
-		ClientIP:       meta.ClientIP,
-		StartedAt:      time.Now(),
+		RequestID:       meta.RequestID,
+		EntryProtocol:   EntryOpenAI,
+		Capability:      CapabilityChat,
+		RawBody:         raw,
+		Parsed:          parsed,
+		CanonChat:       canonReq,
+		RequestedModel:  canonReq.Model,
+		IsStream:        canonReq.Stream,
+		UserID:          meta.UserID,
+		TokenID:         meta.TokenID,
+		DailyTokenLimit: meta.DailyTokenLimit,
+		ClientIP:        meta.ClientIP,
+		StartedAt:       time.Now(),
 	}
 	r.dispatch(req.Context(), w, reqCtx, opts)
 }
@@ -324,18 +326,19 @@ func (r *Relay) ServeClaudeMessages(w http.ResponseWriter, req *http.Request, me
 	}
 
 	reqCtx := &RequestContext{
-		RequestID:      meta.RequestID,
-		EntryProtocol:  EntryAnthropic,
-		Capability:     CapabilityChat,
-		RawBody:        raw,
-		Parsed:         parsed,
-		CanonChat:      canonReq,
-		RequestedModel: canonReq.Model,
-		IsStream:       canonReq.Stream,
-		UserID:         meta.UserID,
-		TokenID:        meta.TokenID,
-		ClientIP:       meta.ClientIP,
-		StartedAt:      time.Now(),
+		RequestID:       meta.RequestID,
+		EntryProtocol:   EntryAnthropic,
+		Capability:      CapabilityChat,
+		RawBody:         raw,
+		Parsed:          parsed,
+		CanonChat:       canonReq,
+		RequestedModel:  canonReq.Model,
+		IsStream:        canonReq.Stream,
+		UserID:          meta.UserID,
+		TokenID:         meta.TokenID,
+		DailyTokenLimit: meta.DailyTokenLimit,
+		ClientIP:        meta.ClientIP,
+		StartedAt:       time.Now(),
 	}
 	r.dispatch(req.Context(), w, reqCtx, opts)
 }
@@ -377,18 +380,19 @@ func (r *Relay) ServeOpenAIResponses(w http.ResponseWriter, req *http.Request, m
 	}
 
 	reqCtx := &RequestContext{
-		RequestID:      meta.RequestID,
-		EntryProtocol:  EntryOpenAIResponses,
-		Capability:     CapabilityChat,
-		RawBody:        raw,
-		Parsed:         parsed,
-		CanonChat:      canonReq,
-		RequestedModel: canonReq.Model,
-		IsStream:       canonReq.Stream,
-		UserID:         meta.UserID,
-		TokenID:        meta.TokenID,
-		ClientIP:       meta.ClientIP,
-		StartedAt:      time.Now(),
+		RequestID:       meta.RequestID,
+		EntryProtocol:   EntryOpenAIResponses,
+		Capability:      CapabilityChat,
+		RawBody:         raw,
+		Parsed:          parsed,
+		CanonChat:       canonReq,
+		RequestedModel:  canonReq.Model,
+		IsStream:        canonReq.Stream,
+		UserID:          meta.UserID,
+		TokenID:         meta.TokenID,
+		DailyTokenLimit: meta.DailyTokenLimit,
+		ClientIP:        meta.ClientIP,
+		StartedAt:       time.Now(),
 	}
 	r.dispatch(req.Context(), w, reqCtx, opts)
 }
@@ -425,18 +429,19 @@ func (r *Relay) ServeOpenAIEmbeddings(w http.ResponseWriter, req *http.Request, 
 	}
 
 	reqCtx := &RequestContext{
-		RequestID:      meta.RequestID,
-		EntryProtocol:  EntryOpenAI,
-		Capability:     CapabilityEmbeddings,
-		RawBody:        raw,
-		Parsed:         parsed,
-		CanonEmbed:     canonEmb,
-		RequestedModel: canonEmb.Model,
-		IsStream:       false,
-		UserID:         meta.UserID,
-		TokenID:        meta.TokenID,
-		ClientIP:       meta.ClientIP,
-		StartedAt:      time.Now(),
+		RequestID:       meta.RequestID,
+		EntryProtocol:   EntryOpenAI,
+		Capability:      CapabilityEmbeddings,
+		RawBody:         raw,
+		Parsed:          parsed,
+		CanonEmbed:      canonEmb,
+		RequestedModel:  canonEmb.Model,
+		IsStream:        false,
+		UserID:          meta.UserID,
+		TokenID:         meta.TokenID,
+		DailyTokenLimit: meta.DailyTokenLimit,
+		ClientIP:        meta.ClientIP,
+		StartedAt:       time.Now(),
 	}
 	r.dispatch(req.Context(), w, reqCtx, opts)
 }
@@ -885,6 +890,7 @@ func (r *Relay) recordUsage(
 		RequestID:        reqCtx.RequestID,
 		UserID:           reqCtx.UserID,
 		TokenID:          reqCtx.TokenID,
+		DailyTokenLimit:  reqCtx.DailyTokenLimit,
 		ChannelID:        attempt.Channel.ID,
 		EntryProtocol:    string(reqCtx.EntryProtocol),
 		Kind:             string(reqCtx.Capability),

@@ -72,7 +72,10 @@ func NewQuotaRecorder(inner relay.UsageRecorder, q DailyQuotaWriter, logger *slo
 
 func (r *quotaRecorder) Enqueue(rec relay.UsageRecord) {
 	r.inner.Enqueue(rec)
-	if rec.TokenID <= 0 {
+	// Unlimited tokens never query the counter at admission, so mirroring
+	// their spend would only burn Redis writes and crowd out tokens that do
+	// have a daily budget on the shared single-worker queue.
+	if rec.TokenID <= 0 || rec.DailyTokenLimit <= 0 {
 		return
 	}
 	spent := int64(rec.PromptTokens + rec.CompletionTokens)

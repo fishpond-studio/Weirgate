@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react"
+import { useLocation } from "react-router-dom"
 
 import { Button } from "@/components/ui/Button"
 
@@ -57,4 +58,17 @@ export class ErrorBoundary extends Component<Props, State> {
       </div>
     )
   }
+}
+
+// RouteErrorBoundary keys the boundary by pathname so sibling routes rendered
+// at the same tree position remount a fresh boundary instead of inheriting the
+// previous page's error state. Without the key, navigating away from a crashed
+// page kept showing its fallback because React reconciles same-type elements.
+export function RouteErrorBoundary({ children, title }: Props) {
+  const { pathname } = useLocation()
+  return (
+    <ErrorBoundary key={pathname} title={title}>
+      {children}
+    </ErrorBoundary>
+  )
 }
