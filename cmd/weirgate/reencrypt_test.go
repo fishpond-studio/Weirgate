@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"strconv"
 	"testing"
@@ -62,7 +63,7 @@ func (s *fakeSecretStore) UpdateEncryptedSecret(_ context.Context, sec postgres.
 	}
 	k := keyOf(sec)
 	cur, ok := s.rows[k]
-	if !ok || string(cur) != string(sec.Blob) {
+	if !ok || !bytes.Equal(cur, sec.Blob) {
 		return false, nil
 	}
 	s.rows[k] = rotated
