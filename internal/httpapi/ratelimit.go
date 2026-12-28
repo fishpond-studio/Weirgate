@@ -198,24 +198,45 @@ func RateLimitLogin(limiter RateLimiter, cfg RateLimitConfig, trustedProxy bool)
 // were supplied by the caller and cannot be trusted — reading the leftmost (as
 // before) let a client prepend an arbitrary value and evade the per-IP login
 // rate limit or forge the IP recorded in usage and audit rows.
+//
+// Only a valid IP is returned. A malformed X-Forwarded-For entry (an empty
+// rightmost field, a comma, a hostname, junk) falls through to RemoteAddr
+// instead of being passed on: audit_logs.ip is an INET column, so a bad value
+// would fail the whole insert and turn an admin action into a 500. Falling
+// back never widens trust — a trusted proxy always sets RemoteAddr to its own
+// address, so the value is at worst the proxy, never attacker-supplied.
 func clientIP(r *http.Request, trustedProxy bool) string {
 	if trustedProxy {
 		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
+			// Rightmost entry, the one the trusted proxy appended.
+			candidate := fwd
 			if i := strings.LastIndexByte(fwd, ','); i >= 0 {
-				if ip := trimSpace(fwd[i+1:]); ip != "" {
-					return ip
-				}
+				candidate = fwd[i+1:]
 			}
-			if ip := trimSpace(fwd); ip != "" {
+			if ip := trimSpace(candidate); isIPLiteral(ip) {
 				return ip
 			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
-		return r.RemoteAddr
+		// RemoteAddr may be a bare IP (no port) in tests and some transports.
+		if isIPLiteral(r.RemoteAddr) {
+			return r.RemoteAddr
+		}
+		return ""
 	}
 	return host
+}
+
+// isIPLiteral reports whether s parses as an IP address accepted by
+// Postgres' INET type. IPv6 zone suffixes (fe80::1%en0) are rejected: the
+// database does not accept them and they are link-local to the client anyway.
+func isIPLiteral(s string) bool {
+	if s == "" || strings.ContainsAny(s, "%,") {
+		return false
+	}
+	return net.ParseIP(s) != nil
 }
 
 func trimSpace(s string) string {

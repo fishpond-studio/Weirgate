@@ -30,7 +30,12 @@ type Env struct {
 	RedisDB   int
 
 	EncryptionKey []byte
-	SessionSecret []byte
+	// EncryptionKeyPrevious holds retired keys accepted for decryption during
+	// a rotation. New writes always use EncryptionKey; these are only tried
+	// when it fails, so a blob encrypted under a retired key still opens.
+	// Drop the retired key after `weirgate -reencrypt-secrets` rewrites it.
+	EncryptionKeyPrevious [][]byte
+	SessionSecret         []byte
 
 	// OIDCIssuerURL is kept verbatim: go-oidc compares it byte for byte with
 	// the issuer in the discovery document, so a trailing slash on a
@@ -52,6 +57,12 @@ type Env struct {
 	// MetricsToken, when set, requires this bearer token on GET /metrics.
 	// Empty leaves the endpoint open (the compose stack binds it to loopback).
 	MetricsToken string
+
+	// DBMaxOpenConns / DBMaxIdleConns tune the Postgres pool. Zero takes the
+	// built-in default (25 / 10). A multi-instance deployment must divide the
+	// budget against Postgres' max_connections.
+	DBMaxOpenConns int
+	DBMaxIdleConns int
 }
 
 // LoadEnv reads and validates configuration from the process environment.
@@ -110,6 +121,11 @@ func loadEnv(get func(string) string) (*Env, error) {
 	if e.EncryptionKey, err = requiredHexKey(get, "WEIRGATE_ENCRYPTION_KEY"); err != nil {
 		return nil, err
 	}
+	// WEIRGATE_ENCRYPTION_KEY_PREVIOUS is a comma-separated list of retired
+	// keys kept decrypt-only during a rotation. Empty means no rotation.
+	if e.EncryptionKeyPrevious, err = previousHexKeys(get, "WEIRGATE_ENCRYPTION_KEY_PREVIOUS"); err != nil {
+		return nil, err
+	}
 	if e.SessionSecret, err = requiredHexKey(get, "WEIRGATE_SESSION_SECRET"); err != nil {
 		return nil, err
 	}
@@ -122,6 +138,15 @@ func loadEnv(get func(string) string) (*Env, error) {
 	}
 	if err := validateLogSettings(e.LogLevel, e.LogFormat); err != nil {
 		return nil, err
+	}
+	if e.DBMaxOpenConns, err = optionalPositiveInt(get, "WEIRGATE_DB_MAX_OPEN_CONNS"); err != nil {
+		return nil, err
+	}
+	if e.DBMaxIdleConns, err = optionalPositiveInt(get, "WEIRGATE_DB_MAX_IDLE_CONNS"); err != nil {
+		return nil, err
+	}
+	if e.DBMaxIdleConns > 0 && e.DBMaxOpenConns > 0 && e.DBMaxIdleConns > e.DBMaxOpenConns {
+		return nil, fmt.Errorf("WEIRGATE_DB_MAX_IDLE_CONNS must not exceed WEIRGATE_DB_MAX_OPEN_CONNS")
 	}
 
 	e.OIDCScopes = splitScopes(getOrDefault(get, "WEIRGATE_OIDC_SCOPES", "openid profile email"))
@@ -191,6 +216,20 @@ func validateLogSettings(level, format string) error {
 	return nil
 }
 
+// optionalPositiveInt reads an optional positive integer, returning 0 (meaning
+// "use the default") when the variable is empty.
+func optionalPositiveInt(get func(string) string, name string) (int, error) {
+	raw := strings.TrimSpace(get(name))
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer, got %q", name, raw)
+	}
+	return n, nil
+}
+
 func requiredHexKey(get func(string) string, name string) ([]byte, error) {
 	raw := strings.TrimSpace(get(name))
 	if raw == "" {
@@ -201,6 +240,29 @@ func requiredHexKey(get func(string) string, name string) ([]byte, error) {
 		return nil, fmt.Errorf("%s must be 64 hex characters (32 bytes): %w", name, err)
 	}
 	return key, nil
+}
+
+// previousHexKeys parses a comma-separated list of retired keys. A blank
+// entry is skipped rather than treated as malformed, so the variable can be
+// left empty and operators can trail a comma without a startup failure.
+func previousHexKeys(get func(string) string, name string) ([][]byte, error) {
+	raw := strings.TrimSpace(get(name))
+	if raw == "" {
+		return nil, nil
+	}
+	var keys [][]byte
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		key, err := cryptox.ParseHexKey(part)
+		if err != nil {
+			return nil, fmt.Errorf("%s entries must be 64 hex characters (32 bytes): %w", name, err)
+		}
+		keys = append(keys, key)
+	}
+	return keys, nil
 }
 
 func splitScopes(s string) []string {

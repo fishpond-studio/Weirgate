@@ -18,7 +18,11 @@ type fakePartitionStore struct {
 	dropped       []string
 	defaultCutoff time.Time
 	defaultCalls  int
+	hourlyCutoff  time.Time
+	hourlyCalls   int
+	hourlyDeleted int64
 	err           error
+	hourlyErr     error
 }
 
 func (f *fakePartitionStore) EnsureUsagePartitions(_ context.Context, now time.Time, months int) error {
@@ -37,6 +41,12 @@ func (f *fakePartitionStore) DeleteExpiredDefaultUsageLogs(_ context.Context, cu
 	return 0, f.err
 }
 
+func (f *fakePartitionStore) DeleteExpiredUsageHourly(_ context.Context, cutoff time.Time) (int64, error) {
+	f.hourlyCutoff = cutoff
+	f.hourlyCalls++
+	return f.hourlyDeleted, f.hourlyErr
+}
+
 func TestPartitionManager_EnsureAndCleanup(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
@@ -51,6 +61,9 @@ func TestPartitionManager_EnsureAndCleanup(t *testing.T) {
 	assert.Equal(t, now.AddDate(0, 0, -90), store.dropCutoff)
 	assert.Equal(t, now.AddDate(0, 0, -90), store.defaultCutoff, "DEFAULT partition rows must expire at the same cutoff")
 	assert.Equal(t, 1, store.defaultCalls)
+	assert.Equal(t, now.AddDate(0, 0, -90), store.hourlyCutoff,
+		"usage_hourly must use the same cutoff as usage_logs, or gap detection re-aggregates it")
+	assert.Equal(t, 1, store.hourlyCalls)
 
 	// Invalid retention falls back to 90 days instead of dropping everything.
 	m2 := NewPartitionManager(store, func() int { return 0 }, nil, func() time.Time { return now })
@@ -61,6 +74,25 @@ func TestPartitionManager_EnsureAndCleanup(t *testing.T) {
 	store.err = errors.New("pg down")
 	m.Ensure(context.Background())
 	m.Cleanup(context.Background())
+}
+
+// Cleanup must prune usage_hourly even though it is not partitioned, and a
+// failure there must not panic or skip the earlier steps silently.
+func TestPartitionManager_CleansUsageHourly(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
+	store := &fakePartitionStore{hourlyDeleted: 42}
+	m := NewPartitionManager(store, func() int { return 30 }, nil, func() time.Time { return now })
+
+	m.Cleanup(context.Background())
+
+	assert.Equal(t, 1, store.hourlyCalls)
+	assert.Equal(t, now.AddDate(0, 0, -30), store.hourlyCutoff)
+
+	// A failure in the hourly prune is logged and swallowed, like the others.
+	store.hourlyErr = errors.New("pg down")
+	m.Cleanup(context.Background())
+	assert.Equal(t, 2, store.hourlyCalls)
 }
 
 func TestPartitionManager_RunStopsOnCancel(t *testing.T) {

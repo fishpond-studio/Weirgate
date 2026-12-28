@@ -22,7 +22,7 @@ func seedAuditRows(t *testing.T, store *Store) (*auth.User, *auth.User) {
 
 	_, hash, err := cryptox.GenerateToken()
 	require.NoError(t, err)
-	_, err = store.CreateTokenWithAudit(ctx, user.ID, hash, "k", nil,
+	_, err = store.CreateTokenWithAudit(ctx, user.ID, hash, "k", nil, 0,
 		channel.AuditEntry{ActorUserID: admin.ID, Action: "token.create", IP: "127.0.0.1"})
 	require.NoError(t, err)
 

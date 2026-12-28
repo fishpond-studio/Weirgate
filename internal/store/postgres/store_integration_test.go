@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"io/fs"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,10 +44,22 @@ func TestMigrate_IsIdempotent(t *testing.T) {
 	// Running again must be a no-op.
 	require.NoError(t, Migrate(ctx, db, migrations.FS()))
 
+	// Count the embedded up-migrations rather than hard-coding a number, so
+	// adding a migration does not break this test.
+	entries, err := fs.ReadDir(migrations.FS(), ".")
+	require.NoError(t, err)
+	want := 0
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".up.sql") {
+			want++
+		}
+	}
+	require.NotZero(t, want)
+
 	var count int
 	require.NoError(t, db.QueryRowContext(ctx,
 		`SELECT count(*) FROM schema_migrations`).Scan(&count))
-	assert.Equal(t, 7, count, "only the seven up migrations should be recorded")
+	assert.Equal(t, want, count, "every up migration must be recorded exactly once")
 }
 
 func TestUpsertOIDCUser(t *testing.T) {

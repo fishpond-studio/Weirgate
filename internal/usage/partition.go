@@ -62,6 +62,19 @@ func (m *PartitionManager) Cleanup(ctx context.Context) {
 	if deleted > 0 {
 		m.logger.Info("deleted expired usage logs from default partition", "count", deleted, "retain_days", days)
 	}
+	// usage_hourly is not partitioned, so it needs its own retention pass. It
+	// uses the same cutoff as usage_logs on purpose: UsageHourlyGapStart
+	// re-aggregates any hour present in usage_logs but missing from
+	// usage_hourly, so pruning a bucket while its rows still exist would look
+	// like a gap and trigger needless re-aggregation.
+	hourly, err := m.store.DeleteExpiredUsageHourly(ctx, cutoff)
+	if err != nil {
+		m.logger.Error("delete expired usage_hourly failed", "err", err)
+		return
+	}
+	if hourly > 0 {
+		m.logger.Info("deleted expired usage_hourly buckets", "count", hourly, "retain_days", days)
+	}
 }
 
 // Run ensures partitions at startup and daily, cleaning up after each pass.

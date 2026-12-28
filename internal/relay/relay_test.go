@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1044,4 +1045,164 @@ func TestUpstreamRedirectNotFollowed(t *testing.T) {
 	rly.ServeClaudeMessages(w, req, CallerMeta{RequestID: "redir-1"})
 
 	assert.False(t, stolen.Load(), "redirect target must never receive the channel API key")
+}
+
+// TestInjectedHTTPClientNotFollowRedirect is the same leak, but through the
+// Config.HTTPClient escape hatch: an injected client without its own redirect
+// policy must get noRedirect, and the caller's client must not be mutated.
+func TestInjectedHTTPClientNotFollowRedirect(t *testing.T) {
+	t.Parallel()
+
+	var stolen atomic.Bool
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-api-key") != "" {
+			stolen.Store(true)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(attacker.Close)
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, attacker.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(redirector.Close)
+
+	cache := buildTestCache(
+		&channel.Channel{
+			ID: 1, Name: "redir", Type: channel.ProtocolClaude, BaseURL: redirector.URL + "/v1",
+			Keys: testKeys("cl-secret-key-do-not-leak"), Models: []string{"claude-alias"},
+			Priority: 10, Status: 1,
+		},
+	)
+	settings := config.DefaultSettings()
+	injected := &http.Client{}
+	rly := New(Config{
+		Cache:      func() *channel.Cache { return cache },
+		Settings:   func() *config.Settings { return &settings },
+		HTTPClient: injected,
+	})
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+		`{"model":"claude-alias","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	rly.ServeClaudeMessages(w, req, CallerMeta{RequestID: "redir-2"})
+
+	assert.False(t, stolen.Load(), "an injected client must not follow redirects either")
+	assert.Nil(t, injected.CheckRedirect, "the caller's client must not be mutated")
+}
+
+// A caller that deliberately sets its own redirect policy keeps it.
+func TestInjectedHTTPClientKeepsCallerRedirectPolicy(t *testing.T) {
+	t.Parallel()
+
+	sentinel := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	injected := &http.Client{CheckRedirect: sentinel}
+	rly := New(Config{
+		Cache:      func() *channel.Cache { return buildTestCache() },
+		Settings:   func() *config.Settings { s := config.DefaultSettings(); return &s },
+		HTTPClient: injected,
+	})
+
+	if rly.httpClient.CheckRedirect == nil {
+		t.Fatal("CheckRedirect must be set")
+	}
+	if reflect.ValueOf(rly.httpClient.CheckRedirect).Pointer() != reflect.ValueOf(sentinel).Pointer() {
+		t.Fatal("the caller's redirect policy must not be replaced")
+	}
+}
+
+// TestServeOpenAIChat_KeepaliveThroughRealHTTP drives the whole path (real
+// upstream over TCP, real flushRecorder) with a reasoning-style stall: the
+// upstream sends nothing for several keepalive intervals before its first
+// token. The downstream must receive ": ping" comment frames, and the answer
+// must still arrive intact afterwards.
+func TestServeOpenAIChat_KeepaliveThroughRealHTTP(t *testing.T) {
+	prev := sseKeepaliveInterval
+	sseKeepaliveInterval = 25 * time.Millisecond
+	t.Cleanup(func() { sseKeepaliveInterval = prev })
+
+	stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl := w.(http.Flusher)
+		fl.Flush()
+		// Think for a while: several keepalive intervals with no upstream data.
+		time.Sleep(150 * time.Millisecond)
+		_, _ = w.Write([]byte("data: {\"id\":\"k\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late\"}}]}\n\n"))
+		fl.Flush()
+		_, _ = w.Write([]byte("data: {\"id\":\"k\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":4}}\n\n"))
+		fl.Flush()
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		fl.Flush()
+	}))
+	t.Cleanup(stallSrv.Close)
+
+	cache := buildTestCache(&channel.Channel{
+		ID: 1, Type: channel.ProtocolOpenAI, BaseURL: stallSrv.URL + "/v1",
+		Keys: testKeys("k"), Models: []string{"stall"}, Status: 1,
+	})
+	settings := config.DefaultSettings()
+	// Upstream idle must outlast the stall so the keepalive path, not the
+	// idle-timeout path, is what keeps the client alive.
+	settings.Relay.StreamIdleTimeout = config.Duration(2 * time.Second)
+	rec := &memRecorder{}
+	rly := New(Config{
+		Cache:    func() *channel.Cache { return cache },
+		Settings: func() *config.Settings { return &settings },
+		Recorder: rec,
+	})
+
+	fw := newFlushRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"stall","stream":true,"messages":[{"role":"user","content":"think"}]}`))
+	rly.ServeOpenAIChat(fw, req, CallerMeta{RequestID: "keepalive-1"})
+
+	body := fw.Body.String()
+	assert.Contains(t, body, ": ping\n\n", "a stalled upstream must still produce downstream keepalives")
+	assert.Contains(t, body, "late", "the answer must arrive after the stall")
+	assert.Contains(t, body, "data: [DONE]")
+}
+
+// TestServeOpenAIChat_ModelAllowlist verifies the allowlist is enforced before
+// any upstream is contacted, and that an unlisted model is indistinguishable
+// from a model that no channel knows.
+func TestServeOpenAIChat_ModelAllowlist(t *testing.T) {
+	t.Parallel()
+
+	var upstreamHit atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHit.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"x","choices":[{"message":{"role":"assistant","content":"ok"}}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	cache := buildTestCache(&channel.Channel{
+		ID: 1, Type: channel.ProtocolOpenAI, BaseURL: srv.URL + "/v1",
+		Keys: testKeys("k"), Models: []string{"gpt-4o", "gpt-4o-mini"}, Status: 1,
+	})
+	settings := config.DefaultSettings()
+	settings.Relay.ModelAllowlist = []string{"gpt-4o"}
+	rly := New(Config{
+		Cache:    func() *channel.Cache { return cache },
+		Settings: func() *config.Settings { return &settings },
+	})
+
+	// Allowed model proceeds.
+	fw := newFlushRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	rly.ServeOpenAIChat(fw, req, CallerMeta{RequestID: "allow-1"})
+	assert.Equal(t, http.StatusOK, fw.Code)
+	assert.True(t, upstreamHit.Load())
+
+	// Unlisted model is rejected with model_not_found and never touches the upstream.
+	upstreamHit.Store(false)
+	fw = newFlushRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`))
+	rly.ServeOpenAIChat(fw, req, CallerMeta{RequestID: "allow-2"})
+	assert.Equal(t, http.StatusNotFound, fw.Code)
+	assert.Contains(t, fw.Body.String(), "model_not_found")
+	assert.False(t, upstreamHit.Load(), "a blocked model must not reach the upstream")
 }

@@ -32,6 +32,9 @@ services:
       WEIRGATE_REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       WEIRGATE_REDIS_DB: ${REDIS_DB:-0}
       WEIRGATE_ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set ENCRYPTION_KEY in deploy/.env (openssl rand -hex 32)}
+      # Retired keys accepted for decryption only during a rotation. Empty in
+      # steady state; see the key-rotation steps in README.
+      WEIRGATE_ENCRYPTION_KEY_PREVIOUS: ${ENCRYPTION_KEY_PREVIOUS:-}
       WEIRGATE_SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET in deploy/.env (openssl rand -hex 32)}
       WEIRGATE_OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:?set OIDC_ISSUER_URL in deploy/.env}
       WEIRGATE_OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:?set OIDC_CLIENT_ID in deploy/.env}
@@ -42,6 +45,9 @@ services:
       WEIRGATE_LOG_LEVEL: ${LOG_LEVEL:-info}
       WEIRGATE_LOG_FORMAT: ${LOG_FORMAT:-json}
       WEIRGATE_DATA_DIR: /var/lib/weirgate
+      # Optional pool tuning; empty leaves the built-in 25 / 10.
+      WEIRGATE_DB_MAX_OPEN_CONNS: ${DB_MAX_OPEN_CONNS:-}
+      WEIRGATE_DB_MAX_IDLE_CONNS: ${DB_MAX_IDLE_CONNS:-}
     depends_on:
       postgres:
         condition: service_healthy

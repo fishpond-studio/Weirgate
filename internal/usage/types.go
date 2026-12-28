@@ -223,6 +223,10 @@ type PartitionStore interface {
 	// DEFAULT partition, which whole-month drops never reach. It returns the
 	// number of rows deleted.
 	DeleteExpiredDefaultUsageLogs(ctx context.Context, cutoff time.Time) (int64, error)
+	// DeleteExpiredUsageHourly removes pre-aggregated buckets older than
+	// cutoff from usage_hourly, which is not partitioned and would otherwise
+	// grow forever. It returns the number of rows deleted.
+	DeleteExpiredUsageHourly(ctx context.Context, cutoff time.Time) (int64, error)
 }
 
 // HeatmapQuery describes a per-day usage aggregation for the heatmap view.

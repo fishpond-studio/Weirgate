@@ -57,6 +57,9 @@ type TokenRecord struct {
 	UserID    int64
 	ExpiresAt *time.Time
 	User      User
+	// DailyTokenLimit is the token's per-UTC-day token ceiling; 0 is
+	// unlimited. It is read on the hot path by the quota gate.
+	DailyTokenLimit int64
 }
 
 // TokenStore looks up token rows by hash.

@@ -117,6 +117,8 @@ Cookie: weirgate_session=<opaque-session-id>
 
 **透传原则**：上游返回结构化错误且状态码是 4xx 时，尽量原样透传上游 `error` 体，只补 `code` 字段。5xx 用网关自己的格式，避免泄露上游内部信息。上游错误可能来自与入口不同的协议，必须先转换成本文定义的格式。
 
+**重定向**：网关**不跟随**上游的 3xx 响应。渠道密钥通过自定义头（`x-api-key` / `x-goog-api-key`）传输，`net/http` 在跨主机重定向时不会剥离这些头，跟随跳转等于把密钥交给跳转目标。因此上游返回 3xx 时，网关按上游错误处理并原样返回状态码与响应体，不做跳转。依赖 30x 做负载均衡的上游因此会表现为「上游返回 3xx」，需在渠道 `base_url` 直接配置到最终地址。
+
 ---
 
 ## 2. OpenAI 兼容接口
@@ -213,6 +215,7 @@ data: [DONE]
 - 若上游中断，转发已完成的部分，然后关闭连接（**不补 `[DONE]`**）
 - 若客户端断开，立即停止转发并释放上游连接
 - 跨协议互转时，由网关按入口协议重新渲染事件序列，并遵守入口协议对应的流式结局约定
+- **空闲保活**：下游静默 15 秒未见可转发事件时，网关写入 SSE 注释帧 `: ping`（以冒号开头，按 SSE 规范由客户端解析器自动忽略）。推理模型在首 token 前可能长时间思考，保活帧用于避免 nginx 等中间层按默认 60 秒读超时断开连接。保活帧不是数据事件，不计入用量，也不重置上游空闲计时器——上游卡住时仍会在 `relay.stream_idle_timeout`（默认 60 秒，可配 10–600 秒）到期后中止。若该配置小于 15 秒，上游空闲中止会先于保活发生，这是运维的显式选择
 
 ### 2.2 POST /v1/embeddings
 
@@ -1038,11 +1041,14 @@ admin。返回当前 `abilities` 中启用的对外模型列表，供面板的�
 ```json
 {
   "name": "prod-key",
-  "expires_at": "2027-01-01T00:00:00Z"
+  "expires_at": "2027-01-01T00:00:00Z",
+  "daily_token_limit": 1000000
 }
 ```
 
 admin 可以额外传 `user_id` 为他人创建。
+
+`daily_token_limit` 可选,单位是 prompt+completion token 数,按 **UTC 日** 计,0 或省略表示不限。超限的 token 在其后当天的 `/v1/*` 请求返回 429 `rate_limited`。计数存 Redis,不是账本——usage_logs 仍是计费与审计的准绳。
 
 **响应**（唯一一次返回明文 key）
 
@@ -1053,12 +1059,23 @@ admin 可以额外传 `user_id` 为他人创建。
     "id": 1,
     "key": "sk-abcdef123456...",
     "name": "prod-key",
-    "expires_at": "2027-01-01T00:00:00Z"
+    "expires_at": "2027-01-01T00:00:00Z",
+    "daily_token_limit": 1000000
   }
 }
 ```
 
 **实现要点**：生成 32 字节随机串 → 拼成 `sk-` 前缀 → 计算 SHA-256 → 存哈希。明文只在响应中出现一次，**不落库、不写日志**。
+
+#### PATCH /api/tokens/:id
+
+本人或 admin。只改每日 token 上限,不改 key。
+
+```json
+{"daily_token_limit": 2000000}
+```
+
+`daily_token_limit` 必填,`>= 0`,0 表示不限。响应为更新后的 token 视图。
 
 #### DELETE /api/tokens/:id
 
@@ -1104,9 +1121,13 @@ GET /api/users?role=admin&status=1&page=1&page_size=50
 
 **校验**：key 必须在白名单内；value 按配置项类型校验；写入前校验，非法拒绝。写入后写 `audit_logs` 并立即重载配置快照（不等 30s）。
 
+**模型白名单**：`relay.model_allowlist`（字符串数组）非空时，网关只服务其中的模型名，其余模型的 `/v1/*` 请求在渠道选择前返回 `model_not_found`（与「模型不存在」不可区分，不泄露上游存在性）。空数组表示允许全部，这是默认值。匹配对的是解析后的**公开模型名**，因此渠道 `model_mapping` 暴露的别名照常可用。
+
 #### GET /api/notify-settings
 
 admin。返回 `notify_settings` 全部记录。
+
+> **当前状态：仅存储，不发送。** 本版本只提供通知配置的读写。`internal/notify` 尚未实现任何 Notifier（Telegram / 飞书 / 企微 / Slack 均无发送逻辑），规则引擎也没有通知事件出口，因此写入的配置不会产生任何推送，`enabled` 字段当前不驱动任何行为。发送能力将在后续版本接入。
 
 ```json
 {
@@ -1127,7 +1148,7 @@ admin。返回 `notify_settings` 全部记录。
 }
 ```
 
-`config` 只含非敏感配置；Bot Token / webhook secret 仍走环境变量。
+`config` 只含非敏感配置；Bot Token / webhook secret 仍走环境变量。由于发送能力尚未接入，本版本不会读取这些凭据，也不会校验 `config` 内部的字段语义（只校验它是 JSON object 且不超过 4 KiB）。
 
 #### PUT /api/notify-settings
 
@@ -1503,3 +1524,11 @@ X-RateLimit-Reset: 1762300030
 | 2026-12-03 | notify-settings 评审跟进：视图与文档补 `updated_by`（只读，从未写过为 `null`）；`config` 加 4KB 上限；审计取值清单登记 `notify_setting` 类型、`notify_setting.update` 动作与 `scene:channel` 复合 `object_id`；补记 `before` 的两种例外形态（首次创建为 `null`、并发创建竞态为 `{"concurrent_create":true}`） |
 | 2026-12-03 | notify-settings 第二轮评审跟进：审计 `before` / `after` 增列 `updated_by`（原先该赋值不进审计视图，为死代码），并写明不含 `id` / `updated_at` 的理由；`config` 上限澄清为「请求体原始字节」而非落库体积 |
 | 2026-12-03 | 更正：区分 `notify_settings.updated_by`（外键 `ON DELETE SET NULL`，用户删除后回落 `null`）与 `audit_logs.before/after` 的 JSONB 快照（无外键，历史 ID 原样保留、不级联匿名化） |
+| 2026-12-05 | 流式响应新增空闲保活：下游静默 15 秒写入 SSE 注释帧 `: ping`，防中间层默认 60 秒读超时断开；保活不计用量、不重置上游空闲计时器 |
+| 2026-12-05 | 明确转发链路不跟随上游 3xx：自定义密钥头（`x-api-key` / `x-goog-api-key`）在跨主机重定向时不会被 `net/http` 剥离，跟随跳转等于泄露渠道密钥；3xx 原样返回，依赖 30x 做负载均衡的上游需在 `base_url` 配到最终地址 |
+| 2026-12-05 | 标注 `GET/PUT /api/notify-settings` 当前仅存储不发送：Notifier 与规则引擎事件出口尚未接入，`enabled` 不驱动任何行为 |
+| 2026-12-05 | 客户端 IP 口径：`X-Forwarded-For` 仅采信最右一跳（直连代理追加），左侧条目视为调用方可控；非法值（空段、尾逗号、主机名、IPv6 zone）回落到 `RemoteAddr`，避免 `audit_logs.ip` 的 `INET` 转换失败导致管理操作 500。仅支持一层可信代理 |
+| 2026-12-05 | 新增 `PATCH /api/tokens/:id` 与 `POST /api/tokens` 的 `daily_token_limit`：按 UTC 日的每 token 用量上限，超限返回 429；计数存 Redis，`usage_logs` 仍是账本 |
+| 2026-12-05 | 新增 `relay.model_allowlist` 配置：非空时只服务列出的公开模型名，其余在渠道选择前返回 `model_not_found`；`GET /v1/models` 同样按白名单过滤，列表不会暴露被拒模型 |
+| 2026-12-05 | 新增 `WEIRGATE_ENCRYPTION_KEY_PREVIOUS` 与 `weirgate -reencrypt-secrets`：支持不停机加密密钥轮换，旧密文经 ring 兜底解密后改写为新密钥 |
+| 2026-12-05 | 用量明细页新增按当前过滤条件导出 CSV（全部分页，UTF-8 BOM，公式注入转义） |

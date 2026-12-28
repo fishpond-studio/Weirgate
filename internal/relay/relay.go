@@ -34,10 +34,11 @@ var prngSeedCounter atomic.Uint64
 // CallerMeta carries identity and request metadata supplied by the HTTP layer
 // so relay does not import auth or httpapi.
 type CallerMeta struct {
-	RequestID string
-	UserID    int64
-	TokenID   int64
-	ClientIP  string
+	RequestID       string
+	UserID          int64
+	TokenID         int64
+	DailyTokenLimit int64
+	ClientIP        string
 }
 
 // Config wires dependencies into Relay.
@@ -84,6 +85,11 @@ type runtimeOptions struct {
 	nonStreamTimeout       time.Duration
 	streamIdleTimeout      time.Duration
 	maxRequestBodyBytes    int64
+	// modelAllowlist, when non-empty, is the set of requestable model names.
+	// Membership is checked on the requested name resolved through model
+	// mappings, so an alias exposed in the allowlist works even when the
+	// public name differs from the upstream one.
+	modelAllowlist []string
 }
 
 // New constructs a Relay with sensible defaults for optional dependencies.
@@ -128,7 +134,17 @@ func New(cfg Config) *Relay {
 	}
 
 	if cfg.HTTPClient != nil {
-		r.httpClient = cfg.HTTPClient
+		// The upstream request carries channel credentials in custom headers
+		// (x-api-key / x-goog-api-key) that net/http does not strip on a
+		// cross-host redirect, so an injected client must not be allowed to
+		// follow one either. Clone rather than mutate the caller's client, and
+		// only fill CheckRedirect when the caller left it unset — a caller that
+		// set its own redirect policy keeps it.
+		injected := *cfg.HTTPClient
+		if injected.CheckRedirect == nil {
+			injected.CheckRedirect = noRedirect
+		}
+		r.httpClient = &injected
 	} else {
 		r.httpClient = &http.Client{
 			// Never follow redirects: the request carries channel credentials
@@ -176,6 +192,7 @@ func (r *Relay) options() runtimeOptions {
 		nonStreamTimeout:       nonStreamTimeout,
 		streamIdleTimeout:      s.Relay.StreamIdleTimeout.Std(),
 		maxRequestBodyBytes:    s.Relay.MaxRequestBodyBytes,
+		modelAllowlist:         s.Relay.ModelAllowlist,
 	}
 }
 
@@ -260,18 +277,19 @@ func (r *Relay) ServeOpenAIChat(w http.ResponseWriter, req *http.Request, meta C
 	}
 
 	reqCtx := &RequestContext{
-		RequestID:      meta.RequestID,
-		EntryProtocol:  EntryOpenAI,
-		Capability:     CapabilityChat,
-		RawBody:        raw,
-		Parsed:         parsed,
-		CanonChat:      canonReq,
-		RequestedModel: canonReq.Model,
-		IsStream:       canonReq.Stream,
-		UserID:         meta.UserID,
-		TokenID:        meta.TokenID,
-		ClientIP:       meta.ClientIP,
-		StartedAt:      time.Now(),
+		RequestID:       meta.RequestID,
+		EntryProtocol:   EntryOpenAI,
+		Capability:      CapabilityChat,
+		RawBody:         raw,
+		Parsed:          parsed,
+		CanonChat:       canonReq,
+		RequestedModel:  canonReq.Model,
+		IsStream:        canonReq.Stream,
+		UserID:          meta.UserID,
+		TokenID:         meta.TokenID,
+		DailyTokenLimit: meta.DailyTokenLimit,
+		ClientIP:        meta.ClientIP,
+		StartedAt:       time.Now(),
 	}
 	r.dispatch(req.Context(), w, reqCtx, opts)
 }
@@ -308,18 +326,19 @@ func (r *Relay) ServeClaudeMessages(w http.ResponseWriter, req *http.Request, me
 	}
 
 	reqCtx := &RequestContext{
-		RequestID:      meta.RequestID,
-		EntryProtocol:  EntryAnthropic,
-		Capability:     CapabilityChat,
-		RawBody:        raw,
-		Parsed:         parsed,
-		CanonChat:      canonReq,
-		RequestedModel: canonReq.Model,
-		IsStream:       canonReq.Stream,
-		UserID:         meta.UserID,
-		TokenID:        meta.TokenID,
-		ClientIP:       meta.ClientIP,
-		StartedAt:      time.Now(),
+		RequestID:       meta.RequestID,
+		EntryProtocol:   EntryAnthropic,
+		Capability:      CapabilityChat,
+		RawBody:         raw,
+		Parsed:          parsed,
+		CanonChat:       canonReq,
+		RequestedModel:  canonReq.Model,
+		IsStream:        canonReq.Stream,
+		UserID:          meta.UserID,
+		TokenID:         meta.TokenID,
+		DailyTokenLimit: meta.DailyTokenLimit,
+		ClientIP:        meta.ClientIP,
+		StartedAt:       time.Now(),
 	}
 	r.dispatch(req.Context(), w, reqCtx, opts)
 }
@@ -361,18 +380,19 @@ func (r *Relay) ServeOpenAIResponses(w http.ResponseWriter, req *http.Request, m
 	}
 
 	reqCtx := &RequestContext{
-		RequestID:      meta.RequestID,
-		EntryProtocol:  EntryOpenAIResponses,
-		Capability:     CapabilityChat,
-		RawBody:        raw,
-		Parsed:         parsed,
-		CanonChat:      canonReq,
-		RequestedModel: canonReq.Model,
-		IsStream:       canonReq.Stream,
-		UserID:         meta.UserID,
-		TokenID:        meta.TokenID,
-		ClientIP:       meta.ClientIP,
-		StartedAt:      time.Now(),
+		RequestID:       meta.RequestID,
+		EntryProtocol:   EntryOpenAIResponses,
+		Capability:      CapabilityChat,
+		RawBody:         raw,
+		Parsed:          parsed,
+		CanonChat:       canonReq,
+		RequestedModel:  canonReq.Model,
+		IsStream:        canonReq.Stream,
+		UserID:          meta.UserID,
+		TokenID:         meta.TokenID,
+		DailyTokenLimit: meta.DailyTokenLimit,
+		ClientIP:        meta.ClientIP,
+		StartedAt:       time.Now(),
 	}
 	r.dispatch(req.Context(), w, reqCtx, opts)
 }
@@ -409,18 +429,19 @@ func (r *Relay) ServeOpenAIEmbeddings(w http.ResponseWriter, req *http.Request, 
 	}
 
 	reqCtx := &RequestContext{
-		RequestID:      meta.RequestID,
-		EntryProtocol:  EntryOpenAI,
-		Capability:     CapabilityEmbeddings,
-		RawBody:        raw,
-		Parsed:         parsed,
-		CanonEmbed:     canonEmb,
-		RequestedModel: canonEmb.Model,
-		IsStream:       false,
-		UserID:         meta.UserID,
-		TokenID:        meta.TokenID,
-		ClientIP:       meta.ClientIP,
-		StartedAt:      time.Now(),
+		RequestID:       meta.RequestID,
+		EntryProtocol:   EntryOpenAI,
+		Capability:      CapabilityEmbeddings,
+		RawBody:         raw,
+		Parsed:          parsed,
+		CanonEmbed:      canonEmb,
+		RequestedModel:  canonEmb.Model,
+		IsStream:        false,
+		UserID:          meta.UserID,
+		TokenID:         meta.TokenID,
+		DailyTokenLimit: meta.DailyTokenLimit,
+		ClientIP:        meta.ClientIP,
+		StartedAt:       time.Now(),
 	}
 	r.dispatch(req.Context(), w, reqCtx, opts)
 }
@@ -465,6 +486,16 @@ func (r *Relay) dispatch(clientCtx context.Context, w http.ResponseWriter, reqCt
 	}
 	resolvedModel, ok := ResolveModel(cache, reqCtx.RequestedModel)
 	if !ok {
+		WriteProtocolError(w, reqCtx.EntryProtocol, &GatewayError{
+			Code:    "model_not_found",
+			Status:  http.StatusNotFound,
+			Message: fmt.Sprintf("model %q is not available", reqCtx.RequestedModel),
+		})
+		return
+	}
+	if !modelAllowed(opts.modelAllowlist, resolvedModel) {
+		// An allowlisted gateway must not reveal that the model exists
+		// upstream, so the response matches "unknown model" exactly.
 		WriteProtocolError(w, reqCtx.EntryProtocol, &GatewayError{
 			Code:    "model_not_found",
 			Status:  http.StatusNotFound,
@@ -859,6 +890,7 @@ func (r *Relay) recordUsage(
 		RequestID:        reqCtx.RequestID,
 		UserID:           reqCtx.UserID,
 		TokenID:          reqCtx.TokenID,
+		DailyTokenLimit:  reqCtx.DailyTokenLimit,
 		ChannelID:        attempt.Channel.ID,
 		EntryProtocol:    string(reqCtx.EntryProtocol),
 		Kind:             string(reqCtx.Capability),
@@ -962,4 +994,20 @@ func (r *Relay) TestChannel(ctx context.Context, ch *channel.Channel, publicMode
 		UpstreamModel: upstreamModel,
 		Error:         nil,
 	}
+}
+
+// modelAllowed reports whether model may be served. An empty allowlist allows
+// everything (the default). Membership is exact: aliases go through
+// ResolveModel first, so the allowlist names the public model a client asks
+// for rather than the upstream name it routes to.
+func modelAllowed(allowlist []string, model string) bool {
+	if len(allowlist) == 0 {
+		return true
+	}
+	for _, allowed := range allowlist {
+		if allowed == model {
+			return true
+		}
+	}
+	return false
 }

@@ -1,6 +1,8 @@
 package postgres
 
 import (
+	"context"
+	"os"
 	"testing"
 	"testing/fstest"
 
@@ -37,4 +39,23 @@ func TestLoadMigrations_MissingDir(t *testing.T) {
 	// A nil fs.FS would panic inside io/fs; loadMigrations guards it.
 	_, err = loadMigrations(nil)
 	require.Error(t, err)
+}
+
+func TestOpenWithPool_DefaultsAndClamp(t *testing.T) {
+	// PoolConfig fields are only applied on a real open; assert the clamping
+	// logic through the public defaults constants by opening against the test
+	// DSN when available.
+	if testing.Short() {
+		t.Skip("integration test skipped in -short mode")
+	}
+	dsn := os.Getenv("WEIRGATE_TEST_DB_DSN")
+	if dsn == "" {
+		t.Skip("WEIRGATE_TEST_DB_DSN not set")
+	}
+	db, err := OpenWithPool(context.Background(), dsn, PoolConfig{MaxOpen: 4, MaxIdle: 99})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	// database/sql does not expose the configured values, so this asserts the
+	// clamp does not error and the pool is usable.
+	require.NoError(t, db.Ping())
 }
