@@ -11,10 +11,18 @@ export function createToken(body: {
   name: string
   expires_at?: string
   user_id?: number
+  daily_token_limit?: number
 }): Promise<TokenCreated> {
   return apiFetch<TokenCreated>("/api/tokens", {
     method: "POST",
     body: JSON.stringify(body),
+  })
+}
+
+export function updateTokenDailyLimit(id: number, daily_token_limit: number): Promise<Token> {
+  return apiFetch<Token>(`/api/tokens/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ daily_token_limit }),
   })
 }
 

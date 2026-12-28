@@ -1,9 +1,10 @@
 import { useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Plus, Trash2 } from "lucide-react"
+import { Pencil, Plus, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { PageHeader } from "@/components/layout/PageHeader"
 import { TokenCreateDialog } from "@/components/tokens/TokenCreateDialog"
+import { TokenLimitDialog } from "@/components/tokens/TokenLimitDialog"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -31,7 +32,7 @@ import {
 import { useAuth } from "@/hooks/useAuth"
 import { deleteToken, listTokens } from "@/lib/api/tokens"
 import type { Token } from "@/lib/api/types"
-import { errorMessage, formatDateTime } from "@/lib/utils"
+import { errorMessage, formatDateTime, formatNumber } from "@/lib/utils"
 
 function tokenStatus(t: Token): { label: string; variant: "secondary" | "outline" | "destructive" } {
   if (t.status !== 1) return { label: "停用", variant: "outline" }
@@ -46,6 +47,7 @@ export function TokensPage() {
   const queryClient = useQueryClient()
   const [userFilter, setUserFilter] = useState("")
   const [createOpen, setCreateOpen] = useState(false)
+  const [limitTarget, setLimitTarget] = useState<Token | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<Token | null>(null)
 
   const trimmed = userFilter.trim()
@@ -119,9 +121,10 @@ export function TokensPage() {
                   <TableHead>名称</TableHead>
                   {isAdmin && <TableHead>所属用户</TableHead>}
                   <TableHead>状态</TableHead>
+                  <TableHead>每日上限</TableHead>
                   <TableHead>过期时间</TableHead>
                   <TableHead>创建时间</TableHead>
-                  <TableHead className="w-12" />
+                  <TableHead className="w-24" />
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -134,6 +137,11 @@ export function TokensPage() {
                       <TableCell>
                         <Badge variant={st.variant}>{st.label}</Badge>
                       </TableCell>
+                      <TableCell className="text-xs whitespace-nowrap text-muted-foreground">
+                        {t.daily_token_limit > 0
+                          ? `${formatNumber(t.daily_token_limit)} tokens/日`
+                          : "不限"}
+                      </TableCell>
                       <TableCell className="text-xs text-muted-foreground">
                         {t.expires_at ? formatDateTime(t.expires_at) : "永不过期"}
                       </TableCell>
@@ -141,14 +149,24 @@ export function TokensPage() {
                         {formatDateTime(t.created_at)}
                       </TableCell>
                       <TableCell>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          aria-label="吊销令牌"
-                          onClick={() => setDeleteTarget(t)}
-                        >
-                          <Trash2 className="text-destructive" />
-                        </Button>
+                        <div className="flex items-center justify-end gap-1">
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            aria-label="修改每日上限"
+                            onClick={() => setLimitTarget(t)}
+                          >
+                            <Pencil />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            aria-label="吊销令牌"
+                            onClick={() => setDeleteTarget(t)}
+                          >
+                            <Trash2 className="text-destructive" />
+                          </Button>
+                        </div>
                       </TableCell>
                     </TableRow>
                   )
@@ -163,6 +181,13 @@ export function TokensPage() {
         open={createOpen}
         onOpenChange={setCreateOpen}
         isAdmin={isAdmin}
+      />
+
+      <TokenLimitDialog
+        token={limitTarget}
+        onOpenChange={(o) => {
+          if (!o) setLimitTarget(null)
+        }}
       />
 
       <AlertDialog

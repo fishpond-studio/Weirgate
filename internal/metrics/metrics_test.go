@@ -17,6 +17,7 @@ func TestHandler_ExposesRegisteredCollectors(t *testing.T) {
 	r.ObserveRequest(http.MethodGet, "GET /v1/models", 200, time.Millisecond)
 	r.AuthToken.WithLabelValues("ok").Inc()
 	r.UsageRecords.Inc()
+	r.DailyQuotaErrorInc()
 
 	rec := httptest.NewRecorder()
 	r.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
@@ -29,6 +30,7 @@ func TestHandler_ExposesRegisteredCollectors(t *testing.T) {
 		"weirgate_auth_token_total",
 		"weirgate_channel_cache_age_seconds",
 		"weirgate_usage_records_total",
+		"weirgate_daily_quota_errors_total",
 		"weirgate_data_dir_writable",
 	} {
 		assert.Contains(t, body, name)

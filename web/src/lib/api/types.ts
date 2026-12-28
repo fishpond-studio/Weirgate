@@ -243,6 +243,7 @@ export interface Token {
   status: number
   expires_at: string | null
   created_at: string
+  daily_token_limit: number
 }
 
 export interface TokenCreated {
@@ -250,6 +251,7 @@ export interface TokenCreated {
   key: string
   name: string
   expires_at: string | null
+  daily_token_limit: number
 }
 
 export interface User {

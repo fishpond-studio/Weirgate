@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -116,8 +117,15 @@ func TestQuotaBlocked_UnlimitedTokenSkipsCheck(t *testing.T) {
 }
 
 func TestQuotaBlocked_GateErrorFailsOpen(t *testing.T) {
+	var logs bytes.Buffer
+	var quotaErrs int
 	rly := &stubRelay{}
-	h := &AIHandler{Relay: rly, Quota: &fakeQuotaGate{err: errors.New("redis down")}}
+	h := &AIHandler{
+		Relay:        rly,
+		Quota:        &fakeQuotaGate{err: errors.New("redis down")},
+		Logger:       slog.New(slog.NewTextHandler(&logs, nil)),
+		OnQuotaError: func() { quotaErrs++ },
+	}
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
 	req = req.WithContext(withTokenContext(req.Context(), &auth.TokenRecord{TokenID: 5, DailyTokenLimit: 100}))
@@ -125,6 +133,9 @@ func TestQuotaBlocked_GateErrorFailsOpen(t *testing.T) {
 	h.chatCompletions(rec, req)
 
 	assert.True(t, rly.called, "a quota-store failure must not take the gateway down")
+	assert.Equal(t, 1, quotaErrs, "fail-open error must increment the quota error hook")
+	assert.Contains(t, logs.String(), "daily quota check failed")
+	assert.Contains(t, logs.String(), "redis down")
 }
 
 func TestQuotaBlocked_NoQuotaConfiguredIsNoop(t *testing.T) {

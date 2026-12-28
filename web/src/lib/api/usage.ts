@@ -43,8 +43,11 @@ export interface UsageLogParams extends UsageRangeParams {
   page_size?: number
 }
 
-export function usageLogs(params: UsageLogParams): Promise<Page<UsageLog>> {
-  return apiFetch<Page<UsageLog>>(`/api/usage/logs${queryString({ ...params })}`)
+export function usageLogs(
+  params: UsageLogParams,
+  signal?: AbortSignal,
+): Promise<Page<UsageLog>> {
+  return apiFetch<Page<UsageLog>>(`/api/usage/logs${queryString({ ...params })}`, { signal })
 }
 
 export function usageTotals(): Promise<PersonalTotals> {

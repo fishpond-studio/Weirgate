@@ -52,6 +52,11 @@ describe("csvCell", () => {
     expect(csvCell("=1+1")).toBe("'=1+1")
     expect(csvCell("@SUM(A1)")).toBe("'@SUM(A1)")
     expect(csvCell("-1")).toBe("'-1")
+    expect(csvCell("\n=1+1")).toBe('"\'\n=1+1"')
+    expect(csvCell(" =1+1")).toBe("' =1+1")
+    expect(csvCell("\uFEFF=SUM(A1)")).toBe("'\uFEFF=SUM(A1)")
+    expect(csvCell("\t+1")).toBe("'\t+1")
+    expect(csvCell("\r@cmd")).toBe('"\'\r@cmd"')
   })
 })
 
