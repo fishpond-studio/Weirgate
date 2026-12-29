@@ -73,12 +73,17 @@ export function TokenCreateDialog({ open, onOpenChange, isAdmin }: TokenCreateDi
       }
     }
     let dailyTokenLimit: number | undefined
-    if (dailyLimit.trim() !== "") {
-      const n = Number(dailyLimit.trim())
-      if (!Number.isInteger(n) || n < 0) {
+    const trimmedDailyLimit = dailyLimit.trim()
+    if (trimmedDailyLimit !== "") {
+      if (!/^\d+$/.test(trimmedDailyLimit)) {
         problems.push("每日 Token 上限须为非负整数")
       } else {
-        dailyTokenLimit = n
+        const n = Number(trimmedDailyLimit)
+        if (!Number.isSafeInteger(n)) {
+          problems.push("每日 Token 上限超出允许范围")
+        } else {
+          dailyTokenLimit = n
+        }
       }
     }
     let uid: number | undefined

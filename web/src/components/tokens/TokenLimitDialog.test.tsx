@@ -96,4 +96,50 @@ describe("TokenLimitDialog", () => {
       expect(onOpenChange).toHaveBeenCalledWith(false)
     })
   })
+
+  it("rejects integers beyond Number.MAX_SAFE_INTEGER without calling the API", async () => {
+    renderDialog(sampleToken())
+    const input = screen.getByLabelText("每日 Token 上限")
+    const user = userEvent.setup()
+
+    for (const raw of ["99999999999999999999", "9007199254740993"]) {
+      await user.clear(input)
+      await user.type(input, raw)
+      await user.click(screen.getByRole("button", { name: "保存" }))
+      expect(screen.getByText("每日 Token 上限超出允许范围")).toBeInTheDocument()
+      expect(updateTokenDailyLimit).not.toHaveBeenCalled()
+    }
+  })
+
+  it("rejects non-decimal integer formats without calling the API", async () => {
+    renderDialog(sampleToken())
+    const input = screen.getByLabelText("每日 Token 上限")
+    const user = userEvent.setup()
+
+    for (const raw of ["1e5", "0x10"]) {
+      await user.clear(input)
+      await user.type(input, raw)
+      await user.click(screen.getByRole("button", { name: "保存" }))
+      expect(screen.getByText("每日 Token 上限须为非负整数")).toBeInTheDocument()
+      expect(updateTokenDailyLimit).not.toHaveBeenCalled()
+    }
+  })
+
+  it("submits when pressing Enter inside the input", async () => {
+    const token = sampleToken({ daily_token_limit: 1000 })
+    const onOpenChange = vi.fn()
+    updateTokenDailyLimit.mockResolvedValue({ ...token, daily_token_limit: 2500 })
+
+    renderDialog(token, onOpenChange)
+
+    const input = screen.getByLabelText("每日 Token 上限")
+    const user = userEvent.setup()
+    await user.clear(input)
+    await user.type(input, "2500{Enter}")
+
+    await waitFor(() => {
+      expect(updateTokenDailyLimit).toHaveBeenCalledWith(42, 2500)
+      expect(onOpenChange).toHaveBeenCalledWith(false)
+    })
+  })
 })

@@ -105,20 +105,23 @@ export function UsageLogsPage() {
 
   const logs = useQuery({
     queryKey: ["usage", "logs", applied, page, pageSize],
-    queryFn: () =>
-      usageLogs({
-        start: new Date(applied.start).toISOString(),
-        end: new Date(applied.end).toISOString(),
-        request_id: applied.requestID.trim() || undefined,
-        model: applied.model.trim() || undefined,
-        channel_id:
-          applied.channelID.trim() === "" ? undefined : Number(applied.channelID.trim()),
-        status: applied.status === "all" ? undefined : (applied.status as "success" | "error"),
-        user_id:
-          isAdmin && applied.userID.trim() !== "" ? Number(applied.userID.trim()) : undefined,
-        page,
-        page_size: pageSize,
-      }),
+    queryFn: ({ signal }) =>
+      usageLogs(
+        {
+          start: new Date(applied.start).toISOString(),
+          end: new Date(applied.end).toISOString(),
+          request_id: applied.requestID.trim() || undefined,
+          model: applied.model.trim() || undefined,
+          channel_id:
+            applied.channelID.trim() === "" ? undefined : Number(applied.channelID.trim()),
+          status: applied.status === "all" ? undefined : (applied.status as "success" | "error"),
+          user_id:
+            isAdmin && applied.userID.trim() !== "" ? Number(applied.userID.trim()) : undefined,
+          page,
+          page_size: pageSize,
+        },
+        signal,
+      ),
     enabled: appliedProblem === "",
     placeholderData: keepPreviousData,
   })
@@ -153,9 +156,11 @@ export function UsageLogsPage() {
       const rows: UsageLog[] = []
       const seen = new Set<number>()
       const pageSize = 1000
+      const maxPages = 100
       let current = 1
       let total = 0
-      do {
+      let truncated = false
+      while (current <= maxPages) {
         const res = await usageLogs(
           {
             start: startTime.toISOString(),
@@ -179,12 +184,18 @@ export function UsageLogsPage() {
             rows.push(item)
           }
         }
+        if (res.items.length < pageSize || rows.length >= total) {
+          break
+        }
+        if (current === maxPages) {
+          truncated = true
+          break
+        }
         current += 1
-        if (res.items.length === 0) break
-      } while (rows.length < total && current <= 100)
+      }
 
       if (controller.signal.aborted) return
-      if (rows.length < total) {
+      if (truncated) {
         toast.error(`数据量超过 10 万条，仅导出前 ${rows.length} 条，请缩小时间范围`)
       }
       const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")

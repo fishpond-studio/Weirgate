@@ -128,6 +128,7 @@ func TestQuotaBlocked_GateErrorFailsOpen(t *testing.T) {
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	req = req.WithContext(withRequestID(req.Context(), "req-quota-err"))
 	req = req.WithContext(withTokenContext(req.Context(), &auth.TokenRecord{TokenID: 5, DailyTokenLimit: 100}))
 	rec := httptest.NewRecorder()
 	h.chatCompletions(rec, req)
@@ -135,6 +136,7 @@ func TestQuotaBlocked_GateErrorFailsOpen(t *testing.T) {
 	assert.True(t, rly.called, "a quota-store failure must not take the gateway down")
 	assert.Equal(t, 1, quotaErrs, "fail-open error must increment the quota error hook")
 	assert.Contains(t, logs.String(), "daily quota check failed")
+	assert.Contains(t, logs.String(), "request_id=req-quota-err")
 	assert.Contains(t, logs.String(), "redis down")
 }
 

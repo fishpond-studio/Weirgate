@@ -89,7 +89,9 @@ func (h *AIHandler) quotaBlocked(w http.ResponseWriter, r *http.Request, claude 
 			logger = slog.Default()
 		}
 		logger.Warn("daily quota check failed, failing open",
-			"token_id", tok.TokenID, "err", err)
+			"request_id", RequestIDFrom(r.Context()),
+			"token_id", tok.TokenID,
+			"err", err)
 		if h.OnQuotaError != nil {
 			h.OnQuotaError()
 		}

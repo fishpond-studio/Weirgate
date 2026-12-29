@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/Button"
@@ -25,8 +25,10 @@ export function TokenLimitDialog({ token, onOpenChange }: TokenLimitDialogProps)
   const queryClient = useQueryClient()
   const [limitText, setLimitText] = useState("")
   const [error, setError] = useState("")
+  const activeTokenIDRef = useRef<number | null>(null)
 
   useEffect(() => {
+    activeTokenIDRef.current = token?.id ?? null
     if (token) {
       setLimitText(token.daily_token_limit > 0 ? String(token.daily_token_limit) : "")
       setError("")
@@ -36,10 +38,12 @@ export function TokenLimitDialog({ token, onOpenChange }: TokenLimitDialogProps)
   const update = useMutation({
     mutationFn: ({ id, limit }: { id: number; limit: number }) =>
       updateTokenDailyLimit(id, limit),
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       void queryClient.invalidateQueries({ queryKey: ["tokens"] })
       toast.success("每日上限已更新")
-      onOpenChange(false)
+      if (activeTokenIDRef.current === variables.id) {
+        onOpenChange(false)
+      }
     },
     onError: (err) => toast.error(errorMessage(err)),
   })
@@ -49,9 +53,13 @@ export function TokenLimitDialog({ token, onOpenChange }: TokenLimitDialogProps)
     const trimmed = limitText.trim()
     let limit = 0
     if (trimmed !== "") {
-      const n = Number(trimmed)
-      if (!Number.isInteger(n) || n < 0) {
+      if (!/^\d+$/.test(trimmed)) {
         setError("每日 Token 上限须为非负整数")
+        return
+      }
+      const n = Number(trimmed)
+      if (!Number.isSafeInteger(n)) {
+        setError("每日 Token 上限超出允许范围")
         return
       }
       limit = n
@@ -63,31 +71,39 @@ export function TokenLimitDialog({ token, onOpenChange }: TokenLimitDialogProps)
   return (
     <Dialog open={token !== null} onOpenChange={onOpenChange}>
       <DialogContent>
-        <DialogHeader>
-          <DialogTitle>修改每日上限</DialogTitle>
-          <DialogDescription>
-            设置令牌「{token?.name || `#${token?.id}`}」按 UTC 日计算的 Token 上限，留空或填 0 表示不限。
-          </DialogDescription>
-        </DialogHeader>
-        <div className="space-y-2">
-          <Label htmlFor="daily-token-limit-input">每日 Token 上限</Label>
-          <Input
-            id="daily-token-limit-input"
-            placeholder="留空或 0 表示不限（按 UTC 日计）"
-            value={limitText}
-            onChange={(e) => setLimitText(e.target.value)}
-            inputMode="numeric"
-          />
-          {error && <p className="text-sm text-destructive">{error}</p>}
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
-            取消
-          </Button>
-          <Button disabled={update.isPending} onClick={submit}>
-            {update.isPending ? "保存中…" : "保存"}
-          </Button>
-        </DialogFooter>
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault()
+            submit()
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>修改每日上限</DialogTitle>
+            <DialogDescription>
+              设置令牌「{token?.name || `#${token?.id}`}」按 UTC 日计算的 Token 上限，留空或填 0 表示不限。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <Label htmlFor="daily-token-limit-input">每日 Token 上限</Label>
+            <Input
+              id="daily-token-limit-input"
+              placeholder="留空或 0 表示不限（按 UTC 日计）"
+              value={limitText}
+              onChange={(e) => setLimitText(e.target.value)}
+              inputMode="numeric"
+            />
+            {error && <p className="text-sm text-destructive">{error}</p>}
+          </div>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              取消
+            </Button>
+            <Button type="submit" disabled={update.isPending}>
+              {update.isPending ? "保存中…" : "保存"}
+            </Button>
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   )
