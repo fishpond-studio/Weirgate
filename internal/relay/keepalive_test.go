@@ -215,6 +215,40 @@ func TestRelayPassthroughStream_KeepaliveDoesNotSplitEvent(t *testing.T) {
 	assert.Contains(t, dispatched[0].data, `"hi"`)
 }
 
+// TestRelayPassthroughStream_UnflushedCommentsDoNotPostponeKeepalive verifies
+// that upstream comment lines without a terminating blank line (which are not
+// flushed downstream) do not reset the keepalive timer.
+func TestRelayPassthroughStream_UnflushedCommentsDoNotPostponeKeepalive(t *testing.T) {
+	shortKeepalive(t, 15*time.Millisecond)
+
+	pr, pw := io.Pipe()
+	defer func() { _ = pr.Close() }()
+	go func() {
+		for i := 0; i < 40; i++ {
+			_, _ = io.WriteString(pw, ": upstream-busy\n")
+			time.Sleep(3 * time.Millisecond)
+		}
+		_, _ = io.WriteString(pw, "event: content_block_delta\n")
+		_, _ = io.WriteString(pw, "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"ok\"}}\n\n")
+		_ = pw.Close()
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := newKeepaliveRecorder()
+	relayPassthroughStream(
+		ctx, ctx, cancel, w, EntryAnthropic, pr,
+		NewStreamStatus(true), 2*time.Second, 1, 1,
+	)
+
+	assert.Contains(t, w.body(), ": ping",
+		"unflushed upstream comment lines must not postpone downstream keepalives")
+	dispatched := parseSSEEvents(t, w.body())
+	require.Len(t, dispatched, 1, "expected exactly one intact SSE event, got body:\n%s", w.body())
+	assert.Equal(t, "content_block_delta", dispatched[0].event)
+	assert.Contains(t, dispatched[0].data, `"ok"`)
+}
+
 type sseEventFrame struct{ event, data string }
 
 // parseSSEEvents applies the SSE spec's line-by-line processing to assert on

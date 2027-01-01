@@ -221,6 +221,8 @@ func run() error {
 			Relay:        rly,
 			TrustedProxy: env.TrustProxy,
 			Quota:        dailyQuota,
+			Logger:       logger,
+			OnQuotaError: reg.DailyQuotaErrorInc,
 			Allowlist:    func() []string { return settings.Get().Relay.ModelAllowlist },
 		},
 		Channel: &httpapi.ChannelHandler{

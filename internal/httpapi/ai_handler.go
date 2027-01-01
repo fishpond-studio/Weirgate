@@ -4,6 +4,7 @@ package httpapi
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 
 	"github.com/fishpond-studio/Weirgate/internal/relay"
@@ -29,6 +30,12 @@ type AIHandler struct {
 	TrustedProxy bool
 	// Quota enforces per-token daily ceilings. Nil disables the check.
 	Quota DailyQuotaGate
+	// Logger records non-fatal operational warnings (such as daily quota
+	// fail-open errors). Nil falls back to slog.Default().
+	Logger *slog.Logger
+	// OnQuotaError, when non-nil, is called whenever Quota.Exhausted fails and
+	// admission fails open (typically wired to a Prometheus counter).
+	OnQuotaError func()
 	// Allowlist, when it returns a non-empty list, restricts which model names
 	// GET /v1/models advertises. Nil means every routed model is listed.
 	// Relay.dispatch enforces the same list for actual traffic; keeping the
@@ -77,6 +84,17 @@ func (h *AIHandler) quotaBlocked(w http.ResponseWriter, r *http.Request, claude 
 	}
 	exhausted, err := h.Quota.Exhausted(r.Context(), tok.TokenID, tok.DailyTokenLimit)
 	if err != nil {
+		logger := h.Logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.Warn("daily quota check failed, failing open",
+			"request_id", RequestIDFrom(r.Context()),
+			"token_id", tok.TokenID,
+			"err", err)
+		if h.OnQuotaError != nil {
+			h.OnQuotaError()
+		}
 		return false
 	}
 	if !exhausted {

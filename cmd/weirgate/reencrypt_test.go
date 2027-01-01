@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"log/slog"
 	"strconv"
 	"testing"
 
@@ -161,6 +162,27 @@ func TestReencryptSecrets_ContinuousChurnFails(t *testing.T) {
 	require.Error(t, err, "unresolved concurrent old-key writes must fail the command")
 }
 
+// Rows removed or cleared during a CAS race are counted as changed_during
+// rather than already_current, while still exiting cleanly.
+func TestReencryptSecrets_DeletedRowCountsAsChangedDuring(t *testing.T) {
+	_, _, cOld, _, ring := testRotationKeys(t)
+	b0, err := cOld.Encrypt("sk-v0")
+	require.NoError(t, err)
+	store := newFakeSecretStore(postgres.EncryptedSecret{Table: "channel_keys", Column: "key_enc", ID: 1, Blob: b0})
+	store.onCAS = func(s *fakeSecretStore, sec postgres.EncryptedSecret) bool {
+		delete(s.rows, keyOf(sec))
+		return false
+	}
+
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	require.NoError(t, reencryptSecrets(context.Background(), store, ring, logger))
+
+	out := logs.String()
+	assert.Contains(t, out, "changed_during=1")
+	assert.Contains(t, out, "already_current=0")
+}
+
 // Rows inserted after the initial snapshot are caught by the verification
 // sweep and produce a non-zero result rather than silent success.
 func TestReencryptSecrets_VerificationCatchesLateInsert(t *testing.T) {
@@ -175,6 +197,12 @@ func TestReencryptSecrets_VerificationCatchesLateInsert(t *testing.T) {
 		{Table: "channel_keys", Column: "key_enc", ID: 99, Blob: late},
 	}
 
-	err = reencryptSecrets(context.Background(), store, ring, discardLogger())
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	err = reencryptSecrets(context.Background(), store, ring, logger)
 	require.Error(t, err, "leftover old-key rows found by verification scan must fail the command")
+	out := logs.String()
+	assert.Contains(t, out, "table=channel_keys")
+	assert.Contains(t, out, "column=key_enc")
+	assert.Contains(t, out, "id=99")
 }

@@ -90,3 +90,25 @@ func TestClientIP_IPv6ZoneRejected(t *testing.T) {
 
 	assert.Equal(t, "10.0.0.9", clientIP(req, true))
 }
+
+// Hostnames and IPv6 zones returned by net.SplitHostPort must also be rejected
+// so clientIP enforces the same INET-safe rule on every path.
+func TestClientIP_MalformedRemoteAddrWithPortRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		addr string
+		want string
+	}{
+		{"ipv4 with port", "10.0.0.9:1234", "10.0.0.9"},
+		{"ipv6 with port", "[2001:db8::1]:443", "2001:db8::1"},
+		{"hostname with port", "proxy.internal:1234", ""},
+		{"ipv6 zone with port", "[fe80::1%en0]:1234", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = tc.addr
+			assert.Equal(t, tc.want, clientIP(req, false))
+		})
+	}
+}

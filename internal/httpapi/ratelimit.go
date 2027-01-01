@@ -226,7 +226,10 @@ func clientIP(r *http.Request, trustedProxy bool) string {
 		}
 		return ""
 	}
-	return host
+	if isIPLiteral(host) {
+		return host
+	}
+	return ""
 }
 
 // isIPLiteral reports whether s parses as an IP address accepted by

@@ -27,13 +27,18 @@ export function TokenCreateDialog({ open, onOpenChange, isAdmin }: TokenCreateDi
   const queryClient = useQueryClient()
   const [name, setName] = useState("")
   const [expiresLocal, setExpiresLocal] = useState("")
+  const [dailyLimit, setDailyLimit] = useState("")
   const [userID, setUserID] = useState("")
   const [errors, setErrors] = useState<string[]>([])
   const [created, setCreated] = useState<TokenCreated | null>(null)
 
   const create = useMutation({
-    mutationFn: (body: { name: string; expires_at?: string; user_id?: number }) =>
-      createToken(body),
+    mutationFn: (body: {
+      name: string
+      expires_at?: string
+      user_id?: number
+      daily_token_limit?: number
+    }) => createToken(body),
     onSuccess: (data) => {
       void queryClient.invalidateQueries({ queryKey: ["tokens"] })
       setCreated(data)
@@ -44,6 +49,7 @@ export function TokenCreateDialog({ open, onOpenChange, isAdmin }: TokenCreateDi
   const reset = () => {
     setName("")
     setExpiresLocal("")
+    setDailyLimit("")
     setUserID("")
     setErrors([])
     setCreated(null)
@@ -66,6 +72,20 @@ export function TokenCreateDialog({ open, onOpenChange, isAdmin }: TokenCreateDi
         expiresAt = d.toISOString()
       }
     }
+    let dailyTokenLimit: number | undefined
+    const trimmedDailyLimit = dailyLimit.trim()
+    if (trimmedDailyLimit !== "") {
+      if (!/^\d+$/.test(trimmedDailyLimit)) {
+        problems.push("每日 Token 上限须为非负整数")
+      } else {
+        const n = Number(trimmedDailyLimit)
+        if (!Number.isSafeInteger(n)) {
+          problems.push("每日 Token 上限超出允许范围")
+        } else {
+          dailyTokenLimit = n
+        }
+      }
+    }
     let uid: number | undefined
     if (isAdmin && userID.trim() !== "") {
       const n = Number(userID.trim())
@@ -77,7 +97,12 @@ export function TokenCreateDialog({ open, onOpenChange, isAdmin }: TokenCreateDi
     }
     setErrors(problems)
     if (problems.length > 0) return
-    create.mutate({ name: trimmed, expires_at: expiresAt, user_id: uid })
+    create.mutate({
+      name: trimmed,
+      expires_at: expiresAt,
+      user_id: uid,
+      daily_token_limit: dailyTokenLimit,
+    })
   }
 
   const copyKey = async () => {
@@ -143,6 +168,15 @@ export function TokenCreateDialog({ open, onOpenChange, isAdmin }: TokenCreateDi
                   onChange={(e) => setExpiresLocal(e.target.value)}
                 />
                 <p className="text-xs text-muted-foreground">留空表示永不过期</p>
+              </div>
+              <div className="space-y-1">
+                <Label>每日 Token 上限（可选）</Label>
+                <Input
+                  placeholder="留空或 0 表示不限（按 UTC 日计）"
+                  value={dailyLimit}
+                  onChange={(e) => setDailyLimit(e.target.value)}
+                  inputMode="numeric"
+                />
               </div>
               {isAdmin && (
                 <div className="space-y-1">

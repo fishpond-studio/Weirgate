@@ -1048,7 +1048,7 @@ admin。返回当前 `abilities` 中启用的对外模型列表，供面板的�
 
 admin 可以额外传 `user_id` 为他人创建。
 
-`daily_token_limit` 可选,单位是 prompt+completion token 数,按 **UTC 日** 计,0 或省略表示不限。超限的 token 在其后当天的 `/v1/*` 请求返回 429 `rate_limited`。计数存 Redis,不是账本——usage_logs 仍是计费与审计的准绳。
+`daily_token_limit` 可选,单位是 prompt+completion token 数,按 **UTC 日** 计,0 或省略表示不限。超限的 token 在其后当天的 `/v1/*` 请求返回 429 `rate_limited`。计数存 Redis,不是账本——usage_logs 仍是计费与审计的准绳。准入仅读取当前累计值、请求完成后才异步累加且不做预扣,因此高并发在途请求(尤其是长流式请求)可能超出当日上限,属于 best-effort 预算控制。
 
 **响应**（唯一一次返回明文 key）
 

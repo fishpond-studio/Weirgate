@@ -125,8 +125,11 @@ func reencryptSecrets(
 			}
 			if !found {
 				// Row deleted or secret cleared: no ciphertext remains that
-				// could be stranded by removing the previous key.
-				alreadyCurrent++
+				// could be stranded by removing the previous key. Counted as
+				// changed_during because the row mutated after the snapshot.
+				logger.Info("secret removed or cleared during rotation",
+					"table", sec.Table, "column", sec.Column, "id", sec.ID)
+				changedDuring++
 				break
 			}
 			sec.Blob = blob
@@ -136,7 +139,7 @@ func reencryptSecrets(
 	// Verification sweep catches rows inserted after the initial snapshot
 	// (e.g. an old-key replica still serving writes) and confirms nothing is
 	// left sealed under a retired key before reporting success.
-	leftover, err := countUnrotatedSecrets(ctx, store, keyring)
+	leftover, err := countUnrotatedSecrets(ctx, store, keyring, logger)
 	if err != nil {
 		return fmt.Errorf("post-rotation verification scan failed: %w", err)
 	}
@@ -158,7 +161,15 @@ func reencryptSecrets(
 	return nil
 }
 
-func countUnrotatedSecrets(ctx context.Context, store secretReencryptStore, keyring *cryptox.Keyring) (int, error) {
+func countUnrotatedSecrets(
+	ctx context.Context,
+	store secretReencryptStore,
+	keyring *cryptox.Keyring,
+	logger *slog.Logger,
+) (int, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	remaining, err := store.AllEncryptedSecrets(ctx)
 	if err != nil {
 		return 0, err
@@ -166,7 +177,15 @@ func countUnrotatedSecrets(ctx context.Context, store secretReencryptStore, keyr
 	leftover := 0
 	for _, sec := range remaining {
 		_, needsRewrite, err := keyring.Reencrypt(sec.Blob)
-		if err != nil || needsRewrite {
+		if err != nil {
+			logger.Warn("unreadable secret remains after rotation sweep",
+				"table", sec.Table, "column", sec.Column, "id", sec.ID, "err", err)
+			leftover++
+			continue
+		}
+		if needsRewrite {
+			logger.Warn("unrotated secret remains after rotation sweep",
+				"table", sec.Table, "column", sec.Column, "id", sec.ID)
 			leftover++
 		}
 	}

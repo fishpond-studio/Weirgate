@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { keepPreviousData, useQuery } from "@tanstack/react-query"
 import { Download, Search } from "lucide-react"
 import { PageHeader } from "@/components/layout/PageHeader"
@@ -90,6 +90,13 @@ export function UsageLogsPage() {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
   const [exporting, setExporting] = useState(false)
+  const exportAbortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => {
+    return () => {
+      exportAbortRef.current?.abort()
+    }
+  }, [])
 
   const problem = validate(draft, isAdmin)
   const appliedProblem = validate(applied, isAdmin)
@@ -98,20 +105,23 @@ export function UsageLogsPage() {
 
   const logs = useQuery({
     queryKey: ["usage", "logs", applied, page, pageSize],
-    queryFn: () =>
-      usageLogs({
-        start: new Date(applied.start).toISOString(),
-        end: new Date(applied.end).toISOString(),
-        request_id: applied.requestID.trim() || undefined,
-        model: applied.model.trim() || undefined,
-        channel_id:
-          applied.channelID.trim() === "" ? undefined : Number(applied.channelID.trim()),
-        status: applied.status === "all" ? undefined : (applied.status as "success" | "error"),
-        user_id:
-          isAdmin && applied.userID.trim() !== "" ? Number(applied.userID.trim()) : undefined,
-        page,
-        page_size: pageSize,
-      }),
+    queryFn: ({ signal }) =>
+      usageLogs(
+        {
+          start: new Date(applied.start).toISOString(),
+          end: new Date(applied.end).toISOString(),
+          request_id: applied.requestID.trim() || undefined,
+          model: applied.model.trim() || undefined,
+          channel_id:
+            applied.channelID.trim() === "" ? undefined : Number(applied.channelID.trim()),
+          status: applied.status === "all" ? undefined : (applied.status as "success" | "error"),
+          user_id:
+            isAdmin && applied.userID.trim() !== "" ? Number(applied.userID.trim()) : undefined,
+          page,
+          page_size: pageSize,
+        },
+        signal,
+      ),
     enabled: appliedProblem === "",
     placeholderData: keepPreviousData,
   })
@@ -131,42 +141,78 @@ export function UsageLogsPage() {
   // silently forever.
   const exportCSV = async () => {
     if (appliedProblem !== "") return
+    exportAbortRef.current?.abort()
+    const controller = new AbortController()
+    exportAbortRef.current = controller
     setExporting(true)
     try {
+      const startTime = new Date(applied.start)
+      const appliedEnd = new Date(applied.end)
+      const now = new Date()
+      // Clamp a rounded-up future end bound to now so records arriving mid-export
+      // cannot shift OFFSET-based pages.
+      const clampedEnd = appliedEnd.getTime() > now.getTime() ? now : appliedEnd
+      const endTime = clampedEnd.getTime() > startTime.getTime() ? clampedEnd : appliedEnd
       const rows: UsageLog[] = []
+      const seen = new Set<number>()
       const pageSize = 1000
+      const maxPages = 100
       let current = 1
       let total = 0
-      do {
-        const res = await usageLogs({
-          start: new Date(applied.start).toISOString(),
-          end: new Date(applied.end).toISOString(),
-          request_id: applied.requestID.trim() || undefined,
-          model: applied.model.trim() || undefined,
-          channel_id:
-            applied.channelID.trim() === "" ? undefined : Number(applied.channelID.trim()),
-          status: applied.status === "all" ? undefined : (applied.status as "success" | "error"),
-          user_id:
-            isAdmin && applied.userID.trim() !== "" ? Number(applied.userID.trim()) : undefined,
-          page: current,
-          page_size: pageSize,
-        })
+      let truncated = false
+      while (current <= maxPages) {
+        const res = await usageLogs(
+          {
+            start: startTime.toISOString(),
+            end: endTime.toISOString(),
+            request_id: applied.requestID.trim() || undefined,
+            model: applied.model.trim() || undefined,
+            channel_id:
+              applied.channelID.trim() === "" ? undefined : Number(applied.channelID.trim()),
+            status: applied.status === "all" ? undefined : (applied.status as "success" | "error"),
+            user_id:
+              isAdmin && applied.userID.trim() !== "" ? Number(applied.userID.trim()) : undefined,
+            page: current,
+            page_size: pageSize,
+          },
+          controller.signal,
+        )
         total = res.total
-        rows.push(...res.items)
+        for (const item of res.items) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id)
+            rows.push(item)
+          }
+        }
+        if (res.items.length < pageSize || rows.length >= total) {
+          break
+        }
+        if (current === maxPages) {
+          truncated = true
+          break
+        }
         current += 1
-        if (res.items.length === 0) break
-      } while (rows.length < total && current <= 100)
+      }
 
-      if (rows.length < total) {
+      if (controller.signal.aborted) return
+      if (truncated) {
         toast.error(`数据量超过 10 万条，仅导出前 ${rows.length} 条，请缩小时间范围`)
       }
       const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")
       downloadCSV(`usage-logs-${stamp}.csv`, usageLogsToCSV(rows))
       toast.success(`已导出 ${rows.length} 条记录`)
     } catch (e) {
+      if (controller.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) {
+        return
+      }
       toast.error(e instanceof Error ? e.message : "导出失败")
     } finally {
-      setExporting(false)
+      if (exportAbortRef.current === controller) {
+        exportAbortRef.current = null
+        if (!controller.signal.aborted) {
+          setExporting(false)
+        }
+      }
     }
   }
 

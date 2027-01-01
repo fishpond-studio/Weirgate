@@ -1,13 +1,14 @@
 import type { UsageLog } from "./api/types"
 
 // csvCell escapes one field for RFC 4180: quote when it contains a comma,
-// quote, CR or LF, and double any embedded quote. Leading =, +, - and @ are
-// prefixed with a single quote so a spreadsheet treats user-controlled text
-// as text rather than a formula (CSV injection).
+// quote, CR or LF, and double any embedded quote. Leading =, +, -, @, tab,
+// CR, LF, or whitespace/BOM followed by =, +, -, @ are prefixed with a single
+// quote so a spreadsheet treats user-controlled text as text rather than a
+// formula (CSV injection).
 export function csvCell(value: unknown): string {
   if (value === null || value === undefined) return ""
   let s = String(value)
-  if (/^[=+\-@\t\r]/.test(s)) {
+  if (/^([=+\-@\t\r\n]|[\s\uFEFF]+[=+\-@])/.test(s)) {
     s = "'" + s
   }
   if (/[",\r\n]/.test(s)) {

@@ -474,7 +474,6 @@ func relayPassthroughStream(
 				return resolveStreamUsage(observedUsage, snap.ChunksReceived)
 			}
 			resetTimer(idleTimer, idleTimeout)
-			resetTimer(keepalive, sseKeepaliveInterval)
 			line := item.line
 
 			switch entry {
@@ -522,6 +521,7 @@ func relayPassthroughStream(
 						return resolveStreamUsage(observedUsage, snap.ChunksReceived)
 					}
 					flushWriter(w)
+					resetTimer(keepalive, sseKeepaliveInterval)
 					midEvent = true
 					status.RecordChunk(n, time.Now())
 					continue
@@ -536,6 +536,7 @@ func relayPassthroughStream(
 				midEvent = line != ""
 				if line == "" {
 					flushWriter(w)
+					resetTimer(keepalive, sseKeepaliveInterval)
 				}
 
 			case EntryAnthropic:
@@ -616,6 +617,7 @@ func relayPassthroughStream(
 				midEvent = line != ""
 				if line == "" {
 					flushWriter(w)
+					resetTimer(keepalive, sseKeepaliveInterval)
 				}
 			}
 		}

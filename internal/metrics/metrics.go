@@ -19,6 +19,7 @@ type Registry struct {
 	AuthSession             *prometheus.CounterVec
 	OIDCLogin               *prometheus.CounterVec
 	RateLimited             *prometheus.CounterVec
+	DailyQuotaErrors        prometheus.Counter
 	ChannelCacheAge         prometheus.Gauge
 	ChannelRebuilds         *prometheus.CounterVec
 	SelectTotal             *prometheus.CounterVec
@@ -71,6 +72,11 @@ func New() *Registry {
 		Name: "weirgate_rate_limited_total",
 		Help: "Requests rejected by the rate limiter.",
 	}, []string{"scope"})
+
+	r.DailyQuotaErrors = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "weirgate_daily_quota_errors_total",
+		Help: "Daily token quota admission checks that failed open due to store errors.",
+	})
 
 	r.ChannelCacheAge = prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "weirgate_channel_cache_age_seconds",
@@ -155,7 +161,7 @@ func New() *Registry {
 
 	r.reg.MustRegister(
 		r.HTTPRequests, r.HTTPDuration,
-		r.AuthToken, r.AuthSession, r.OIDCLogin, r.RateLimited,
+		r.AuthToken, r.AuthSession, r.OIDCLogin, r.RateLimited, r.DailyQuotaErrors,
 		r.ChannelCacheAge, r.ChannelRebuilds, r.SelectTotal, r.SelectNoChannel,
 		r.RuleFilter, r.RuleCooldownOpen, r.RuleConcurrencyInflight,
 		r.UsageRecords, r.UsageDropped, r.UsageFlush, r.UsageBatchSize, r.UsageFallback, r.UsageAggregate, r.UsageSnapshotAge,
@@ -164,6 +170,9 @@ func New() *Registry {
 	)
 	return r
 }
+
+// DailyQuotaErrorInc counts one daily quota admission check that failed open.
+func (r *Registry) DailyQuotaErrorInc() { r.DailyQuotaErrors.Inc() }
 
 // UsageRecorded counts one enqueued usage record.
 func (r *Registry) UsageRecorded() { r.UsageRecords.Inc() }
