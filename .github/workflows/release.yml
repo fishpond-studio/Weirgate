@@ -58,7 +58,6 @@ jobs:
       channel: ${{ steps.resolve.outputs.channel }}
       image: ${{ steps.resolve.outputs.image }}
       hub_enabled: ${{ steps.resolve.outputs.hub_enabled }}
-      image_tags: ${{ steps.tags.outputs.docker_tags }}
     steps:
       - name: Resolve and validate the release target
         id: resolve
@@ -191,79 +190,6 @@ jobs:
             echo "hub_enabled=false" >> "$GITHUB_OUTPUT"
             echo "DOCKERHUB_USERNAME not set; skipping Docker Hub"
           fi
-
-      - name: Compute floating image tags
-        id: tags
-        env:
-          IMAGE: ${{ steps.resolve.outputs.image }}
-          HUB_IMAGE: ${{ env.HUB_IMAGE }}
-          HUB_ENABLED: ${{ steps.resolve.outputs.hub_enabled }}
-          VERSION: ${{ steps.resolve.outputs.version }}
-          PRERELEASE: ${{ steps.resolve.outputs.prerelease }}
-          CHANNEL: ${{ steps.resolve.outputs.channel }}
-        run: |
-          set -euo pipefail
-
-          # Build metadata is already excluded by the validator; strip it again
-          # so the tag list can never carry an illegal Docker tag character.
-          bare="${VERSION#v}"
-          bare="${bare%%+*}"
-
-          # Float tags only move for a genuine stable release. A plain version
-          # manually ticked as prerelease must not drag `latest` with it.
-          floats_ok=false
-          if [ -z "$CHANNEL" ] && [ "$PRERELEASE" != "true" ]; then
-            floats_ok=true
-          fi
-
-          emit() {
-            local registry="$1"
-            echo "$registry:v$bare"
-            echo "$registry:$bare"
-          }
-
-          emit_stable_floats() {
-            local registry="$1"
-            echo "$registry:latest"
-            printf '%s\n' "${bare%%-*}" | awk -F. '{
-              printf "%s\n", $1;
-              if (NF > 1) printf "%s.%s\n", $1, $2
-            }' | while read -r alias; do
-              echo "$registry:v$alias"
-            done
-          }
-
-          {
-            echo "docker_tags<<TAGS_EOF"
-
-            # GHCR carries every allowed channel, plus a floating name per
-            # channel, so beta-only testing images stay reachable there.
-            emit "$IMAGE"
-            if [ -n "$CHANNEL" ]; then
-              echo "$IMAGE:$CHANNEL"
-            elif [ "$floats_ok" = "true" ]; then
-              emit_stable_floats "$IMAGE"
-            fi
-
-            # Docker Hub is what `docker compose pull` consumes, so it only
-            # carries stable and rc. Beta stays on GHCR.
-            if [ "$HUB_ENABLED" = "true" ]; then
-              if [ "$CHANNEL" = "beta" ]; then
-                echo "beta is GHCR-only; skipping Docker Hub" >&2
-              elif [ -z "$CHANNEL" ] && [ "$floats_ok" = "true" ]; then
-                emit "$HUB_IMAGE"
-                emit_stable_floats "$HUB_IMAGE"
-              elif [ -z "$CHANNEL" ]; then
-                emit "$HUB_IMAGE"
-                echo "plain version forced to prerelease; publishing exact tags only, no Docker Hub floats" >&2
-              else
-                emit "$HUB_IMAGE"
-                echo "$HUB_IMAGE:rc"
-              fi
-            fi
-
-            echo "TAGS_EOF"
-          } >> "$GITHUB_OUTPUT"
 
   # A bad tag must not ship. This mirrors the fast parts of CI without the
   # database-backed integration suite, so publishing stays quick.
@@ -438,6 +364,79 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Compute image tags
+        id: tags
+        env:
+          IMAGE: ${{ needs.meta.outputs.image }}
+          HUB_IMAGE: ${{ env.HUB_IMAGE }}
+          HUB_ENABLED: ${{ needs.meta.outputs.hub_enabled }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+          CHANNEL: ${{ needs.meta.outputs.channel }}
+        run: |
+          set -euo pipefail
+
+          # Build metadata is already excluded by the validator. Strip it again
+          # so the tag list can never carry an illegal Docker tag character.
+          bare="${VERSION#v}"
+          bare="${bare%%+*}"
+
+          # Float tags only move for a genuine stable release. A plain version
+          # manually ticked as prerelease must not drag `latest` with it.
+          floats_ok=false
+          if [ -z "$CHANNEL" ] && [ "$PRERELEASE" != "true" ]; then
+            floats_ok=true
+          fi
+
+          emit() {
+            local registry="$1"
+            echo "$registry:v$bare"
+            echo "$registry:$bare"
+          }
+
+          emit_stable_floats() {
+            local registry="$1"
+            echo "$registry:latest"
+            printf '%s\n' "${bare%%-*}" | awk -F. '{
+              printf "%s\n", $1;
+              if (NF > 1) printf "%s.%s\n", $1, $2
+            }' | while read -r alias; do
+              echo "$registry:v$alias"
+            done
+          }
+
+          {
+            echo "docker_tags<<TAGS_EOF"
+
+            # GHCR carries every allowed channel, plus a floating name per
+            # channel, so beta-only testing images stay reachable there.
+            emit "$IMAGE"
+            if [ -n "$CHANNEL" ]; then
+              echo "$IMAGE:$CHANNEL"
+            elif [ "$floats_ok" = "true" ]; then
+              emit_stable_floats "$IMAGE"
+            fi
+
+            # Docker Hub is what `docker compose pull` consumes, so it only
+            # carries stable and rc. Beta stays on GHCR.
+            if [ "$HUB_ENABLED" = "true" ]; then
+              if [ "$CHANNEL" = "beta" ]; then
+                echo "beta is GHCR-only; skipping Docker Hub" >&2
+              elif [ -z "$CHANNEL" ] && [ "$floats_ok" = "true" ]; then
+                emit "$HUB_IMAGE"
+                emit_stable_floats "$HUB_IMAGE"
+              elif [ -z "$CHANNEL" ]; then
+                emit "$HUB_IMAGE"
+                echo "plain version forced to prerelease; publishing exact tags only, no Docker Hub floats" >&2
+              else
+                emit "$HUB_IMAGE"
+                echo "$HUB_IMAGE:rc"
+              fi
+            fi
+
+            echo "TAGS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -445,7 +444,7 @@ jobs:
           push: true
           build-args: |
             VERSION=${{ needs.meta.outputs.version }}
-          tags: ${{ needs.meta.outputs.image_tags }}
+          tags: ${{ steps.tags.outputs.docker_tags }}
           cache-from: type=gha,scope=release
           cache-to: type=gha,scope=release,mode=max
           provenance: mode=max
